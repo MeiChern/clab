@@ -1,0 +1,315 @@
+/* ── 设置页：行文法 + 枚举型选项的自绘下拉 ─────────────────────────────
+ *
+ * 只服务设置页（不含导航栏 / index.css 的公共样式），独立成文件，避免和
+ * 并行改动抢同一段样式。
+ *
+ * ## 行文法来自参考图实测
+ *
+ * 参考图（1924×1234 截图，1.5× 缩放）实测换算成 CSS px 后：
+ *   · 主标签 14px / 行高 20，字重 500；
+ *   · 说明 12px / 行高 18，标签字身到说明字身 24；
+ *   · 行内上下留白各 17 + 1px 低对比分隔线 ⇒ 行跳 77；
+ *   · 控件高 36、宽度按内容、右边缘与内容右边界同线、左右内边距 12；
+ *   · 弹层与触发器同宽、间距 4、内边距 4、圆角 8、选项高 34。
+ * 详细测量与差异表在仓库外的 .local-notes/settings-reference-notes.md（不进版本库）。
+ *
+ * ## 为什么是自绘而不是原生 <select>
+ *
+ * 原生展开菜单由操作系统绘制，边框、圆角、阴影都归系统，CSS 无法软化
+ * 「弹层边线」。自绘面板后，边线走 --tc-edge，阴影走 --shadow-popup
+ * （亮/深两套都有一档），圆角走 --td-radius-medium —— 不新增硬编码色值，
+ * 不用品牌色。
+ *
+ * 触发器/面板的键盘与朗读语义由 EnumSelect.tsx 负责（role=combobox +
+ * listbox / option、aria-expanded、aria-activedescendant 等）。
+ */
+
+/* 分区标题：只做文字、不加卡片，靠留白分段。
+   参考图里标题（14px / 600）与上一行之间隔了一次行分隔线 + 一段留白，
+   下方只留 12px 就接内容。本仓库一次只渲染一个分区，标题就是内容首行，
+   所以上边距取 0（那 48px 在参考图里属于「上一分区末尾」），否则首屏会
+   白掉近 50px。 */
+.clab-settings-section-title {
+  margin: 0 0 12px;
+  font-size: var(--text-body-lg);
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--td-text-color-primary);
+}
+
+/* 一行设置：主标签在左、控件右对齐；说明单独占下方一行。
+   分隔线用 --tc-edge-strong（深色 8.5% 白 ≈ rgb(64,64,66)，参考图实测
+   rgb(70,70,71) / 底 rgb(44,44,46)，同一档低对比）。 */
+.clab-enum-setting {
+  padding: 17px 0;
+  border-top: 1px solid var(--tc-edge-strong);
+  /* 用容器查询判断「这一行还放不放得下标题 + 下拉」，比媒体查询更准：
+     设置面板的可用宽度受导航栏、模态宽度和内边距共同影响，不等于视口宽。 */
+  container-type: inline-size;
+}
+
+/* 标题与控件同一行：标题固定左侧，下拉 margin-left:auto 贴到本行右边缘。
+   本行宽度 = 分组内容宽度，所以下拉右边缘和主题卡、透明度行右端的百分比
+   都落在同一条竖线上，不会各走各的。 */
+.clab-enum-setting__row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  /* 行高与控件同高时不撑高本行；控件 36 才是这一行的主高度 */
+  min-height: 36px;
+}
+
+/* 左列只剩标签行（A222 把常驻说明收进 info 图标后）；行的 36px 由
+   __row 的 min-height 兜住，标签与右侧控件靠 align-items:center 对齐。 */
+.clab-enum-setting__text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.clab-enum-setting__title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.clab-enum-setting__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-body-lg);
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--td-text-color-primary);
+}
+
+/* 英文标签更长（`When closing the window` / `Interface transparency`），
+   单行 + ellipsis 会把关键词吞成 `When closing the…`。英文下允许折行，
+   由行高与 `min-height` 自适应撑开；中文仍保持单行不换行。 */
+:lang(en) .clab-enum-setting__label {
+  white-space: normal;
+}
+
+/* A222：`.clab-enum-setting__hint` 两行预留规则已随常驻说明一起删除。
+   当前选项的解释改由 `InfoHint` 的 note 承载（hover / focus 才出现），
+   不再为一段只有第一次看才需要的文字固定占掉 36px。 */
+
+/* 控件：高 36（参考图三处控件实测均 54 原始像素 → 36）。
+   宽度按内容自适应（参考图里「工作区内修改」≈143、「中文」≈100，
+   不是固定宽），min-width 只兜住最短选项，右边缘靠 margin-left:auto
+   与内容右边界对齐。
+
+   i18n pilot：140px 是按中文最短选项（「中文」≈100px）量出的兜底值；
+   英文 `Follow system` / `System browser` / `Minimize to tray` 加上左右
+   12px 内边距与箭头后约 150–165px，140 会触发 ellipsis（显示成
+   `Minimize to…`）。放宽到 168px，仍远小于内容区宽度，不改布局结构。 */
+.clab-select {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 168px;
+  height: 36px;
+  margin-left: auto;
+  /* 填充式（参考图亮/暗两张都是浅灰底、看不到描边，圆角 6px）：
+     亮色取 rgb(245,246,247)、深色取比内容底亮一档的灰 —— 正好是
+     --td-bg-color-component（#f5f5f5 / #262626），不新增色值。
+     1px 透明边框只用来占位：聚焦切到「只加环」时尺寸不跳动。 */
+  border: 1px solid transparent;
+  border-radius: var(--td-radius-default);
+  background-color: var(--td-bg-color-component);
+  color: var(--td-text-color-primary);
+  transition:
+    background-color var(--duration-fast) var(--ease-tencent),
+    box-shadow var(--duration-fast) var(--ease-tencent);
+}
+
+/* 悬停只压深填充，不加描边 —— 与填充式形态一致 */
+.clab-select:hover {
+  background-color: var(--td-bg-color-component-hover);
+}
+
+/* 焦点：只加 --tc-focus-shadow（3px 4.5% 的柔光 + 一点点下沉阴影），
+   **不改边框色、不改填充色** —— 与 `.t-input.t-is-focused` 的口径完全一致
+   （A30/A83 的焦点契约：任何边框色变化都会把那圈「黑框」请回来）。
+   触发器是 div[role=combobox]，不吃全局 `button:focus-visible` 的品牌色描边；
+   这里也不再自加 outline，避免出现「柔光环 + 硬描边」双圈。 */
+.clab-select:focus-within {
+  box-shadow: var(--tc-focus-shadow);
+}
+
+.clab-select__trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  width: auto;
+  height: 100%;
+  /* 参考图控件文字左沿距控件左边 ≈12 */
+  padding: 0 12px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--td-text-color-primary);
+  font-family: inherit;
+  font-size: var(--text-body-lg);
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+}
+
+.clab-select__value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  /* P5 修1：line-height 继承触发器的 1 → 行盒 14px，CJK 字形（约 1.15em）
+     上下沿被 overflow:hidden 削掉约 1px（中英文都可见，CJK 更明显）。
+     normal 让行盒回到字形自然高度（约 20px < 36px 触发器），居中不变。 */
+  line-height: normal;
+}
+
+.clab-select__leading,
+.clab-select__chevron {
+  flex: 0 0 auto;
+  color: var(--td-text-color-secondary);
+}
+
+/* 弹层：低对比描边 + 柔和阴影 + 圆角档位令牌。
+   z-index 高于同一列里的说明文字，避免被下一行盖住。 */
+.clab-select__panel {
+  position: absolute;
+  /* -1px：触发器有 1px 透明边框，弹层外沿与触发器外沿对齐（参考图两者同宽） */
+  left: -1px;
+  right: -1px;
+  z-index: 30;
+  padding: 4px;
+  /* 参考图两张的弹层描边都比触发器明显一点：亮 rgb(229)/白 ≈ 10% 黑，
+     深 rgb(68)/底 rgb(44) ≈ +24 亮度。--tc-edge 只有 4.5%/5.5%，会淡到
+     看不出边界，故这里用 --tc-edge-strong（7%/8.5%）。 */
+  border: 1px solid var(--tc-edge-strong);
+  border-radius: var(--td-radius-medium);
+  background-color: var(--td-bg-color-container);
+  box-shadow: var(--shadow-popup);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 与触发器视觉连续：间距 4px（参考图实测 6 原始像素 = 4 CSS），
+   宽度与触发器一致（left/right:0） */
+.clab-select__panel--below {
+  top: calc(100% + 4px);
+}
+
+.clab-select__panel--above {
+  bottom: calc(100% + 4px);
+}
+
+/* 选项：高 34（参考图弹层 77 高 = 4×2 内边距 + 1×2 边框 + 2×34），
+   同一弹层里所有选项高度与内边距一致，不因文案长短而变。 */
+.clab-select__option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 8px;
+  border-radius: var(--td-radius-default);
+  font-size: var(--text-body-lg);
+  line-height: 1.4;
+  color: var(--td-text-color-primary);
+  cursor: pointer;
+}
+
+/* hover 与选中都用低对比底色，不用彩色强调：
+   hover 更浅一档、选中更深一档，叠加次序让选中始终压过 hover。
+   选中再多一枚对勾图标，保证两态在「同底」时也能区分。 */
+.clab-select__option[data-active='true'] {
+  background-color: var(--td-bg-color-container-hover);
+}
+
+.clab-select__option[aria-selected='true'] {
+  background-color: var(--td-bg-color-component-hover);
+}
+
+.clab-select__option[aria-disabled='true'] {
+  color: var(--td-text-color-disabled);
+  cursor: default;
+}
+
+.clab-select__option-icon,
+.clab-select__option-check {
+  flex: 0 0 auto;
+  color: var(--td-text-color-secondary);
+}
+
+.clab-select__option-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 窄窗规则：容器可用宽度 ≤ 360px 时，一行放不下「标题（约 106px）+ 168px
+   下拉（英文标签最长约 150px）」，整体改成上下堆叠 —— 标题一行、下拉占满
+   下一行，标题不再被压成竖排，也不允许控件溢出。360px 是容器宽度，不是
+   视口宽度；阈值维持不变，避免中文界面在 361–420px 区间被提前堆叠。 */
+@container (max-width: 360px) {
+  .clab-enum-setting__row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .clab-enum-setting__text {
+    flex: 1 1 100%;
+  }
+
+  .clab-select {
+    flex: 1 1 100%;
+    width: 100%;
+    margin-left: 0;
+    margin-top: 8px;
+  }
+}
+
+/* 登录配置右上「刷新」：次级描边按钮。
+   参考图（1.5× 截图）实测按钮 105×46px、图标 19px、文字 18px、左右内边距 18px，
+   换算到 CSS px：70×30.7 → 高 30、图标 13、字 12、内边距 12；圆角取参考图约
+   6px 全分辨率像素并归到我们既有 6px 档。只作用于这一颗按钮。
+   热区：30px 高（≥ 24px 可访问性下限），不靠负 margin 缩视觉。 */
+.t-button--variant-outline.clab-refresh-login {
+  height: 30px !important;
+  min-height: 30px !important;
+  padding: 0 12px !important;
+  border-radius: 6px !important;
+  font-size: 12px !important;
+  line-height: 18px !important;
+  min-width: 0 !important;
+}
+
+.clab-refresh-login .t-button__text {
+  font-size: 12px !important;
+}
+
+.clab-refresh-login .t-button__icon svg,
+.clab-refresh-login svg {
+  width: 13px !important;
+  height: 13px !important;
+}
+
+/* hover 保持中性：不跟随全局 outline 的品牌色描边，只抬一层底色。 */
+.clab-refresh-login:hover {
+  border-color: var(--td-component-stroke) !important;
+  color: var(--td-text-color-primary) !important;
+  background-color: var(--td-bg-color-component) !important;
+}
+
+.clab-refresh-login:disabled {
+  background-color: transparent !important;
+  border-color: var(--td-component-stroke) !important;
+}
+

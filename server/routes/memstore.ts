@@ -1,0 +1,228 @@
+/**
+ * 记忆治理 API（Clab v1 Memory Store）。
+ *
+ * 端点：
+ *   GET  /api/memstore/summary                状态/类型/作用域统计
+ *   GET  /api/memstore                        列表（status/scope/type/q）
+ *   GET  /api/memstore/:id/evidence           某条记忆的证据链
+ *   POST /api/memstore/:id/approve            批准候选
+ *   POST /api/memstore/:id/reject             拒绝候选
+ *   POST /api/memstore/:id/supersede          用新断言取代旧记忆
+ *   GET  /api/memstore/conflicts              冲突队列
+ *   POST /api/memstore/conflicts/:id/resolve  裁决冲突（keep=a|b|both）
+ *   POST /api/memstore/reflect                触发反思（全量增量 / 单会话）
+ *   GET  /api/memstore/context                预览某 intent 的注入内容
+ *
+ * 所有路由挂在 /api 下，继承 local token 鉴权。
+ */
+
+import type { Express } from 'express';
+import {
+  approveMemory,
+  getEvidence,
+  getMemory,
+  listConflicts,
+  listMemories,
+  memorySummary,
+  rejectMemory,
+  resolveConflict,
+  supersedeMemory,
+  createMemory,
+  invalidateMemory,
+  type MemoryScope,
+  type MemoryStatus,
+  type MemoryType,
+} from '../memstore/store.js';
+import { getPaper } from '../library/store.js';
+import { reflect } from '../memstore/reflector.js';
+import { runConsolidation, lastConsolidation } from '../memstore/consolidate.js';
+import { buildMemoryInjection, type MemoryIntent } from '../memstore/injector.js';
+
+export function registerMemstoreRoutes(app: Express): void {
+  app.get('/api/memstore/summary', (_req, res) => {
+    try {
+      res.json({ ...memorySummary(), lastConsolidation: lastConsolidation() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/memstore', (req, res) => {
+    try {
+      const status = typeof req.query.status === 'string' ? (req.query.status as MemoryStatus | 'all') : 'all';
+      const scope = typeof req.query.scope === 'string' ? (req.query.scope as MemoryScope) : undefined;
+      const type = typeof req.query.type === 'string' ? (req.query.type as MemoryType) : undefined;
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const limit = Number(req.query.limit) || 100;
+      res.json({ memories: listMemories({ status, scope, type, q, limit }) });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/memstore/conflicts', (_req, res) => {
+    try {
+      res.json({ conflicts: listConflicts(true) });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/memstore/context', (req, res) => {
+    try {
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
+      const intent = (typeof req.query.intent === 'string' ? req.query.intent : 'startup') as MemoryIntent;
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const injection = buildMemoryInjection({ cwd, intent, query: q });
+      res.json({ injection });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  /**
+   * 论文句子不是记忆。
+   *
+   * 证据句子属于 library（知识/证据层），memory 只存「关于用户/项目/偏好/
+   * 决策」的稳定陈述。把一句话一键晋升为记忆会同时污染两边：记忆里混进
+   * 论文原文，而论文证据也失去了可追溯的出处。记忆需要引用论文证据时，走
+   * evidence_link 的 paper_id/span_id（由会话反思或人工创建记忆时附带），
+   * 而不是反过来从论文生成记忆。
+   */
+
+  /** 手动添加一条记忆（候选态，需审批后才生效）。 */
+  app.post('/api/memstore', (req, res) => {
+    try {
+      const b = req.body ?? {};
+      const type = typeof b.type === 'string' ? (b.type as MemoryType) : 'fact';
+      const scope = typeof b.scope === 'string' ? (b.scope as MemoryScope) : 'project';
+      const claim = typeof b.claim === 'string' ? b.claim.trim() : '';
+      const convKey = typeof b.convKey === 'string' ? b.convKey : '';
+      if (!claim) return res.status(400).json({ error: '缺少 claim' });
+      if (!convKey) return res.status(400).json({ error: '缺少证据来源 convKey（记忆必须有证据）' });
+      const mem = createMemory({
+        type,
+        scope,
+        scopeKey: typeof b.scopeKey === 'string' ? b.scopeKey : null,
+        claim,
+        confidence: 0.8,
+        author: 'user',
+        volatility: 'slow',
+        evidence: [{ convKey, quote: typeof b.evidence === 'string' ? b.evidence : claim }],
+        tags: ['manual'],
+      });
+      if (!mem) return res.status(400).json({ error: '创建失败（重复或缺少必填）' });
+      res.json({ ok: true, memory: mem });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/memstore/:id/evidence', (req, res) => {
+    try {
+      const m = getMemory(req.params.id ?? '');
+      if (!m) return res.status(404).json({ error: '记忆不存在' });
+      const evidence = getEvidence(m.id).map(e => ({
+        ...e,
+        paper_title: e.paper_id ? (getPaper(e.paper_id).paper?.title ?? null) : null,
+      }));
+      res.json({ memory: m, evidence });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memstore/:id/approve', (req, res) => {
+    try {
+      const by = typeof req.body?.by === 'string' ? req.body.by : 'user';
+      const m = approveMemory(req.params.id ?? '', by);
+      if (!m) return res.status(400).json({ error: '无法批准（不存在或缺少证据）' });
+      res.json({ ok: true, memory: m });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memstore/:id/invalidate', (req, res) => {
+    try {
+      const by = typeof req.body?.by === 'string' ? req.body.by : 'user';
+      const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+      const m = invalidateMemory(req.params.id ?? '', by, note);
+      if (!m) return res.status(404).json({ error: '记忆不存在' });
+      res.json({ ok: true, memory: m });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memstore/consolidate', (_req, res) => {
+    try {
+      res.json({ ok: true, summary: runConsolidation() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memstore/:id/reject', (req, res) => {
+    try {
+      const by = typeof req.body?.by === 'string' ? req.body.by : 'user';
+      const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+      const m = rejectMemory(req.params.id ?? '', by, note);
+      if (!m) return res.status(404).json({ error: '记忆不存在' });
+      res.json({ ok: true, memory: m });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memstore/:id/supersede', (req, res) => {
+    try {
+      const claim = typeof req.body?.claim === 'string' ? req.body.claim : '';
+      const evidenceText = typeof req.body?.evidence === 'string' ? req.body.evidence : '';
+      const convKey = typeof req.body?.convKey === 'string' ? req.body.convKey : '';
+      if (!claim.trim()) return res.status(400).json({ error: '缺少新断言 claim' });
+      if (!convKey) return res.status(400).json({ error: '缺少证据来源 convKey' });
+      const old = getMemory(req.params.id ?? '');
+      if (!old) return res.status(404).json({ error: '记忆不存在' });
+      const r = supersedeMemory(
+        old.id,
+        {
+          type: old.type,
+          scope: old.scope,
+          scopeKey: old.scope_key,
+          claim: claim.trim(),
+          confidence: 0.7,
+          author: 'user',
+          volatility: (old.volatility as 'stable' | 'slow' | 'fast') ?? 'slow',
+          evidence: [{ convKey, quote: evidenceText || claim.trim() }],
+        },
+        'user'
+      );
+      res.json({ ok: !!r.created, old: r.old, created: r.created });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memstore/conflicts/:id/resolve', (req, res) => {
+    try {
+      const keep = req.body?.keep === 'a' || req.body?.keep === 'b' || req.body?.keep === 'both' ? req.body.keep : null;
+      if (!keep) return res.status(400).json({ error: 'keep 必须是 a/b/both' });
+      const ok = resolveConflict(req.params.id ?? '', keep, 'user');
+      if (!ok) return res.status(400).json({ error: '冲突不存在或已解决' });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memstore/reflect', (req, res) => {
+    try {
+      const convKey = typeof req.body?.convKey === 'string' ? req.body.convKey : undefined;
+      const summary = reflect({ convKey });
+      res.json({ ok: true, summary });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+}

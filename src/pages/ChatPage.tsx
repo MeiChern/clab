@@ -1,0 +1,1332 @@
+import { useState, useRef, useLayoutEffect, useCallback, useMemo, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { MessagePlugin } from 'tdesign-react';
+/*
+ * 注意：chat 组件库的样式**不在这里引**，统一放在 main.tsx。
+ * 在这里引会让 TDesign 的 :root 变量随懒加载后注入，把首屏的品牌色盖掉。
+ */
+import {
+  Model,
+  Session,
+  Message,
+  PermissionMode,
+  CustomAgent,
+  RegisteredAgent,
+  OrchestrationMode,
+  AgentModelSource,
+  CliConfiguredModel,
+} from '../types';
+import { NewChatView } from '../components/NewChatView';
+import { SCENARIOS, getScenario, enforcementGap, isModeGap, supportLimitation } from '../scenarios';
+import { DEFAULT_IMAGE_MODEL, DEFAULT_IMAGE_SIZE } from '../imageOptions';
+import { ChatMessages } from '../components/ChatMessages';
+import { BlackboardBar } from '../components/BlackboardBar';
+import { ChatInput } from '../components/ChatInput';
+import { GroupChatHeader } from '../components/GroupChatHeader';
+import { GroupMemberPanel } from '../components/GroupMemberPanel';
+import { GroupSettingsPanel } from '../components/GroupSettingsPanel';
+import { ProcessPanel } from '../components/ProcessPanel';
+import { AgentDetailModal } from '../components/AgentDetailModal';
+import { PermissionGapNotice } from '../components/PermissionGapNotice';
+import { WorkflowDialog } from '../components/WorkflowDialog';
+import { DanglingNotice } from '../components/DanglingNotice';
+import { ResumeNotice } from '../components/ResumeNotice';
+import { useGroupChat } from '../hooks/useGroupChat';
+import type { DanglingConfirmInfo } from '../hooks/useChat';
+// A115：群头像（群设置里换的，存在 sessionFlags）
+import { useGroupAvatar, useGroupAvatarImage } from '../sessionFlags';
+import { useTranslation, type MessageKey } from '../i18n';
+import { bootPref, pushPrefs } from '../prefs';
+import { autoMinimizeMode, type PanelMode } from '../trace/panelGeometry';
+
+/** 权限模式词在提示里也要跟着界面语言走；判定仍用 `PermissionMode` 原值 */
+const PERMISSION_MODE_TEXT: Record<PermissionMode, MessageKey> = {
+  'default': 'chat.permission.default',
+  'acceptEdits': 'chat.permission.acceptEdits',
+  'plan': 'chat.permission.plan',
+  'bypassPermissions': 'chat.permission.bypass',
+};
+
+/**
+ * 在（可能嵌套的）shadow root 里找输入框的 `textarea`。
+ *
+ * 输入区的真实层级是
+ *   `t-chat-sender` → #shadow-root → `t-textarea` → #shadow-root → `textarea`
+ * 所以只钻一层是找不到的，必须逐层递归。同一个 shadow 里还有两个
+ * `input[type=file]`（附件选择器），这里**只认 textarea**，避免焦点落到
+ * 隐藏的文件框上。
+ */
+function findComposerTextarea(root: Element | ShadowRoot | null): HTMLTextAreaElement | null {
+  if (!root) return null;
+  // ⚠️ 传进来的是宿主元素时要**先进入它的 shadowRoot**：`host.querySelectorAll('*')`
+  // 只搜 light DOM，而 t-chat-sender / t-textarea 的 light DOM 都是空的。
+  const scope: ParentNode = root instanceof Element && root.shadowRoot ? root.shadowRoot : root;
+  const direct = scope.querySelector('textarea');
+  if (direct) return direct as HTMLTextAreaElement;
+  for (const el of scope.querySelectorAll('*')) {
+    const sr = (el as HTMLElement).shadowRoot;
+    if (!sr) continue;
+    const found = findComposerTextarea(sr);
+    if (found) return found;
+  }
+  return null;
+}
+
+interface ChatPageProps {
+  currentSession: Session | undefined;
+  models: Model[];
+  /**
+   * 模型清单的来源与可切换性（A151）。不传按「可选」处理 ——
+   * 只有 zcode 那条只读清单会传 `selectable: false`。
+   */
+  modelSource?: AgentModelSource;
+  /**
+   * 「本机 CLI 配置里写过的模型名」（自动发现并可选）。
+   * 由 App 按 agentIds 过滤后透传，继续交给 ChatInput → ModelSelectPopup
+   * 单独成一组、标「未验证」。不传 = 没有这一组。
+   */
+  configuredModels?: CliConfiguredModel[];
+  /**
+   * 标定一个「未验证」模型（A151 / P2）。
+   *
+   * 只有 qoder 家族会用到：官方清单里那些 CLI 没列出来的模型，点之前
+   * 得先真跑一次看 CLI 认不认。不传 = 未验证也可直接选（老调用点）。
+   */
+  onProbeModel?: (modelId: string) => Promise<{ ok: boolean; message?: string }>;
+  selectedModel: string;
+  agents: CustomAgent[];
+  /** 当前会话绑定的 Agent（用于消息流里的官方头像） */
+  currentAgent?: RegisteredAgent;
+  /** 按 id 反查注册表条目；群聊消息流里每个气泡各查自己的作者 */
+  getAgent: (id: string) => RegisteredAgent | undefined;
+  /**
+   * 注册表里的全部 Agent。
+   *
+   * 群成员栏的「邀请成员」要用它算出「谁还没进群」—— 只有 members 的话
+   * 面板就只能删人、永远加不回来。
+   */
+  allAgents: RegisteredAgent[];
+  /** 当前会话 id（群聊 hook 需要） */
+  currentSessionId: string | null;
+  /**
+   * 这个会话的消息是否已经拉过一轮。
+   *
+   * 用来区分「真的没有消息」和「消息还在路上」—— 前者该显示新建对话页，
+   * 后者只能显示骨架。判错的代价是一整屏闪烁（见下方 showNewChatView）。
+   */
+  messagesLoaded: boolean;
+  /** 追加/合并一条群聊消息 */
+  upsertGroupMessage: (sessionId: string, message: Message) => void;
+  isLoading: boolean;
+  inputValue: string;
+  permissionMode: PermissionMode;
+  onSendMessage: (message: string, newChatOptions?: NewChatOptions, onNavigate?: (path: string) => void) => void;
+  onStop: () => void;
+  onInputChange: (value: string) => void;
+  onModelChange: (modelId: string) => void;
+  onPermissionModeChange: (mode: PermissionMode) => void;
+  /** 群聊：改编排模式（本地 + PATCH 后端） */
+  onOrchestrationChange: (mode: OrchestrationMode) => void;
+  /** 群聊：改成员（本地 + PATCH 后端） */
+  onMembersChange: (agentIds: string[]) => void;
+  /** 群聊：改群名（本地 + PATCH 后端；本地空壳群只改内存） */
+  onRenameGroup: (title: string) => void;
+  /** 群设置：置顶 / 取消置顶 */
+  onTogglePin: (pinned: boolean) => void;
+  /**
+   * A62：改某个会话的思考强度档位（本地 + PATCH 后端）。
+   * 两个参数而不是一个：ChatPage 同时管着新对话与既有会话，
+   * 调它的人要能说清「改哪个会话」。
+   * 不传 = 输入框那颗下拉不渲染（调用方还没接上落库）。
+   */
+  onReasoningEffortChange?: (sessionId: string, value: string) => void;
+  /** 群设置：清空聊天记录，返回删除条数（-1 = 失败） */
+  onClearMessages: (sessionId: string) => Promise<number>;
+  onDelete: () => void;
+  /** A33：重新生成这条回复（一对一；群聊不传，按钮随之隐藏） */
+  onRegenerate?: (message: Message) => void;
+  /** A33：从这条消息处分支出一个新会话（同上，群聊不传） */
+  onBranch?: (message: Message) => void;
+  /**
+   * A119：给「还没发过消息的空壳会话」换 Agent。
+   *
+   * 为什么需要它：内容区只在 `currentSession` 存在时才渲染 ChatPage，
+   * 而空会话整页渲染的就是 NewChatView —— 所以「通讯录点发消息」这类
+   * 入口会**先建一条绑好 Agent 的空壳会话**再跳进来。此时新建页里那张
+   * Agent 卡片若只改自己的本地 state，点下去什么都不会发生（真正决定
+   * 用哪个 Agent 的是会话的 `agentId`），是个假控件。
+   *
+   * 只在该会话**一条消息都没有**时才会被调用 —— 聊过一半换 Agent 语义上
+   * 说不通：历史消息是前一个 Agent 的上下文。
+   * 不传 = 新建页的 Agent 卡片只做展示（调用方没接落库时的降级）。
+   */
+  onRebindAgent?: (agentId: string) => void;
+  /** 单栏（窄屏）模式下返回列表；宽屏不传 */
+  onBack?: () => void;
+  /**
+   * A207 补充：待确认的「上一轮指令未完成」。
+   *
+   * 卡片长在消息流里（不是模态弹窗），用户能边看上下文边答；
+   * 数据由 useChat 的 409 分支产出，答复经 onResolveResume 原样重发。
+   */
+  resumeConfirm?: DanglingConfirmInfo | null;
+  onResolveResume?: (choice: 'continue' | 'fresh' | 'skip' | 'cancel') => void;
+}
+
+interface NewChatOptions {
+  /** 仅新建会话时使用；既有会话传 `{ imageSize }` 即可（见 useChat 的注释） */
+  agentId?: string;
+  cwd?: string;
+  /** A62：新会话的思考强度档位（`''` = 用 CLI 默认） */
+  reasoningEffort?: string;
+  permissionMode?: PermissionMode;
+  /** P4：场景模板 id / 会话级 systemPrompt（可选，由场景入口预置） */
+  scenarioId?: string;
+  systemPrompt?: string;
+  /** P4-4：生图尺寸 / 模型（仅生图场景生效） */
+  imageSize?: string;
+  imageModel?: string;
+}
+
+/**
+ * 流式跟随的滞回阈值（px）。距底超过 48px 认定「用户主动上滑」，停止跟随；
+ * 回到 8px 以内才恢复。两个值必须留出间隔：只用一个阈值时，滚动条在
+ * 边界附近抖 1px 就会反复切换跟随状态。
+ */
+const SCROLL_UNSTICK_GAP = 48;
+const SCROLL_RESTICK_GAP = 8;
+
+export function ChatPage({
+  currentSession,
+  models,
+  modelSource,
+  configuredModels,
+  onProbeModel,
+  selectedModel,
+  agents,
+  currentAgent,
+  getAgent,
+  allAgents,
+  currentSessionId,
+  messagesLoaded,
+  upsertGroupMessage,
+  isLoading,
+  inputValue,
+  permissionMode,
+  onSendMessage,
+  onStop,
+  onInputChange,
+  onModelChange,
+  onPermissionModeChange,
+  onOrchestrationChange,
+  onMembersChange,
+  onRenameGroup,
+  onTogglePin,
+  onReasoningEffortChange,
+  onClearMessages,
+  onDelete,
+  onRegenerate,
+  onBranch,
+  onRebindAgent,
+  onBack,
+  resumeConfirm,
+  onResolveResume,
+}: ChatPageProps) {
+  const navigate = useNavigate();
+  const { t } = useTranslation();
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  /**
+   * 流式跟随状态（A1）。
+   *
+   * 用 ref 而不是 state 存「是否贴底」：`scroll` 事件里每帧都要读它，
+   * 放进 state 会让滚动本身触发重渲染。只有「回到最新」按钮的显隐需要
+   * 参与渲染，所以只有它用 state。
+   *
+   * ⚠️ `scroll` 回调只**判断**、不写 `scrollTop`。程序化贴底写在
+   *    ResizeObserver 里；如果滚动回调也写，就会和用户自己的滚动互相
+   *    推回去，形成自激振荡。
+   */
+  const stickToBottomRef = useRef(true);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  /**
+   * 2026-11-21 对齐 ZCode：回合进行中在右下角**悬浮进度 chips**
+   * （执行中 x · 完成 y）—— 从最后一条助手消息的工具块实时统计，
+   * 指令发出即出现（有步骤后），回合结束随 isStreaming 消失。
+   */
+  const turnChips = useMemo(() => {
+    if (!currentSession) return { running: 0, done: 0, total: 0 };
+    const last = currentSession.messages[currentSession.messages.length - 1];
+    // 块的两种形态：会话内是数组，落库后是 JSON 字符串（与 ChatMessages 的
+    // toBlocks 同一容错，这里只数工具块的状态，不需要完整解析）
+    const raw = (last as unknown as { blocks?: unknown } | undefined)?.blocks;
+    let blocks: Array<{ type?: string; status?: string }> = [];
+    if (Array.isArray(raw)) blocks = raw as Array<{ type?: string; status?: string }>;
+    else if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) blocks = parsed;
+      } catch {
+        /* 半截 JSON（流式中）就当没有 */
+      }
+    }
+    const tools = blocks.filter(b => b?.type === 'tool');
+    const running = tools.filter(b => b?.status === 'running' || b?.status === 'pending').length;
+    return { running, done: tools.length - running, total: tools.length };
+  }, [currentSession]);
+
+  /**
+   * 2026-11-22：右侧「过程」面板的数据源 —— 当前会话**最后一条助手消息**的
+   * blocks（与 ProcessFlow 同一份数据，历史消息刷新还原也能渲染）。
+   * 面板只在单聊显示（群聊走群成员/群设置面板，同槽位）。
+   */
+  const panelBlocks = useMemo(() => {
+    if (!currentSession || currentSession.kind === 'group') return [];
+    const msgs = currentSession.messages ?? [];
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const m = msgs[i];
+      if (m?.role === 'assistant' && m.blocks && m.blocks.length > 0) return m.blocks;
+    }
+    return [];
+  }, [currentSession]);
+  /** 面板是否显示（P 键切换，默认显示） */
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelSelected, setPanelSelected] = useState<string | null>(null);
+  /**
+   * 2026-11-22：过程面板四态。初值来自 preferences.json（首帧同步注入），
+   * 没设过的人默认右侧停靠；窄屏默认最小化。用户一旦手动改过就不再自动改。
+   */
+  const [panelMode, setPanelMode] = useState<PanelMode>(() => {
+    const saved = bootPref('processPanel');
+    if (saved?.mode) return saved.mode;
+    return typeof window !== 'undefined' && window.innerWidth < 1100 ? 'minimized' : 'right';
+  });
+  const [panelPos, setPanelPos] = useState(() => {
+    const saved = bootPref('processPanel');
+    return { x: saved?.x ?? 0, y: saved?.y ?? 0 };
+  });
+  const [panelMinPos, setPanelMinPos] = useState<{ x: number; y: number } | null>(() => {
+    const saved = bootPref('processPanel');
+    return saved?.minX != null && saved?.minY != null ? { x: saved.minX, y: saved.minY } : null;
+  });
+  const [panelRestore, setPanelRestore] = useState<'right' | 'top' | 'floating'>(
+    () => bootPref('processPanel')?.lastMode ?? 'right'
+  );
+  const panelPrefTouched = useRef(!!bootPref('processPanel'));
+  const changePanelMode = useCallback((m: PanelMode) => {
+    const restore = panelMode === 'minimized' ? panelRestore : (panelMode === 'top' || panelMode === 'floating' ? panelMode : 'right');
+    if (m === 'minimized' && panelMode !== 'minimized') setPanelRestore(restore);
+    setPanelMode(m);
+    panelPrefTouched.current = true;
+    pushPrefs({
+      processPanel: {
+        mode: m,
+        x: panelPos.x,
+        y: panelPos.y,
+        ...(panelMinPos ? { minX: panelMinPos.x, minY: panelMinPos.y } : {}),
+        ...(m === 'minimized' ? { lastMode: restore } : {}),
+      },
+    });
+  }, [panelMode, panelPos, panelMinPos, panelRestore]);
+  const changePanelPos = useCallback((p: { x: number; y: number }) => {
+    setPanelPos(p);
+    panelPrefTouched.current = true;
+    pushPrefs({
+      processPanel: {
+        mode: 'floating',
+        x: p.x,
+        y: p.y,
+        ...(panelMinPos ? { minX: panelMinPos.x, minY: panelMinPos.y } : {}),
+        lastMode: panelRestore,
+      },
+    });
+  }, [panelMinPos, panelRestore]);
+  const changePanelMinPos = useCallback((p: { x: number; y: number }) => {
+    setPanelMinPos(p);
+    panelPrefTouched.current = true;
+    pushPrefs({
+      processPanel: {
+        mode: 'minimized',
+        x: panelPos.x,
+        y: panelPos.y,
+        minX: p.x,
+        minY: p.y,
+        lastMode: panelRestore,
+      },
+    });
+  }, [panelPos, panelRestore]);
+  // 窄屏响应式只在用户没显式选过停靠形态时生效，避免每次拉窗口都覆盖用户选择
+  useEffect(() => {
+    if (panelPrefTouched.current) return;
+    const onResize = () => setPanelMode(m => autoMinimizeMode(window.innerWidth, m));
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  const panelStreaming = useMemo(() => {
+    if (!currentSession) return false;
+    const msgs = currentSession.messages ?? [];
+    return !!msgs[msgs.length - 1]?.isStreaming;
+  }, [currentSession]);
+  /**
+   * 2026-11-22 窄屏兜底：运行中用户翻到别处时，底部胶囊显示「执行中 · 步骤」。
+   * 取当前回合最后一个 running 的工具（命令优先，其次工具名）。
+   */
+  const runningStepLabel = useMemo(() => {
+    for (let i = panelBlocks.length - 1; i >= 0; i -= 1) {
+      const b = panelBlocks[i];
+      if (b?.type !== 'tool') continue;
+      if (b.status !== 'running' && b.status !== 'pending') continue;
+      const input = (b.input ?? {}) as Record<string, unknown>;
+      const cmd = typeof input.command === 'string' ? input.command.split('\n')[0] : '';
+      return cmd || b.name || '';
+    }
+    return '';
+  }, [panelBlocks]);
+  /**
+   * 快捷键（P 面板 / J K 上一步下一步 / 空格 跳当前步骤）。
+   * 参考页同款；输入框/文本框聚焦时不抢键（J/K/P 会让打字中断）。
+   * 步骤列表直接从 DOM 取（当前回合 ProcessFlow 渲染出的 data-flow-row）。
+   */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName ?? '';
+      if (/INPUT|TEXTAREA/.test(tag)) return;
+      const k = e.key.toLowerCase();
+      if (k === 'p') {
+        if (panelMode === 'minimized') changePanelMode(panelRestore);
+        else setPanelOpen(v => !v);
+        return;
+      }
+      if (!panelOpen) return;
+      const ids = [...document.querySelectorAll('[data-flow-row]')].map(el =>
+        el.getAttribute('data-flow-row') ?? ''
+      ).filter(Boolean);
+      if (ids.length === 0) return;
+      let i = ids.indexOf(panelSelected ?? '');
+      if (k === 'j') {
+        i = i < 0 ? 0 : Math.min(ids.length - 1, i + 1);
+        setPanelSelected(ids[i] ?? null);
+      } else if (k === 'k') {
+        i = i < 0 ? ids.length - 1 : Math.max(0, i - 1);
+        setPanelSelected(ids[i] ?? null);
+      } else if (e.key === ' ') {
+        // 空格：跳到当前正在运行的步骤（参考页「跳到当前」）
+        const run = ids.find(id =>
+          document.querySelector(`[data-flow-row="${id}"][data-flow-row-state="running"]`)
+        );
+        if (run) setPanelSelected(run);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [panelOpen, panelSelected, panelMode, panelRestore, changePanelMode]);
+  /**
+   * 2026-11-21：输入区改为**玻璃浮层**（内容从它底下滚过）后，滚动容器的
+   * 底部内边距与「回到最新」按钮的位置都要跟随输入区的实测高度 ——
+   * autosize + 附件条会变高，写死必错，ResizeObserver 现测。
+   */
+  const [inputHeight, setInputHeight] = useState(0);
+  const inputWrapRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = inputWrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setInputHeight(el.offsetHeight));
+    ro.observe(el);
+    setInputHeight(el.offsetHeight);
+    return () => ro.disconnect();
+  }, []);
+  /** 当前观察的内容根节点（`[data-msg-list]`），切视图时会被替换 */
+  const observedContentRef = useRef<HTMLElement | null>(null);
+
+  /** 硬贴底：不走 smooth。流式期间每帧都在移动目标，平滑动画永远追不上。 */
+  const pinToLatest = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    container.scrollTop = container.scrollHeight;
+  }, []);
+
+  const lastScrollHeightRef = useRef(0);
+  const handleScrollFollow = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const gap = container.scrollHeight - container.scrollTop - container.clientHeight;
+    // 输入浮层实测高度写回时 paddingBottom 会突然增大，scrollHeight 跟着涨；
+    // 这时的 gap 不是「用户上滑」，不能把贴底状态清掉（否则补一次贴底就没了）。
+    const grew = container.scrollHeight - lastScrollHeightRef.current > 8;
+    lastScrollHeightRef.current = container.scrollHeight;
+    if (gap > SCROLL_UNSTICK_GAP && !grew) {
+      if (stickToBottomRef.current) {
+        stickToBottomRef.current = false;
+        setShowJumpToLatest(true);
+      }
+    } else if (gap <= SCROLL_RESTICK_GAP) {
+      stickToBottomRef.current = true;
+      // 同一个值不重复提交，滚动事件每帧都在触发
+      setShowJumpToLatest(prev => (prev ? false : prev));
+    }
+  }, []);
+
+  // 新对话页面状态
+  const [newChatAgentId, setNewChatAgentId] = useState('default');
+  const [newChatCwd, setNewChatCwd] = useState('');
+  /**
+   * A62：新对话的思考强度档位。`''` = 用 CLI 自己的默认。
+   *
+   * 与 newChatCwd 一样只活在内存里（刷新即丢）—— 新会话还没建，
+   * 没地方可存；首条消息发出时才由 useChat 一并落库。
+   */
+  const [newChatReasoning, setNewChatReasoning] = useState('');
+  /**
+   * 群设置面板是否展开。
+   *
+   * 状态放在这里而不是 GroupChatHeader 里：面板现在是会话区右侧的**布局栏**
+   * （与成员栏同宽同起止），必须由会话区的所有者渲染，头部只剩一颗开关按钮。
+   * 2026-10-20 反馈：面板要跟成员栏一样大、并且把输入框一起挤窄。
+   */
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // 切会话时收起：群设置讲的是「这个群」，换了群还开着会指错对象
+  useEffect(() => {
+    setSettingsOpen(false);
+  }, [currentSessionId]);
+  // P4：选中的场景 id。选场景会预置推荐 Agent 与权限模式
+  const [newChatScenarioId, setNewChatScenarioId] = useState<string | undefined>(undefined);
+  // P4-4：生图选项。**跨场景保留** —— 用户在生图会话里挑了竖版，
+  // 切去别的会话再回来，不该被重置回正方形。
+  const [imageSize, setImageSize] = useState<string>(DEFAULT_IMAGE_SIZE);
+  const [imageModel, setImageModel] = useState<string>(DEFAULT_IMAGE_MODEL);
+  /**
+   * 点了哪个 Agent 的头像 → 弹它的详情（P7）。
+   *
+   * 群聊里一条消息一个作者，一对一里作者固定是会话绑定的 Agent，
+   * 两处都走这个 state + 一个 AgentDetailModal。头像本来就是「这是谁」
+   * 的最强暗示，点开看详情是用户的第一直觉 —— 以前这个手势是死的。
+   */
+  const [detailAgentId, setDetailAgentId] = useState<string | null>(null);
+
+  /** 选中/取消场景：预置推荐 Agent 与权限模式（用户随后仍可改） */
+  const handleSelectScenario = useCallback(
+    (scenarioId: string | undefined) => {
+      setNewChatScenarioId(scenarioId);
+      const sc = getScenario(scenarioId);
+      if (sc) {
+        if (sc.recommendedAgentId) setNewChatAgentId(sc.recommendedAgentId);
+        onPermissionModeChange(sc.permissionMode);
+      }
+    },
+    [onPermissionModeChange]
+  );
+
+  const isGroup = currentSession?.kind === 'group';
+  const memberIds = currentSession?.agentIds ?? [];
+  const orchestration = currentSession?.orchestration ?? 'dispatch';
+
+  /**
+   * 生图模式：会话已绑定生图场景，或在新对话页选中了生图场景。
+   *
+   * 判据用**场景**而不是 Agent：生图是独立 provider，与会话绑定的 Agent
+   * 无关（场景推荐 hermes 只是因为它声明了 image 能力）。用 Agent 判断会
+   * 让「在 hermes 会话里问代码问题」也走进生图通道。
+   */
+  const imageMode = currentSession?.scenarioId === 'image' || newChatScenarioId === 'image';
+
+  /** 群聊成员（反查注册表拿头像/名字/在线状态） */
+  const groupMembers = useMemo(
+    () => memberIds.map(id => getAgent(id)).filter((a): a is RegisteredAgent => !!a),
+    [memberIds, getAgent]
+  );
+  const onlineCount = useMemo(
+    () => groupMembers.filter(m => m.status.availability === 'ready').length,
+    [groupMembers]
+  );
+
+  // 群聊自己的发送通道：多 Agent、按编排模式调度，与一对一的 useChat 分开
+  const group = useGroupChat({
+    currentSessionId: currentSession?.id ?? null,
+    agentIds: memberIds,
+    orchestration,
+    // 本地新建的群还没落库，改名只能随首条消息一起交给后端（见 useGroupChat）
+    title: currentSession?.title,
+    upsertMessage: msg => {
+      if (!currentSessionId) return;
+      upsertGroupMessage(currentSessionId, msg);
+    },
+    onOrchestrationSync: mode => onOrchestrationChange(mode),
+  });
+
+  /** A41：动态工作流弹窗（只对群聊开放 —— 单聊没有「编排」可言） */
+  const [workflowOpen, setWorkflowOpen] = useState(false);
+  const openWorkflow = useCallback(() => {
+    if (!isGroup) {
+      MessagePlugin.info(t('chat.workflowGroupOnly'));
+      return;
+    }
+    setWorkflowOpen(true);
+  }, [isGroup, t]);
+
+  /**
+   * 打开会话时「直接落在最后一条」，之后新消息才做平滑滚动。
+   *
+   * ## 为什么原来会「从第一条划到最后一条」
+   *
+   * 之前只有一句 `scrollIntoView({ behavior: 'smooth' })`，挂在
+   * `currentSession.messages` 上。切会话时消息是异步取回来的：
+   *   ① 先渲染 0 条（容器滚动位置 = 0，也就是顶部）；
+   *   ② 消息到了 → 依赖变化 → 触发**平滑**滚动 → 用户看到一条长动画
+   *      从第一条一路滑到最后一条。
+   * 会话越长，这段动画越久，观感上像「页面自己在翻页」。
+   *
+   * ## 现在的判据
+   *
+   * 一个 ref 记住「上一次渲染的会话 id」，id 一变就置 `pendingJump`：
+   * 等消息真的到了（`length > 0`）用 `behavior: 'auto'` **一次跳到底**，
+   * 然后清掉标记。之后同一会话里的新消息才走 smooth —— 那时用户已经在
+   * 底部附近，平滑滚动是「跟着新内容走」，不是「重新翻一遍聊天记录」。
+   *
+   * ⚠️ A24 修：这两个 ref 的复位原先写在 `useEffect` 里，而滚动本身在
+   *    `useLayoutEffect` 里 —— **布局 effect 先跑，此时标记还是上一个会话
+   *    留下的 false**，于是切到一个「消息已在缓存里」的会话时走的是 smooth
+   *    分支：整段历史从第一条平滑滚到最后一条，正是原话里的「页面跳动」。
+   *    现在把 id 比对放进同一个布局 effect，切会话的那一帧必定是硬跳。
+   *
+   * 空会话（新群 / 新对话）不会卡住：`length === 0` 时直接 return，
+   * 标记留到首条消息进来时才消费。
+   */
+  const lastSessionIdRef = useRef<string | undefined>(undefined);
+  const pendingJumpRef = useRef(true);
+
+  /**
+   * 知识库来源卡的「回到原对话」会带 `#msg-<messageId>`。
+   * 只按主键定位，不把来源卡的脱敏正文塞回消息流。
+   */
+  const jumpToHashTarget = useCallback((): boolean => {
+    const hash = window.location.hash;
+    if (!hash.startsWith('#msg-')) return false;
+    const messageId = hash.slice('#msg-'.length);
+    if (!messageId) return false;
+    const target = document.querySelector<HTMLElement>(
+      `[data-message-id="${CSS.escape(messageId)}"]`
+    );
+    if (!target) return false;
+    target.scrollIntoView({ behavior: 'auto', block: 'center' });
+    return true;
+  }, []);
+
+  /**
+   * ⚠️ 必须是 `useLayoutEffect`，不能是 `useEffect`。
+   *
+   * 消息是**异步**取回来的：`useEffect` 在浏览器绘制之后才跑，所以用户
+   * 会先看到一帧「消息停在顶部」，再被拽到底部 —— 会话越长这一帧越明显，
+   * 观感就是「打开聊天记录时闪了一下」。`useLayoutEffect` 在绘制前把
+   * 滚动位置定好，这一帧根本不存在。
+   *
+   * `inputHeight` 也必须在依赖里：切会话首帧先按 paddingBottom=0 贴底，
+   * 随后输入浮层实测高度写回、paddingBottom 增加 ~130px，滚动高度变大，
+   * 而 `[data-msg-list]` 本身高度没变 —— 只观察内容的 ResizeObserver
+   * 不会触发，底部就留下一条空档。输入高度进来后这里再贴一次。
+   */
+  useLayoutEffect(() => {
+    const sessionId = currentSession?.id;
+    // 切会话：标记必须在**同一次布局 effect 里**置位，不能等 passive effect
+    if (lastSessionIdRef.current !== sessionId) {
+      lastSessionIdRef.current = sessionId;
+      pendingJumpRef.current = true;
+      // 新会话必定落在底部，「跟随」状态跟着复位（否则上一个会话里
+      // 上滑留下的 false 会让新会话永远不跟）
+      stickToBottomRef.current = true;
+      setShowJumpToLatest(false);
+    }
+
+    const el = messagesEndRef.current;
+    const container = scrollContainerRef.current;
+    if (!el || !container) return;
+
+    // 注意：消息容器带 24px 底部内边距（p-6），`scrollIntoView(block:end)`
+    // 对齐的是「零高度锚点的底部」，会停在 padding 之上，留下约 23px 空档，
+    // 看着没贴底。所以直接拉 scrollTop 到 scrollHeight，确保真正贴底。
+    const snapToBottom = () => {
+      container.scrollTop = container.scrollHeight;
+    };
+
+    // 知识库回跳优先于「落到底部」：先渲染出的消息里已经有目标锚点时直接定位
+    if ((currentSession?.messages.length ?? 0) > 0 && jumpToHashTarget()) {
+      pendingJumpRef.current = false;
+      return;
+    }
+
+    if (pendingJumpRef.current) {
+      if ((currentSession?.messages.length ?? 0) === 0) return;
+      pendingJumpRef.current = false;
+      snapToBottom();
+      // 图片 / 代码块 / markdown 的高度是**渲染后**才确定的，
+      // 首帧跳到底可能还差一截。下一帧再补一次，用户看不到中间过程。
+      requestAnimationFrame(snapToBottom);
+      return;
+    }
+
+    /**
+     * A1：流式跟随不再用 `scrollIntoView({ behavior: 'smooth' })`。
+     *
+     * 流式期间每次消息提交（约一帧一次）都会重跑这个 effect，而 smooth
+     * 动画的每段都被下一个目标打断 —— 画面表现为内容在底部附近持续抖动，
+     * 且用户手动上滑会被强行拽回。现在只有「贴底」状态才写一次 scrollTop，
+     * 上滑后彻底放手。
+     *
+     * 高度变化本身由下面的 ResizeObserver 兜（平滑揭示、轨迹折叠、图片
+     * 渲染都发生在消息数组不变的时候）。
+     */
+    if (stickToBottomRef.current) snapToBottom();
+  }, [currentSession?.id, currentSession?.messages, jumpToHashTarget, inputHeight]);
+
+  /**
+   * A1：内容高度变化时贴底。
+   *
+   * 为什么必须单独观察高度：正文的匀速揭示按 32ms 增长、轨迹折叠是 200ms
+   * 动画、图片/代码块是渲染后才定高 —— 这些都不改 `messages` 数组，上面
+   * 那个布局 effect 不会被触发。只靠消息数组，用户看到的是「文字自己往上
+   * 顶一截，等下一次 token 才被拽回来」。
+   *
+   * 观察目标是消息列表根节点（`data-msg-list`，高度 = 内容高度），不是滚动
+   * 容器（它高度恒定，永远不触发）。切换新对话/加载骨架时根节点会被替换，
+   * 用 MutationObserver 重新挂一次，比把 ref 一路透传下去改动面小。
+   */
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    let ro: ResizeObserver | null = null;
+    const attach = () => {
+      const content = container.querySelector<HTMLElement>('[data-msg-list]');
+      if (!content || content === observedContentRef.current) return;
+      observedContentRef.current = content;
+      ro?.disconnect();
+      ro = new ResizeObserver(() => {
+        // 只在用户仍处于底部时贴；否则阅读中的位置会被强行拽走
+        if (stickToBottomRef.current) container.scrollTop = container.scrollHeight;
+      });
+      ro.observe(content);
+    };
+
+    attach();
+    const mo = new MutationObserver(attach);
+    mo.observe(container, { childList: true });
+    return () => {
+      ro?.disconnect();
+      mo.disconnect();
+      observedContentRef.current = null;
+    };
+  }, []);
+
+  // 同一个会话里点「回到原对话」只会改 hash，不会重挂载页面；补一个监听。
+  useEffect(() => {
+    const onHashChange = () => {
+      jumpToHashTarget();
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [jumpToHashTarget]);
+
+  // 处理发送消息
+  const handleSend = useCallback((message: string) => {
+    if (!currentSession) {
+      // 新对话
+      onSendMessage(message, {
+        agentId: newChatAgentId,
+        cwd: newChatCwd,
+        // A62：新会话的档位。模型没有档位表时这里是 ''，等价于不设置
+        reasoningEffort: newChatReasoning,
+        permissionMode: permissionMode,
+        // P4：把场景注入的 systemPrompt 一并带出，落库并优先于 Agent 自带
+        scenarioId: newChatScenarioId,
+        systemPrompt: getScenario(newChatScenarioId)?.systemPrompt,
+        // P4-4：生图选项（非生图场景会被后端忽略）
+        imageSize,
+        imageModel,
+      }, (path) => {
+        // 重置新对话选项
+        setNewChatAgentId('default');
+        setNewChatCwd('');
+        setNewChatReasoning('');
+        setNewChatScenarioId(undefined);
+        navigate(path);
+      });
+    } else if (isGroup) {
+      // 群聊走自己的编排端点。
+      //
+      // ⚠️ 必须自己清空输入框。一对一路径靠 useChat 里的 setInputValue('')
+      //    收尾，而群聊根本不经过 useChat —— 早先漏了这一步，指令发出去
+      //    还留在输入框里，用户以为没发成功，再按一次回车就发了两遍。
+      //    先清空再发：发送是异步的，等它返回再清会让输入框在整段流式
+      //    期间一直挂着旧文本。
+      onInputChange('');
+      void group.sendGroupMessage(message);
+    } else if (imageMode) {
+      // 既有生图会话：只需带尺寸/模型，其余由会话自身决定
+      onSendMessage(message, { imageSize, imageModel });
+    } else {
+      onSendMessage(message);
+    }
+  }, [
+    currentSession,
+    isGroup,
+    imageMode,
+    imageSize,
+    imageModel,
+    newChatAgentId,
+    newChatCwd,
+    newChatReasoning,
+    newChatScenarioId,
+    permissionMode,
+    onSendMessage,
+    onInputChange,
+    group.sendGroupMessage,
+    navigate,
+  ]);
+
+  /**
+   * 引用（A34）：把消息里选中的一段文字以 Markdown 引用块追加到输入框。
+   *
+   * 保留用户已经输入的内容（空行分隔），多行逐行加 `> `。不覆盖、不清空 ——
+   * 「引用」是补充上下文，不是替换用户正在写的东西。
+   */
+  const handleQuote = useCallback(
+    (text: string) => {
+      const t = text.trim();
+      if (!t) return;
+      const quoted = t.split('\n').map(line => `> ${line}`).join('\n');
+      const base = inputValue.replace(/\s+$/, '');
+      onInputChange(base ? `${base}\n\n${quoted}\n` : `${quoted}\n`);
+    },
+    [inputValue, onInputChange]
+  );
+
+  /**
+   * 编辑用户消息（A49）：把这条消息的内容**填回输入框**，并把焦点送进去。
+   *
+   * 语义边界（不冒充「就地改并重跑」）：原消息留在历史里，改完按回车是
+   * 一条新消息。真正的「改原文 + 重跑」需要后端截断会话再重放，属于另一
+   * 件事 —— 这里不假装有。
+   *
+   * 为什么焦点要手动给：输入区是 TDesign 的 `t-chat-sender`，正文在
+   * **两层** shadow root 里（`t-chat-sender` → `t-textarea` → `textarea`），
+   * React 侧拿不到内部 ref。这里逐层往下钻着找，找不到就算了（不影响
+   * 「内容已填回」这个主行为）。
+   *
+   * ⚠️ 不能只写 `querySelector('textarea, input')`：`t-chat-sender` 的
+   * shadow 里还有两个 `input[type=file]`（附件选择器），按顺序会先命中它们，
+   * 焦点就被送进一个隐藏的文件框 —— 看起来「点了编辑但没反应」。
+   */
+  const handleEditMessage = useCallback(
+    (message: Message) => {
+      onInputChange(message.content ?? '');
+      // 等这一帧渲染完再聚焦，否则 focus 会被随后的 value 更新打断
+      requestAnimationFrame(() => {
+        const textarea = findComposerTextarea(document.querySelector('t-chat-sender'));
+        if (!textarea) return;
+        textarea.focus();
+        // 光标落到末尾：接着改比从头改更常见
+        const end = textarea.value.length;
+        textarea.setSelectionRange(end, end);
+      });
+    },
+    [onInputChange]
+  );
+
+  /**
+   * 停止按钮的落点（A122）。
+   *
+   * 以前群聊这里给的是 `undefined`，于是下面 `handleStop ?? onStop` 把群聊的
+   * 停止也接到了 1:1 的把手上 —— 而那一轮有多个 run、走的是另一条流，
+   * 1:1 的把手根本不知道它们的 id，点了等于没点。停哪一轮，就必须由跑它的那个 hook 来停。
+   */
+  const handleStop = isGroup ? group.stopRun : onStop;
+  const loading = isGroup ? group.isLoading : isLoading;
+
+  /**
+   * 是否显示「新建对话」页（场景卡片）。
+   *
+   * ## 为什么必须带 `messagesLoaded`
+   *
+   * 原来的判据只有 `messages.length === 0`。而打开一个已有会话时，
+   * 列表里那条会话的 `messages` 一开始就是**空数组**（消息是随后 GET 回来的），
+   * 于是：
+   *   ① 首帧 → 判定「空会话」→ 渲染整页场景卡片；
+   *   ② 消息到了 → 判定「有消息」→ 换成聊天记录。
+   * 两屏内容完全不同的整页切换，就是原话里的「打开聊天记录会屏闪」。
+   *
+   * 现在只有**真的拉过一轮且确实为空**才算新对话；没拉过就显示骨架。
+   */
+  const showNewChatView =
+    !currentSession ||
+    (messagesLoaded && currentSession.messages.length === 0 && !isGroup);
+  /** 消息还在路上：占位骨架，不做任何「换一整屏」的动作 */
+  const showMessagesSkeleton = !!currentSession && !showNewChatView && !messagesLoaded;
+
+  /**
+   * A119：新建页该高亮哪个 Agent —— 空会话以**会话自身**为准。
+   *
+   * 背景：进入新建页的唯一路径是先建一条空壳会话（见 App 的
+   * handleStartChatWith / handleNewSessionInProject），Agent 在那时就已经
+   * 绑在会话上了。而 NewChatView 的选中态读的是 `newChatAgentId`
+   * （默认 `'default'`）。两条来源不一致时，界面指着 default、实际发出去
+   * 却用会话的 agentId —— 用户看到的是「从 A 的资料页点了发消息，结果在
+   * 跟 default 聊」，而消息其实进了 A 的会话。
+   *
+   * 所以：会话为空 → 用会话的 agentId；没有会话时退回本地 state
+   * （保留给「内容区将来改成无会话也渲染新建页」的可能）。
+   * 首条消息发出后 `messages.length > 0`，这里立刻退回本地 state。
+   */
+  const draftAgentId =
+    currentSession && currentSession.messages.length === 0 ? currentSession.agentId : undefined;
+  const effectiveNewChatAgentId = draftAgentId ?? newChatAgentId;
+
+  /**
+   * A119：新建页里点 Agent 卡片。
+   *
+   * 本地 state 与空壳会话**两处都要改**：前者管界面高亮，后者才真正决定
+   * 用谁（useChat 里 `currentAgentId = currentSession?.agentId`）。
+   * 只改前者 = 假控件；只改后者 = 高亮要等一次无关重渲染才跟上。
+   */
+  const handleSelectNewChatAgent = useCallback(
+    (agentId: string) => {
+      setNewChatAgentId(agentId);
+      if (currentSession && currentSession.messages.length === 0) {
+        onRebindAgent?.(agentId);
+      }
+    },
+    [currentSession, onRebindAgent]
+  );
+
+  // 指定模式下的提示：不 @ 任何人就没人会被唤醒
+  const mentionHint =
+    orchestration === 'mention' && groupMembers.length > 1
+      ? t('chat.mentionHint')
+      : undefined;
+
+  /**
+   * 会话中的实时权限缺口（P4-5：提示不再只出现在新建对话页）。
+   *
+   * 原来这条提示只挂在 NewChatView 上，但会话里同样能改权限模式
+   * （ChatInput 的选择器），群聊还能改成员 —— 承诺在各种入口都可能落不了地，
+   * 只在新建页看得到，等于大部分时间看不到。
+   *
+   * 单聊取两级：
+   *   ① 会话绑定场景的缺口（问答场景 + 落不了只读的 Agent）；
+   *   ② 当前权限模式对会话 Agent 的缺口（实时切换后立即生效）。
+   * 群聊：当前模式 × 每个成员的强制能力，点出具体是谁不行。
+   */
+  const livePermissionGap = useMemo(() => {
+    if (isGroup) {
+      const weak = groupMembers.filter(m => isModeGap(permissionMode, m.permissionSupport));
+      if (weak.length === 0) return null;
+      const names = weak.map(m => m.name).join(t('contacts.memberSeparator'));
+      const reason = supportLimitation(weak[0].permissionSupport);
+      return t('chat.permissionGap.group', { mode: t(PERMISSION_MODE_TEXT[permissionMode]), names, reason });
+    }
+    const scenarioGap = enforcementGap(
+      getScenario(currentSession?.scenarioId),
+      currentAgent?.permissionSupport
+    );
+    if (scenarioGap) return scenarioGap;
+    if (isModeGap(permissionMode, currentAgent?.permissionSupport)) {
+      return t('chat.permissionGap.agent', { mode: t(PERMISSION_MODE_TEXT[permissionMode]), reason: supportLimitation(currentAgent?.permissionSupport) });
+    }
+    return null;
+  }, [isGroup, groupMembers, permissionMode, currentSession?.scenarioId, currentAgent, t]);
+
+  /**
+   * 群名。没起名的群用成员名兜底 —— 与消息列表、通讯录群聊目录同一套口径，
+   * 否则同一个群在三个地方叫三个名字。
+   *
+   * 提成变量是因为它现在有两个消费者：会话头部和右侧群设置面板的栏头。
+   */
+  const groupTitle =
+    currentSession?.title || groupMembers.map(m => m.name).join(t('contacts.memberSeparator')) || t('chat.groupFallback');
+
+  // A115：群头像。用 Hook 而不是直接读 —— 群设置面板就在本组件里，
+  // 用户点「换头像」后这里必须立刻跟着变，否则要等一次无关重渲染。
+  const groupAvatar = useGroupAvatar(currentSession?.id);
+  // 2026-11-12：自定义图片头像，渲染链 image > 预设 > 拼贴。
+  const groupAvatarImage = useGroupAvatarImage(currentSession?.id);
+
+  /** 过程面板四种形态共用同一份数据与回调，避免两处渲染口径漂移 */
+  const processPanelProps = {
+    blocks: panelBlocks,
+    isStreaming: panelStreaming,
+    open: panelOpen,
+    selectedId: panelSelected,
+    onSelectStep: setPanelSelected,
+    mode: panelMode,
+    pos: panelPos,
+    minPos: panelMinPos ?? undefined,
+    onModeChange: changePanelMode,
+    onPosChange: changePanelPos,
+    onMinPosChange: changePanelMinPos,
+    restoreMode: panelRestore,
+    inputHeight,
+  };
+
+  return (
+    <>
+      {/* 群聊头部：群头像（图片/预设/成员拼贴）+ 编排模式切换，替代一对一的单人头部 */}
+      {isGroup && currentSession && (
+        <GroupChatHeader
+          title={groupTitle}
+          members={groupMembers}
+          onlineCount={onlineCount}
+          orchestration={orchestration}
+          onOrchestrationChange={onOrchestrationChange}
+          onRename={onRenameGroup}
+          onShowAgentDetail={setDetailAgentId}
+          settingsOpen={settingsOpen}
+          onSettingsOpenChange={setSettingsOpen}
+          onBack={onBack}
+          onOpenWorkflow={openWorkflow}
+          // A115：群头像。用户在群设置里换的，头部 leading 据此切成一整颗
+          groupAvatar={groupAvatar}
+          groupAvatarImage={groupAvatarImage}
+          sessionId={currentSession.id}
+          // A225：绑定了工作目录才具备并行隔离的前提（是否 git 仓库由服务端
+          // 每轮复核，不满足时以群提示说明并退回共享目录）
+          worktreeAvailable={!!currentSession.cwd}
+        />
+      )}
+
+      {/* 点头像弹出的 Agent 详情弹窗：群聊与一对一消息流共用 */}
+      <AgentDetailModal
+        open={!!detailAgentId}
+        agent={detailAgentId ? getAgent(detailAgentId) : undefined}
+        onClose={() => setDetailAgentId(null)}
+      />
+
+      {/* A41：动态工作流。脚本里的每次调用都作为普通气泡落在本会话 */}
+      <WorkflowDialog
+        open={workflowOpen}
+        onClose={() => setWorkflowOpen(false)}
+        sessionId={currentSessionId}
+        memberIds={memberIds}
+        memberNames={groupMembers.map(m => m.name)}
+        running={group.isLoading}
+        onRun={source => {
+          setWorkflowOpen(false);
+          void group.runWorkflowScript(source);
+        }}
+      />
+
+      {/* 会话区：消息 + 输入区，群聊时右侧再挂一条成员栏。
+          `relative` 是给成员栏的折叠热区做定位基准的（折叠后它 absolute
+          贴在右缘，见 GroupMemberPanel 的注释）。
+          `data-chat-page`：打靶脚本用它数「会话页被挂载了几次」——
+          从设置页切回消息栏时，这个页面**一次都不该**挂起来（见 App.tsx
+          的 handleNavigate 注释）。 */}
+      <div data-chat-page data-panel-mode={panelMode} className="relative flex min-h-0 flex-1">
+        {/* 输入浮层是这一列的 absolute 子元素；这一列必须 relative，
+            否则它会以 data-chat-page 为包含块、铺到右侧面板底下。
+            2026-11-22：a215 量出的 121px 左右偏移就是这个原因。 */}
+        <div
+          className="relative flex min-w-0 flex-1 flex-col"
+          /* 吸顶面板改为与四种形态共用同一个 DOM 实例后，不再在流里占位；
+             这里给正文列让出同样的高度，避免第一条消息被盖住。 */
+          style={!isGroup && panelMode === 'top' ? { paddingTop: 52 } : undefined}
+        >
+          {/* A1：滚动区外面再包一层 `relative`，只为给「回到最新」提供定位
+              基准 —— 按钮不能挂在滚动容器**内部**，那样它会跟着内容一起滚走。
+              `flex-col + min-h-0` 与原结构等价，滚动容器仍然是唯一的
+              `data-chat-scroll`。 */}
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {/* 消息区域。`data-chat-scroll` 是给打靶脚本量的：
+              切换会话时这个容器的 scrollTop 变了几次（换成平滑滚动会动
+              几十次，见 useLayoutEffect 里的 pendingJump 说明）。
+
+              `[overflow-anchor:none]`：贴底由我们自己接管（scrollTop 写入 +
+              ResizeObserver）。不关掉浏览器的滚动锚定，它会在同一帧再改写
+              一次 scrollTop，两个策略互相打架，表现为底部轻微来回。
+              `[scrollbar-gutter:stable]`：滚动条从无到有时不改变内容宽度。
+              正文是中文整段折行，宽度少 15px 会整篇重排一次。 */}
+          <div
+            ref={scrollContainerRef}
+            data-chat-scroll
+            className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-6 [overflow-anchor:none] [scrollbar-gutter:stable]"
+            style={{ paddingBottom: inputHeight ? inputHeight + 8 : undefined }}
+            onScroll={handleScrollFollow}
+          >
+            {showNewChatView ? (
+              <NewChatView
+                agents={agents}
+                models={models}
+                selectedModel={selectedModel}
+                newChatAgentId={effectiveNewChatAgentId}
+                newChatCwd={newChatCwd}
+                newChatReasoning={newChatReasoning}
+                newChatPermissionMode={permissionMode}
+                scenarios={SCENARIOS}
+                selectedScenarioId={newChatScenarioId}
+                onSelectModel={onModelChange}
+                onSelectAgent={handleSelectNewChatAgent}
+                onSetCwd={setNewChatCwd}
+                // A62：新对话也能先定档位。模型没有档位表时 NewChatView
+                // 内部不渲染这颗下拉，这里传了也不会显示
+                onSetReasoning={setNewChatReasoning}
+                onSetPermissionMode={onPermissionModeChange}
+                onSelectScenario={handleSelectScenario}
+              />
+            ) : showMessagesSkeleton ? (
+              <MessagesSkeleton />
+            ) : (
+              <>
+                {isGroup && currentSession && (
+                  <BlackboardBar sessionId={currentSession.id} />
+                )}
+                <ChatMessages
+                messages={currentSession!.messages}
+                models={models}
+                messagesEndRef={messagesEndRef}
+                getAgent={getAgent}
+                agent={currentAgent}
+                groupMode={isGroup}
+                imageMode={imageMode}
+                onShowAgentDetail={setDetailAgentId}
+                // A33：重新生成 / 分支。群聊里这两个能力不接
+                // （语义说不清，见 App.tsx 的同名注释），不传即不渲染按钮。
+                onRegenerate={onRegenerate}
+                onBranch={onBranch}
+                // A34：选中文字 → 复制 / 引用到输入框
+                onQuote={handleQuote}
+                // A49：用户消息下方的「编辑」→ 内容填回输入框
+                onEditMessage={handleEditMessage}
+                // A36：后台任务胶囊点「查看」时跳到那个还在跑的会话
+                onOpenSession={sessionId => navigate(`/chat/${sessionId}`)}
+                currentSessionId={currentSessionId}
+                // 审批卡卡头「{name} 请求」（2026-11-18 内嵌化）：卡片长在
+                // 消息流里，会话名由这里递下去
+                sessionTitle={currentSession?.title ?? ''}
+                // A97：验证面板要按这个目录探测「能跑哪些检查」
+                sessionCwd={currentSession?.cwd}
+              />
+              </>
+            )}
+
+            {/* A207 补充（方案 C）：悬空回合只在对话流里留一条 38px 状态行，
+                点「查看处理」才弹出轻量对话框；状态行跟着消息一起滚 ——
+                滚动离开再回来、切走再切回、刷新后（useChat 落了 localStorage）
+                都仍然在，用户能看出 agent 卡在哪一步。群聊走另一条编排链路，不接。 */}
+            {!isGroup && resumeConfirm && onResolveResume && (
+              <ResumeNotice info={resumeConfirm} onChoose={onResolveResume} />
+            )}
+          </div>
+
+          {/* A1：用户上滑后不再抢滚动，改为给一个显式入口。
+              点击是**硬贴底**（同一帧到位），不用 smooth —— 平滑动画在
+              流式期间会被下一次内容增长打断，正好又变成要消除的那种抖动。 */}
+          {showJumpToLatest && (
+            <button
+              type="button"
+              data-jump-latest
+              onClick={() => {
+                stickToBottomRef.current = true;
+                setShowJumpToLatest(false);
+                pinToLatest();
+              }}
+              className="absolute left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3 py-1.5 text-caption shadow-md transition-colors"
+              style={{
+                /* 2026-11-21：输入区改为玻璃浮层后，按钮要浮在玻璃上方而不是
+                    被它盖住 —— bottom 跟随输入区实测高度。 */
+                bottom: inputHeight ? inputHeight + 16 : 16,
+                backgroundColor: 'var(--tc-surface-content)',
+                border: '1px solid var(--tc-hairline)',
+                color: 'var(--td-text-color-secondary)',
+              }}
+            >
+              {/* 2026-11-22 窄屏兜底：运行中显示「执行中 · 步骤」，点击回到底部；
+                  非运行中仍是「回到最新」原语义。 */}
+              {panelStreaming ? (
+                <span data-running-pill>
+                  {t('chat.flow.runningPill', { step: runningStepLabel || t('chat.flow.panelRunning') })}
+                </span>
+              ) : (
+                t('chat.jumpToLatest')
+              )}
+            </button>
+          )}
+          </div>
+
+          {/* A100：上一轮没有产出回复。只在「最后一条是 user 且没有活跃 run」时
+              由后端算出并返回 —— 刷新/重启后仍然成立，因为它查的是库里的消息
+              顺序而不是内存里的运行态。群聊走另一条编排链路，这里不接。
+
+              `dangling` 是**加载时**的快照，这一轮跑成功后不会自动消失，
+              所以再拿本地消息顺序校验一次：最后一条真的是 user 才显示。
+              没有这道校验，用户发完新消息、回答到了，横幅还会再冒出来。 */}
+          {/*
+            输入区域。
+            A62：思考强度两颗 prop 见下面 —— 既有会话读库里的值，改了立刻 PATCH；
+            没接 onReasoningEffortChange、或当前模型没有档位表时，
+            ChatInput 内部不渲染那颗下拉。
+          */}
+          {/* 2026-11-21 对齐 ZCode：回合进行中的悬浮进度 chips（右下角，
+              跟随玻璃输入浮层上缘）。数据来自最后一条助手消息的工具块。 */}
+          {loading && turnChips.total > 0 && (
+            <div
+              className="absolute right-4 z-20 flex items-center gap-1.5"
+              style={{ bottom: (inputHeight || 0) + 12 }}
+              data-turn-chips
+            >
+              {turnChips.running > 0 && (
+                <span
+                  className="flex items-center rounded-full px-3 py-1.5 text-caption shadow-md"
+                  style={{
+                    backgroundColor: 'var(--tc-surface-content)',
+                    border: '1px solid var(--tc-hairline)',
+                    color: 'var(--td-text-color-secondary)',
+                  }}
+                >
+                  {t('chat.trace.chipRunning', { n: turnChips.running })}
+                </span>
+              )}
+              <span
+                className="flex items-center rounded-full px-3 py-1.5 text-caption shadow-md"
+                style={{
+                  backgroundColor: 'var(--tc-surface-content)',
+                  border: '1px solid var(--tc-hairline)',
+                  color: 'var(--td-text-color-secondary)',
+                }}
+              >
+                {t('chat.trace.chipDoneShort', { n: turnChips.done })}
+              </span>
+            </div>
+          )}
+
+          {/* 2026-11-21：输入区改为玻璃浮层（absolute 覆在滚动内容之上，
+              圆角只在上方）—— 滚动区加等高内边距，正文从玻璃底下滚过。
+              「上一轮指令未完成」横幅也搬进浮层：留在流里会被玻璃盖住。 */}
+          <div ref={inputWrapRef} className="absolute inset-x-0 bottom-0 z-10">
+          {!isGroup &&
+            currentSession?.dangling &&
+            !loading &&
+            currentSession.messages[currentSession.messages.length - 1]?.role === 'user' && (
+              <DanglingNotice at={currentSession.dangling.at} />
+            )}
+          <ChatInput
+            inputValue={inputValue}
+            selectedModel={selectedModel}
+            models={models}
+            modelSource={modelSource}
+            configuredModels={configuredModels}
+            onSelectUnverified={onProbeModel}
+            isLoading={loading}
+            permissionMode={permissionMode}
+            onSend={handleSend}
+            onStop={handleStop ?? onStop}
+            onChange={onInputChange}
+            onModelChange={onModelChange}
+            onPermissionModeChange={onPermissionModeChange}
+            reasoningEffort={currentSession?.reasoningEffort ?? ''}
+            onReasoningEffortChange={
+              onReasoningEffortChange && currentSession && !isGroup
+                ? v => onReasoningEffortChange(currentSession.id, v)
+                : undefined
+            }
+            // 群聊：成员 chip 条 + 不用选单一模型
+            mentionMembers={isGroup ? groupMembers : undefined}
+            mentionHint={mentionHint}
+            // P4-5：会话中的权限强制缺口（生图模式下 ChatInput 内部会忽略）
+            permissionGap={livePermissionGap}
+            // P4-4：生图模式（输入区切成「描述 → 生图」）
+            imageMode={imageMode}
+            imageSize={imageSize}
+            imageModel={imageModel}
+            onImageSizeChange={setImageSize}
+            onImageModelChange={setImageModel}
+            // A73：模型浮层底部的「添加模型」—— 去设置页刷新模型清单
+            onAddModel={() => navigate('/settings?section=models')}
+          />
+          </div>
+        </div>
+
+        {/* 右栏：群成员栏 / 群设置面板，同一块位置只放一个。
+            两者都是布局内的 `shrink-0` 右栏，宽 236px —— 打开时消息区与
+            输入框一起收窄，这就是用户要的「输入框响应式与成员栏一致」。
+            2026-10-20：群设置面板不再浮在会话之上（那样会盖住输入框）。
+            2026-11-22：单聊时同一槽位放「过程」面板（参考页 side 面板），
+            群聊仍是成员/设置面板。 */}
+        {isGroup && !settingsOpen && (
+          <GroupMemberPanel
+            members={groupMembers}
+            allAgents={allAgents}
+            onMembersChange={onMembersChange}
+          />
+        )}
+
+        {isGroup && currentSession && (
+          <GroupSettingsPanel
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            title={groupTitle}
+            members={groupMembers}
+            allAgents={allAgents}
+            onMembersChange={onMembersChange}
+            sessionId={currentSessionId}
+            pinned={!!currentSession.pinned}
+            onTogglePin={onTogglePin}
+            onClearMessages={onClearMessages}
+            onExitGroup={onDelete}
+          />
+        )}
+
+        {/* 单聊过程面板：四种形态共用同一个实例，绝对定位的吸顶也在这一层。
+            换形态时不换父节点，拖动捕获才不会断。 */}
+        {!isGroup && currentSession && panelOpen && (
+          <ProcessPanel {...processPanelProps} />
+        )}
+      </div>
+    </>
+  );
+}
+
+/**
+ * 消息加载中的骨架。
+ *
+ * 刻意做得**很轻**：几块低对比的灰条，没有动画、没有转圈。
+ * 这里的目标不是「告诉用户正在加载」（那一瞬间的事），而是「不要在这一瞬间
+ * 换一整屏内容」—— 早先这里渲染的是新建对话页，几十张场景卡片一闪而过，
+ * 才是真正的干扰。灰条与消息气泡同宽同位，消息到位时视觉上是「填充」，
+ * 不是「切换」。
+ *
+ * ⚠️ A24：骨架**贴底**排（`h-full justify-end`），不是从顶上往下排。
+ *    聊天记录永远是「最后一条在底部」，骨架却堆在顶部 —— 切会话时用户先
+ *    看到屏幕上方三根灰条，紧接着整页内容出现在底部，视觉上就是一次跳动。
+ *    贴底之后，灰条与真实消息落在同一片区域，消息到位只是「灰条换成内容」，
+ *    位置不变。
+ */
+function MessagesSkeleton() {
+  return (
+    <div
+      data-messages-loading
+      aria-hidden
+      className="flex h-full flex-col justify-end gap-5"
+      style={{ opacity: 0.55 }}
+    >
+      {[
+        { side: 'left', w: '46%', h: 34 },
+        { side: 'right', w: '32%', h: 34 },
+        { side: 'left', w: '58%', h: 52 },
+      ].map((row, i) => (
+        <div
+          key={i}
+          className={`flex ${row.side === 'right' ? 'justify-end' : 'justify-start'}`}
+        >
+          <div
+            className="rounded-xl"
+            style={{
+              width: row.w,
+              height: row.h,
+              backgroundColor: 'var(--tc-hover-chrome)',
+            }}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}

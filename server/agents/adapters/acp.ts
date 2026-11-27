@@ -1,0 +1,1285 @@
+/**
+ * ACP 适配器：接入实现了 Agent Client Protocol 的 Agent（目前是 Hermes）。
+ *
+ * ACP 是 stdio 上的换行分隔 JSON-RPC 2.0。实测确认的交互序列：
+ *
+ *   client → initialize      { protocolVersion, clientCapabilities, clientInfo }
+ *   agent  ← { agentCapabilities, agentInfo, authMethods }
+ *   client → session/new     { cwd, mcpServers }
+ *   agent  ← { sessionId, models: { availableModels } }
+ *   client → session/prompt  { sessionId, prompt: [{ type:'text', text }] }
+ *   agent  ← session/update × N   （流式：agent_message_chunk / agent_thought_chunk /
+ *                                   tool_call / tool_call_update / usage_update）
+ *   agent  ← { stopReason, usage }
+ *
+ * 与 CLI 适配器的根本区别：CLI 是「一问一答起进程」，ACP 是「长驻进程 + 多会话」，
+ * 所以这里维护一个常驻子进程和一张 sessionId 映射表。
+ */
+
+import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { randomUUID } from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { AsyncQueue, linkAbort } from '../channel.js';
+import {
+  findExecutable,
+  resolveAnyLaunchTarget,
+  isUnresolvedShim,
+  isIdeLauncher,
+  expandPath,
+  shortcutInstallRoot,
+  killProcessTree,
+  type LaunchTarget,
+} from '../probe.js';
+import type { AgentDefinition } from '../definitions.js';
+import { kbMcpServerSpec, KB_MCP_SERVER_NAME } from '../../kb/tool.js';
+import type {
+  AgentDescriptor,
+  AgentEvent,
+  AgentProvider,
+  AgentStatus,
+  PermissionDecision,
+  SendContext,
+} from '../types.js';
+import { decideAcpToolAccess } from '../toolPolicy.js';
+// 「该 Agent 永久」的落库查询（2026-11-12 变体 A）：命中即在弹卡前自动放行
+import { hasAgentGrant } from '../../permission-grants.js';
+import { appendFailureAdvice, recoveryHintFor } from '../recovery.js';
+import { withAnswerLanguage } from '../../answer-language.js';
+import type { ScenarioTool } from '../../../shared/scenarios.js';
+import {
+  normalizePermissionOptions,
+  behaviorOfKind,
+  type PermissionOption,
+} from '../../../shared/permissions.js';
+import {
+  parseAcpModelConfigOptions,
+  parseModelRouteValue,
+  routeKey,
+  routeLabel,
+  routeToValue,
+  type AcpConfigOptionLike,
+  type ModelRoute,
+} from '../../../shared/model-route.js';
+import { applyModelRoute, resolveModelRoute } from '../../model-route-resolution.js';
+import { modelRoutesForAgent } from '../../modelRoutes.js';
+
+/**
+ * 从 ACP 归一化后的选项里挑一个回给服务端。
+ *
+ * 为什么单独抽成纯函数：选择规则是这一段里最容易悄悄出错的地方 ——
+ * 早先的实现在 allow 时「找不到 allow 就退回第一个选项」，而 ACP 的
+ * 选项顺序由服务端决定，第一个很可能是 reject。用户点了允许，工具却被
+ * 拒了，日志里看不出来。现在找不到就返回 null，调用方回 cancelled。
+ */
+export function selectAcpOption(
+  options: readonly PermissionOption[],
+  decision: { behavior: 'allow' | 'deny'; optionId?: string }
+): PermissionOption | null {
+  if (decision.optionId) {
+    const exact = options.find(o => o.id === decision.optionId);
+    if (exact) return exact;
+  }
+  const want = decision.behavior;
+  return options.find(o => behaviorOfKind(o.kind) === want) ?? null;
+}
+
+interface AcpModelOption {
+  modelId: string;
+  name: string;
+  description?: string;
+}
+
+/** ACP 上报的模型条目只认 modelId；name 缺失时退回 id，不凭空编展示名。 */
+function isAcpModelOption(value: unknown): value is AcpModelOption {
+  return !!value && typeof value === 'object'
+    && typeof (value as { modelId?: unknown }).modelId === 'string';
+}
+
+/** 把统一路由转成旧模型清单形状：modelId 用可逆编码，provider 不会在下发时丢。 */
+export function acpModelOptionsFromRoutes(routes: readonly ModelRoute[]): AcpModelOption[] {
+  return routes.map(route => ({
+    modelId: routeToValue(route),
+    name: routeLabel(route),
+    ...(route.description ? { description: route.description } : {}),
+  }));
+}
+
+/**
+ * 合并两种发现来源：ACP 的 `models.availableModels`（Hermes 原有路径）优先，
+ * DSH 的 `configOptions[model]` 补充在后面。按 modelId 去重，不覆盖前者的名字。
+ */
+export function mergeAcpModelOptions(
+  reported: unknown,
+  routes: readonly ModelRoute[]
+): AcpModelOption[] {
+  const out: AcpModelOption[] = Array.isArray(reported)
+    ? reported.filter(isAcpModelOption).map(item => ({
+        modelId: item.modelId,
+        name: typeof item.name === 'string' && item.name ? item.name : item.modelId,
+        ...(typeof item.description === 'string' ? { description: item.description } : {}),
+      }))
+    : [];
+  const seen = new Set(out.map(item => item.modelId));
+  for (const item of acpModelOptionsFromRoutes(routes)) {
+    if (seen.has(item.modelId)) continue;
+    seen.add(item.modelId);
+    out.push(item);
+  }
+  return out;
+}
+
+/** ACP 现场发现 + 用户登记可能撞同一条路由；按 provider/model 去重，先发现的优先。 */
+export function dedupeModelRoutes(routes: readonly ModelRoute[]): ModelRoute[] {
+  const seen = new Set<string>();
+  const out: ModelRoute[] = [];
+  for (const route of routes) {
+    const key = routeKey(route);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(route);
+  }
+  return out;
+}
+
+/** ACP 协议版本，实测 Hermes 接受 1 */
+const PROTOCOL_VERSION = 1;
+const INIT_TIMEOUT = 60_000;
+/**
+ * 单个 RPC 请求的默认超时：90 秒（产品默认值）。
+ *
+ * 为什么要短：实测事故里 hermes-acp 骑在用户常驻 gateway 上，session/new
+ * 确定性挂起 —— 更长的默认会让「上百秒级无反馈卡顿」变成干等。90 秒让
+ * 挂死变成可感知的快速失败；已有的超时自愈逻辑（杀树重建、重试一次）原样保留。
+ *
+ * 可用两种方式覆盖（闸门仍通过 options / `CLAB_ACP_REQUEST_TIMEOUT_MS`
+ * 注入 ~1.5s 测真超时路径，别让测试真等 90 秒）：
+ *   1. 构造参数 `new AcpAdapter(def, { requestTimeoutMs: 1500 })`（优先）；
+ *   2. 环境变量 `CLAB_ACP_REQUEST_TIMEOUT_MS`（闸门 / 诊断用，不用改调用方）。
+ * 非法值（非数字 / ≤0）一律回落默认 —— 配置错了不能把超时变成「永不超时」。
+ */
+const DEFAULT_REQUEST_TIMEOUT = 90 * 1000;
+const REQUEST_TIMEOUT_ENV = 'CLAB_ACP_REQUEST_TIMEOUT_MS';
+
+/**
+ * 超时自愈耗尽后的用户文案。
+ *
+ * 实测事故（3 次）：hermes-acp 骑在用户常驻的 Hermes gateway 上，gateway 在
+ * session.create 路径确定性挂起（永不回复；默认 90 秒后超时）。适配器现在会在第一次超时后
+ * 自动杀树重建并重试一次；第二次仍超时才报错 —— 文案必须短、可执行、不甩锅，
+ * 并且诚实说明「已经自动重启过」，引导用户做唯一剩下的那步动作。
+ */
+/**
+ * P5：整轮会话超时且重试耗尽的诚实文案。两处修正：
+ *   1. **带阶段**（initialize / session/new / prompt）——用户与支持方分得清
+ *      「桥坏了」还是「gateway 忙」；
+ *   2. **不写死 Hermes**——适配器是通用的，gemini / opencode 切 ACP 后
+ *      同一份文案必须说它们的名字。
+ */
+function sessionTimeoutExhausted(name: string, method: string): string {
+  return (
+    `${name} 会话无响应（${method} 阶段超时，其 gateway 可能已挂起）。` +
+    `已自动重启连接并重试仍失败——请重启 ${name} 桌面端后重试。`
+  );
+}
+
+/**
+ * P5：session/new 的重试预算（次）。与 initialize 的 retryBudget 分开：
+ * gateway 瞬时忙时，第二拍常能过——实测一次「Reconnecting」后恢复的案例，
+ * 1 次重试不够，2 次覆盖绝大多数瞬态（最坏等待 = 3 × 90s 请求超时）。
+ */
+const SESSION_NEW_RETRY_BUDGET = 2;
+
+export interface AcpAdapterOptions {
+  /**
+   * 单个 RPC 请求的超时毫秒数。缺省读环境变量 `CLAB_ACP_REQUEST_TIMEOUT_MS`，
+   * 再缺省 90 秒（产品默认值）。
+   */
+  requestTimeoutMs?: number;
+  /** initialize 握手超时毫秒数。缺省 60s。 */
+  initTimeoutMs?: number;
+  /**
+   * session/prompt 的绝对上限：即使持续收到 session/update 也最多等这么久。
+   * 缺省 = requestTimeoutMs × 20（产品默认 = 30 分钟，与定时任务 RUN_BUDGET 对齐）。
+   * 防止「活动续期」被一个不停产出却永不结束的轮次变成永不超时。
+   */
+  promptHardCapMs?: number;
+}
+
+/**
+ * 一次「有产出但总时长触顶」的 prompt 超时。
+ *
+ * 与 AcpRequestTimeoutError（= 静默无活动，快速失败）分开：
+ * 用户要看的是「这一轮一直在干活，只是太久，请拆任务」，而不是同一句干巴巴的超时。
+ */
+export class AcpPromptHardCapError extends Error {
+  constructor(public readonly minutes: number) {
+    super(`ACP 请求超时：session/prompt（已持续产出 ${minutes} 分钟达到单轮上限，请拆分任务）`);
+    this.name = 'AcpPromptHardCapError';
+  }
+}
+
+/** promptHardCapMs 缺省值相对 requestTimeoutMs 的倍数（90s × 20 = 30 分钟）。 */
+const PROMPT_HARD_CAP_FACTOR = 20;
+
+function resolveTimeoutMs(optionValue: number | undefined, fallback: number): number {
+  if (typeof optionValue === 'number' && Number.isFinite(optionValue) && optionValue > 0) {
+    return optionValue;
+  }
+  const raw = process.env[REQUEST_TIMEOUT_ENV];
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallback;
+}
+
+/**
+ * 请求超时专用错误。自愈逻辑靠 `instanceof` 区分「超时」（可自愈）与
+ * 「进程退出 / 协议错误」（走各自的既有路径），不能靠解析错误字符串。
+ */
+export class AcpRequestTimeoutError extends Error {
+  constructor(method: string) {
+    super(`ACP 请求超时：${method}`);
+    this.name = 'AcpRequestTimeoutError';
+  }
+}
+
+type Json = Record<string, unknown>;
+
+/** 极简 JSON-RPC 2.0 stdio 客户端（换行分隔，非 LSP 的 Content-Length 分帧） */
+interface PendingRequest {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  timer: NodeJS.Timeout;
+  method: string;
+  /** 活动续期：有产出就把窗口往后推，但总时长受 hardDeadline 限制 */
+  renew?: {
+    windowMs: number;
+    hardDeadline: number;
+    startedAt: number;
+    activityCount: number;
+    lastError: Error | null;
+  };
+}
+
+class JsonRpcStdio {
+  private nextId = 1;
+  private pending = new Map<number, PendingRequest>();
+  private buf = '';
+  private closed = false;
+
+  /** 服务端主动发来的请求（需要回包，如 session/request_permission） */
+  onRequest: ((msg: Json) => void) | null = null;
+  /** 服务端主动发来的通知（如 session/update） */
+  onNotification: ((msg: Json) => void) | null = null;
+  onClose: ((code: number | null) => void) | null = null;
+  /**
+   * 进程 stderr 的尾部读取器（由适配器注入）。
+   *
+   * 为什么必须挂在请求层：进程死亡时，正在飞的请求是被**这里**拒绝的，
+   * 而调用方拿到的那条 message 会一路显示给用户。不带上 stderr，用户就只
+   * 看到「ACP 进程已退出（code=1）」——真因（如 Hermes 的 install state
+   * 不可写、Python traceback）全被吞掉，支持方无从判断。
+   */
+  stderrTail: (() => string) | null = null;
+
+  constructor(private readonly child: ChildProcessWithoutNullStreams) {
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => this.feed(chunk));
+    child.on('close', code => {
+      this.closed = true;
+      const tail = this.stderrTail?.().trim() ?? '';
+      const err = new Error(
+        `ACP 进程已退出（code=${code}）${tail ? `：${tail.slice(-800)}` : ''}`
+      );
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.reject(err);
+      }
+      this.pending.clear();
+      this.onClose?.(code);
+    });
+  }
+
+  private feed(chunk: string): void {
+    this.buf += chunk;
+    let idx: number;
+    while ((idx = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, idx).trim();
+      this.buf = this.buf.slice(idx + 1);
+      if (!line) continue;
+      let msg: Json;
+      try {
+        msg = JSON.parse(line) as Json;
+      } catch {
+        continue; // 非 JSON 行（个别库会把日志混进 stdout）
+      }
+      this.dispatch(msg);
+    }
+  }
+
+  private dispatch(msg: Json): void {
+    // 响应包
+    if (typeof msg.id === 'number' && ('result' in msg || 'error' in msg)) {
+      const p = this.pending.get(msg.id);
+      if (!p) return;
+      this.pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.error) {
+        const e = msg.error as { message?: string; code?: number };
+        p.reject(new Error(`ACP 错误 ${e.code ?? ''}: ${e.message ?? '未知'}`));
+      } else {
+        p.resolve(msg.result);
+      }
+      return;
+    }
+    // 服务端 → 客户端的请求（有 id，需要回包）
+    if (msg.method && msg.id !== undefined) {
+      this.onRequest?.(msg);
+      return;
+    }
+    // 通知（无 id）
+    if (msg.method) this.onNotification?.(msg);
+  }
+
+  /** 定时器到点：有触顶标记就报 hard-cap 文案，否则报普通请求超时。 */
+  private expire(id: number): void {
+    const p = this.pending.get(id);
+    if (!p) return;
+    this.pending.delete(id);
+    p.reject(p.renew?.lastError ?? new AcpRequestTimeoutError(p.method));
+  }
+
+  /**
+   * @param renew 活动续期配置。仅 session/prompt 传——它要等整轮跑完，
+   *   中途的 session/update 证明 agent 还活着，不能按「静默挂死」掐断。
+   *   其余 RPC（initialize / session/new / set_config_option）保持一次性窗口。
+   */
+  request(
+    method: string,
+    params: Json,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT,
+    renew?: { windowMs: number; hardCapMs: number }
+  ): Promise<unknown> {
+    if (this.closed) return Promise.reject(new Error('ACP 进程未运行'));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const startedAt = Date.now();
+      const timer = setTimeout(() => this.expire(id), timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, {
+        resolve, reject, timer, method,
+        ...(renew ? {
+          renew: {
+            windowMs: renew.windowMs,
+            hardDeadline: startedAt + renew.hardCapMs,
+            startedAt,
+            activityCount: 0,
+            lastError: null as Error | null,
+          },
+        } : {}),
+      });
+      this.write({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  /**
+   * 记录一条「这一轮还活着」的活动，重置所有可续期请求的空闲窗口。
+   *
+   * 为什么按 method 而不是按 sessionId：JsonRpcStdio 是通用 stdio JSON-RPC
+   * 客户端，不认识 ACP 的会话语义；调用方（适配器）在确认这条通知属于当前
+   * 会话后才调它。同时只会有一条 session/prompt 在飞（send 是逐轮串行），
+   * 按 method 定位既不误伤别的 RPC，也不引入协议耦合。
+   *
+   * @returns 实际被续期的请求数（0 = 没有可续期的在飞请求）
+   */
+  noteActivity(method: string): number {
+    let touched = 0;
+    const now = Date.now();
+    for (const [id, p] of this.pending) {
+      if (!p.renew || p.method !== method) continue;
+      if (now >= p.renew.hardDeadline) {
+        // 触顶：不再续期，把失败原因升级成「有产出但太久」的诚实文案。
+        // 让当前窗口自然到点，到点时 expire() 会读这个标记报 hard-cap 错误。
+        p.renew.lastError = new AcpPromptHardCapError(
+          Math.max(1, Math.round((now - p.renew.startedAt) / 60000))
+        );
+        touched++;
+        continue;
+      }
+      clearTimeout(p.timer);
+      p.renew.activityCount++;
+      const remaining = p.renew.hardDeadline - now;
+      const win = Math.min(p.renew.windowMs, remaining);
+      const t = setTimeout(() => {
+        // 这个窗口若正好把请求推到硬上限（remaining ≤ windowMs），到点时要报
+        // 「有产出但太久」而不是普通超时——否则用户看到的还是那句无助的超时。
+        if (Date.now() >= p.renew!.hardDeadline) {
+          p.renew!.lastError = new AcpPromptHardCapError(
+            Math.max(1, Math.round((Date.now() - p.renew!.startedAt) / 60000))
+          );
+        }
+        this.expire(id);
+      }, win);
+      t.unref?.();
+      p.timer = t;
+      touched++;
+    }
+    return touched;
+  }
+
+  /** 供闸门读取：当前在飞 prompt 被续期的次数（0 = 从未活动续期）。 */
+  activityCount(method: string): number {
+    for (const p of this.pending.values()) {
+      if (p.renew && p.method === method) return p.renew.activityCount;
+    }
+    return 0;
+  }
+
+  notify(method: string, params: Json): void {
+    if (this.closed) return;
+    this.write({ jsonrpc: '2.0', method, params });
+  }
+
+  respond(id: unknown, result: unknown): void {
+    if (this.closed) return;
+    this.write({ jsonrpc: '2.0', id, result });
+  }
+
+  respondError(id: unknown, code: number, message: string): void {
+    if (this.closed) return;
+    this.write({ jsonrpc: '2.0', id, error: { code, message } });
+  }
+
+  private write(obj: unknown): void {
+    try {
+      this.child.stdin.write(JSON.stringify(obj) + '\n');
+    } catch {
+      /* 进程已死，忽略 */
+    }
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+}
+
+export class AcpAdapter implements AgentProvider {
+  readonly descriptor: AgentDescriptor;
+
+  private readonly def: AgentDefinition;
+  private target: LaunchTarget | null = null;
+  private status: AgentStatus | null = null;
+
+  /** 常驻 ACP 进程 */
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private rpc: JsonRpcStdio | null = null;
+  private starting: Promise<JsonRpcStdio> | null = null;
+
+  /** 本应用的会话 ID → ACP 的 sessionId */
+  private acpSessions = new Map<string, string>();
+  /** ACP sessionId → 当前正在消费的事件队列 */
+  private streams = new Map<string, AsyncQueue<AgentEvent>>();
+  /**
+   * ACP sessionId → 该轮对话的场景工具白名单。
+   *
+   * 权限请求是**服务端主动发来**的（`session/request_permission`），
+   * 那时手里只有 acpSessionId，拿不到当初的 SendContext，
+   * 所以必须在这里按会话存一份，否则白名单在 ACP 上无从判断。
+   */
+  private allowlists = new Map<string, ScenarioTool[] | undefined>();
+  /** 待答复的权限请求：requestId → { rpcId, acpSessionId, options } */
+  private pendingPerms = new Map<
+    string,
+    { rpcId: unknown; options: PermissionOption[] }
+  >();
+  private agentInfo: { name?: string; version?: string } | null = null;
+  /** session/new 返回的模型清单，供前端选择（Hermes availableModels + DSH configOptions） */
+  private models: AcpModelOption[] = [];
+  /** 从 ACP configOptions 发现的统一路由，供后续 set_config_option / 路由校验使用 */
+  private modelRoutes: ModelRoute[] = [];
+
+  /** 单个 RPC 请求的超时（可注入；默认 90 秒 = 产品默认值） */
+  private readonly requestTimeoutMs: number;
+  /** initialize 握手超时（可注入；默认 60s） */
+  private readonly initTimeoutMs: number;
+  /** session/prompt 的绝对上限（活动续期也越不过这道墙） */
+  private readonly promptHardCapMs: number;
+  /**
+   * 超时自愈的重试预算：硬编码 1 —— 第一次超时杀树重建再试一次，
+   * 第二次仍超时就把诚实文案交给用户。
+   *
+   * 为什么不做成配置项：这个数字一旦可调，「无限重试把用户拖死」就会
+   * 回来（旧实现没有自愈，挂死进程让每次重试都拖满一个默认超时窗口，
+   * 现产品默认 90 秒）。预算锁死在适配器内部，闸门反向探针会临时改它
+   * 来验证预算行为。
+   */
+  private retryBudget = 1;
+
+  constructor(def: AgentDefinition, options: AcpAdapterOptions = {}) {
+    this.def = def;
+    this.descriptor = def.descriptor;
+    this.requestTimeoutMs = resolveTimeoutMs(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT);
+    this.initTimeoutMs = resolveTimeoutMs(options.initTimeoutMs, INIT_TIMEOUT);
+    // 显式注入优先；否则按 requestTimeoutMs 倍数派生（产品默认 90s × 20 = 30 分钟）。
+    // 闸门注入 1.5s 短超时时，硬上限自动收窄到 30s，测试不必真等 30 分钟。
+    this.promptHardCapMs =
+      typeof options.promptHardCapMs === 'number' &&
+      Number.isFinite(options.promptHardCapMs) &&
+      options.promptHardCapMs > 0
+        ? options.promptHardCapMs
+        : this.requestTimeoutMs * PROMPT_HARD_CAP_FACTOR;
+  }
+
+  get availableModels() {
+    return this.models;
+  }
+
+  /** 原始路由（含 providerId / 凭据引用），比 availableModels 的字符串更能表达来源 */
+  get availableRoutes() {
+    return this.modelRoutes;
+  }
+
+  // ============= 进程管理 =============
+
+  /**
+   * 快捷方式反推的安装根（ZCode / DSH 这类安装目录自选的桌面应用）。
+   * 没有 shortcutNames 或反推不到时返回 null。
+   */
+  private shortcutRoot(): string | null {
+    return (
+      (this.def.shortcutNames ?? [])
+        .map(name => shortcutInstallRoot(name))
+        .find((r): r is string => Boolean(r)) ?? null
+    );
+  }
+
+  /** engineCandidates 展开 `{root}` 后的文件完整路径（供「文件直接命中」兜底） */
+  private engineFiles(): string[] {
+    const root = this.shortcutRoot();
+    return (this.def.engineCandidates ?? []).map(cand => {
+      const filled = root && cand.includes('{root}') ? cand.replace('{root}', root) : cand;
+      return path.resolve(expandPath(filled));
+    });
+  }
+
+  /**
+   * 定位 ACP 可执行文件。
+   *
+   * hermes：命令名 + extraPaths 就够（bin 目录固定）。
+   * DSH：桌面版安装目录用户自选、exe 不在 PATH —— 与 CliAdapter 的
+   * searchDirs 同构：extraPaths + engineCandidates 所在目录（{root} 由
+   * 快捷方式反推），最后兜底逐个检查引擎候选文件本身。
+   */
+  private resolveBin(): string | null {
+    const root = this.shortcutRoot();
+    const dirs = (this.def.extraPaths ?? []).map(expandPath);
+    for (const cand of this.def.engineCandidates ?? []) {
+      const filled = root && cand.includes('{root}') ? cand.replace('{root}', root) : cand;
+      dirs.push(path.dirname(expandPath(filled)));
+    }
+    const hit = findExecutable(this.def.descriptor.command || 'hermes-acp', dirs);
+    if (hit) return hit;
+    for (const file of this.engineFiles()) {
+      try {
+        if (fs.statSync(file).isFile()) return file;
+      } catch {
+        /* 候选不存在就试下一个 */
+      }
+    }
+    return null;
+  }
+
+  /** 启动 ACP 进程并完成 initialize（幂等；initialize 超时自愈：杀树重建后重试一次） */
+  private ensureRpc(): Promise<JsonRpcStdio> {
+    if (this.rpc && !this.rpc.isClosed) return Promise.resolve(this.rpc);
+    if (this.starting) return this.starting;
+
+    this.starting = this.startRpcWithRetry();
+
+    // 失败后允许重试
+    this.starting.catch(() => {
+      this.starting = null;
+      this.rpc = null;
+    });
+
+    return this.starting;
+  }
+
+  /**
+   * 带自愈预算的启动：initialize 超时 → 杀树重建再试一次（预算 1）。
+   *
+   * 实测事故里 gateway 挂起同样会卡死 initialize（hermes-acp 起来后
+   * 第一句握手就骑在 gateway 上），所以自愈必须覆盖这里，而不只是
+   * session/new。第二次仍超时，报 SESSION_TIMEOUT_EXHAUSTED_MESSAGE。
+   * 预算耗尽时的非超时错误（如进程秒退）原样上抛，走「进程退出」文案。
+   */
+  private async startRpcWithRetry(): Promise<JsonRpcStdio> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.startRpcOnce();
+      } catch (err) {
+        if (!(err instanceof AcpRequestTimeoutError)) throw err;
+        if (attempt >= this.retryBudget) {
+          throw attempt > 0
+            ? new Error(sessionTimeoutExhausted(this.descriptor.name, 'initialize'))
+            : err; // 预算为 0：没重建过，诚实报原始超时，不谎称「已重启」
+        }
+        console.error('[ACP] initialize 超时，自动重启连接并重试一次');
+      }
+    }
+  }
+
+  /** 单次「spawn + initialize」。失败时回收这次拉起的进程（超时挂死进程不回收 = 每次重试都再拖满超时）。 */
+  private async startRpcOnce(): Promise<JsonRpcStdio> {
+    const binPath = this.resolveBin();
+    if (!binPath) throw new Error(`未找到 ${this.def.descriptor.command}`);
+
+    this.target = resolveAnyLaunchTarget(binPath);
+    if (isUnresolvedShim(this.target, binPath)) {
+      throw new Error('无法解析 ACP 启动垫片（不退回 shell 执行）');
+    }
+    // A119：IDE 启动器守卫。ACP 是长连接，接错目标不会「报错」而是
+    // 拉起一个 IDE 窗口然后 stdin 永远等不到 initialize 应答 ——
+    // 表现成握手超时，比 CLI 那边更难定位。见 isIdeLauncher()。
+    if (isIdeLauncher(this.target)) {
+      throw new Error(
+        `${binPath} 是 IDE 的命令行入口，不是 ACP agent（它会拉起 IDE 窗口而不是走 stdio 协议）`
+      );
+    }
+
+    // P4 预备：ACP 旗标（如 gemini 的 --acp）从定义表追加在启动垫片之后。
+    // DSH：args 里可用 `{exeDir}` 引用已解析可执行文件所在目录 —— cli.js
+    // 藏在 app.asar 内，路径随安装目录变，静态写死必漏。
+    const exeDir = path.dirname(binPath);
+    const acpArgs = (this.def.acp?.args ?? []).map(a => a.replace('{exeDir}', exeDir));
+    // env 叠加次序：process.env → 启动垫片 env → 定义表 acp.env；
+    // deleteEnv 最后剔除（DSH：NODE_OPTIONS 会干扰 exe-as-node 启动）。
+    const spawnEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...(this.target.env ?? {}),
+      ...(this.def.acp?.env ?? {}),
+      NO_COLOR: '1',
+      FORCE_COLOR: '0',
+    };
+    for (const key of this.def.acp?.deleteEnv ?? []) delete spawnEnv[key];
+    const child = spawn(this.target.command, [...this.target.prefixArgs, ...acpArgs], {
+      cwd: process.cwd(),
+      env: spawnEnv,
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.child = child;
+
+    // stderr 是 Hermes 的日志通道，仅保留尾部用于报错。
+    // 必须挂在 onClose 之前声明：onClose 的报错文案要引用它。
+    let errTail = '';
+    child.stderr?.on('data', (d: string) => {
+      errTail += d;
+      if (errTail.length > 4000) errTail = errTail.slice(-4000);
+    });
+    child.on('error', () => { /* 由 onClose 统一处理 */ });
+
+    const rpc = new JsonRpcStdio(child);
+    // 进程死亡时，在飞请求（initialize / session/new / prompt）的报错要带 stderr 尾部
+    rpc.stderrTail = () => errTail;
+    rpc.onNotification = msg => this.handleNotification(msg);
+    rpc.onRequest = msg => this.handleServerRequest(msg);
+    rpc.onClose = code => {
+      // 只清理「还是当前连接」的进程：超时自愈会杀旧起新，旧进程的
+      // close 事件迟到时绝不能把新连接打掉（否则重建被自己拆掉）。
+      if (this.rpc !== rpc) return;
+      this.rpc = null;
+      this.child = null;
+      this.starting = null;
+      const tail = errTail.trim();
+      // 进程死亡是异常结束，必须 fail 而不是 close：close 会把正在等的
+      // 那轮当成「正常结束的空回复」（channel.ts 的 A108 注释）。
+      // 退出码 + stderr 尾部一起给到，用户看到的不是静默空结束。
+      const err = new Error(
+        `ACP 进程已退出（code=${code}）${tail ? `：${tail.slice(-800)}` : ''}`
+      );
+      for (const [, q] of this.streams) q.fail(err);
+      this.streams.clear();
+      // 进程没了，会话映射与待答复的权限请求全部作废。
+      // 留着它们，下次 send 会拿死 sessionId 去 prompt。
+      this.acpSessions.clear();
+      this.allowlists.clear();
+      this.pendingPerms.clear();
+    };
+
+    try {
+      const result = (await rpc.request(
+        'initialize',
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+          },
+          clientInfo: { name: 'clab', version: '0.1.0' },
+        },
+        this.initTimeoutMs
+      )) as Json;
+
+      this.agentInfo = (result.agentInfo as { name?: string; version?: string }) ?? null;
+      this.rpc = rpc;
+      return rpc;
+    } catch (err) {
+      // 握手失败：这次拉起的进程必须回收。旧实现只在 onClose 里清理，
+      // 而「活着但挂死」的进程永远不会触发 onClose —— 于是它一直占着
+      // this.child，下一次重试复用它，再拖满一个完整超时。
+      this.rpc = null;
+      this.child = null;
+      killProcessTree(child.pid);
+      throw err;
+    }
+  }
+
+  /**
+   * 超时自愈：杀整棵进程树 → 清空内部映射 → 重建连接。
+   *
+   * 「杀整棵树」用 taskkill /T（probe.ts 的 killProcessTree）：本机
+   * hermes-acp 是 .EXE，它会再拉起 python 子进程 —— 只杀直接子进程会留
+   * 下一棵挂死的进程树，继续占着 gateway 连接。
+   *
+   * 清空映射的口径与 dispose/onClose 一致：进程没了，acpSessions 里的
+   * sessionId、正在消费的 streams、场景工具 allowlists、待答复的权限
+   * 请求全部作废。留着它们，重建后 send 会拿死 sessionId 去 prompt。
+   */
+  private destroyConnection(): void {
+    const child = this.child;
+    this.rpc = null;
+    this.child = null;
+    this.starting = null;
+    killProcessTree(child?.pid);
+    // 其他会话还在这个进程上的在飞轮次：立刻告诉它们连接没了，
+    // 而不是让它们各自等到自己的超时。
+    for (const [, q] of this.streams) {
+      q.fail(new Error('ACP 连接已重置（请求超时后自动重启进程），请重试'));
+    }
+    this.streams.clear();
+    this.acpSessions.clear();
+    this.allowlists.clear();
+    this.pendingPerms.clear();
+  }
+
+  /** 超时后的自动重建：旧连接作废 + 全新进程 + 重新 initialize。 */
+  private async recoverRpc(): Promise<JsonRpcStdio> {
+    this.destroyConnection();
+    return await this.ensureRpc();
+  }
+
+  // ============= 服务端消息处理 =============
+
+  private handleNotification(msg: Json): void {
+    if (msg.method !== 'session/update') return;
+    const params = msg.params as { sessionId?: string; update?: Json } | undefined;
+    const sessionId = params?.sessionId;
+    const update = params?.update;
+    if (!sessionId || !update) return;
+
+    const queue = this.streams.get(sessionId);
+    if (!queue) return;
+
+    // 活动续期：这条通知证明该会话的 agent 还在产出，把 session/prompt
+    // 的空闲窗口往后推。必须先过上面的归属检查——别的会话的通知不能给我续期。
+    this.rpc?.noteActivity('session/prompt');
+
+    const ev = mapUpdate(update);
+    if (Array.isArray(ev)) ev.forEach(item => queue.push(item));
+    else if (ev) queue.push(ev);
+  }
+
+  private handleServerRequest(msg: Json): void {
+    const params = (msg.params ?? {}) as Json;
+
+    if (msg.method === 'session/request_permission') {
+      const acpSessionId = params.sessionId as string | undefined;
+      const queue = acpSessionId ? this.streams.get(acpSessionId) : undefined;
+      const toolCall = (params.toolCall ?? {}) as Json;
+      // P4：选项先归一化再使用。认不出的 kind 直接丢，不按 allow/deny 猜；
+      // 归一化结果既用于回包选择，也原样发给前端渲染。
+      const options = normalizePermissionOptions(params.options);
+
+      // ---- P4-5 工具白名单：不满足就直接回 reject，不再打扰用户 ----
+      //
+      // 用 toolCall.kind（协议语义枚举）而不是 title（人话标题）来分类，
+      // 见 toolPolicy.ts 的 ACP_KIND_CATEGORY。
+      const title = String(toolCall.title ?? toolCall.kind ?? 'tool');
+      const gate = decideAcpToolAccess(
+        acpSessionId ? this.allowlists.get(acpSessionId) : undefined,
+        toolCall.kind as string | undefined,
+        title
+      );
+      if (!gate.allowed) {
+        const reject = selectAcpOption(options, { behavior: 'deny' });
+        console.log(
+          `[ACP] 工具被场景白名单拦截: ${title} (kind=${String(toolCall.kind ?? '未提供')})`
+        );
+        this.rpc?.respond(
+          msg.id,
+          reject
+            ? { outcome: { outcome: 'selected', optionId: reject.id } }
+            : { outcome: { outcome: 'cancelled' } }
+        );
+        return;
+      }
+
+      // ---- 2026-11-12 持久授权（「该 Agent 永久」）----
+      // 白名单之后、弹卡之前：命中即按协议的**正常 allow 应答路径**回选
+      // allow 档，不向客户端发 permission_request；轨迹里留一条叙述可审计。
+      // 授权只能省「问用户」，省不掉前面的白名单 —— 上面那道闸没被挪动。
+      // 没有 allow 档可回选时照旧弹卡：授权存在但协议回不去，绝不假装放行。
+      if (hasAgentGrant(this.descriptor.id, title)) {
+        const autoAllow = selectAcpOption(options, { behavior: 'allow' });
+        if (autoAllow) {
+          console.log(`[ACP] 持久授权命中，自动放行: ${this.descriptor.id} · ${title}`);
+          if (queue) {
+            queue.push({
+              type: 'note',
+              text: `权限：已授权范围自动放行（${this.descriptor.id} · ${title}）`,
+              level: 'info',
+            });
+          }
+          this.rpc?.respond(
+            msg.id,
+            { outcome: { outcome: 'selected', optionId: autoAllow.id } }
+          );
+          return;
+        }
+      }
+
+      const requestId = randomUUID();
+      this.pendingPerms.set(requestId, { rpcId: msg.id, options });
+
+      if (queue) {
+        queue.push({
+          type: 'permission_request',
+          requestId,
+          toolUseId: toolCall.toolCallId as string | undefined,
+          toolName: String(toolCall.title ?? toolCall.kind ?? 'tool'),
+          input: (toolCall.rawInput ?? {}) as Record<string, unknown>,
+          // 服务端一个选项都没给时保持缺省，UI 退回两按钮兜底
+          ...(options.length ? { options } : {}),
+        });
+      } else {
+        // 没有消费者就直接拒绝，避免 ACP 侧永久挂起
+        this.rpc?.respond(msg.id, { outcome: { outcome: 'cancelled' } });
+        this.pendingPerms.delete(requestId);
+      }
+      return;
+    }
+
+    // 我们声明了 fs / terminal 能力为 false，理论上不该收到这些请求；
+    // 收到就明确回错，而不是静默挂起。
+    if (msg.method === 'fs/read_text_file' || msg.method === 'fs/write_text_file') {
+      this.rpc?.respondError(msg.id, -32601, '本客户端未启用文件系统能力');
+      return;
+    }
+    if (msg.method === 'terminal/create' || String(msg.method).startsWith('terminal/')) {
+      this.rpc?.respondError(msg.id, -32601, '本客户端未启用终端能力');
+      return;
+    }
+
+    this.rpc?.respondError(msg.id, -32601, `未实现的方法：${msg.method}`);
+  }
+
+  // ============= 探测 =============
+
+  async probe(): Promise<AgentStatus> {
+    const now = new Date().toISOString();
+    const binPath = this.resolveBin();
+
+    if (!binPath) {
+      this.status = {
+        availability: 'not-installed',
+        installed: false,
+        message: `未找到 \`${this.def.descriptor.command}\`。怎么恢复：${
+          this.def.descriptor.installHint ?? recoveryHintFor(this.descriptor.id)
+        }`,
+        probedAt: now,
+      };
+      return this.status;
+    }
+
+    // 真正跑一次 initialize —— 这是唯一能确证「ACP 进程可用」的方式。
+    // 但 initialize 只证明「进程会说话」，它不验证凭据、也不验证
+    // session/new 能不能建出会话 —— 实测事故里 gateway 挂死时 initialize
+    // 一样能过，于是 probe 报「在线」而第一次发消息挂满默认 90 秒超时。
+    // 为什么不在这里真跑一次 session/new 验证：会真的建出 ACP 会话
+    // （泄漏），而 probe 只该问「活着吗」。所以把能力边界写进文案。
+    try {
+      await this.ensureRpc();
+      this.status = {
+        availability: 'ready',
+        installed: true,
+        binaryPath: binPath,
+        version: this.agentInfo?.version,
+        message: this.agentInfo?.version
+          ? `ACP 握手成功（凭据未校验；会话创建未验证）：${this.agentInfo.name ?? 'agent'} v${this.agentInfo.version}`
+          : 'ACP 握手成功（凭据未校验；会话创建未验证）',
+        statusSummary: this.agentInfo?.version
+          ? `ACP 握手成功：${this.agentInfo.name ?? 'agent'} v${this.agentInfo.version}`
+          : 'ACP 握手成功',
+        statusDetail: '凭据未校验；会话创建未验证',
+        probedAt: now,
+      };
+    } catch (err) {
+      this.status = {
+        availability: 'needs-setup',
+        installed: true,
+        binaryPath: binPath,
+        message: appendFailureAdvice(
+          this.descriptor.id,
+          `ACP 握手失败：${(err as Error).message}`
+        ),
+        probedAt: now,
+      };
+    }
+    return this.status;
+  }
+
+  // ============= 调用 =============
+
+  async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
+    const started = Date.now();
+
+    let rpc: JsonRpcStdio;
+    try {
+      rpc = await this.ensureRpc();
+    } catch (err) {
+      yield { type: 'error', message: `无法连接 ACP Agent：${(err as Error).message}` };
+      return;
+    }
+
+    // 取得（或新建）ACP 会话
+    let acpSessionId = this.acpSessions.get(ctx.sessionId);
+    const cwd = ctx.cwd || process.cwd();
+
+    if (!acpSessionId) {
+      // A176：ACP 的 stdio MCP 配置（env 必须是 [{name,value}] 数组）。
+      // 会话 id 随进程环境注入，工具侧不接受调用方传 sessionId。
+      const kbSpec = kbMcpServerSpec(ctx.sessionId, this.descriptor.id);
+      const mcpServers = [
+        {
+          name: KB_MCP_SERVER_NAME,
+          command: kbSpec.command,
+          args: kbSpec.args,
+          env: Object.entries(kbSpec.env).map(([name, value]) => ({ name, value })),
+        },
+      ];
+
+      // 超时自愈循环：第一次超时 → 杀整棵进程树 + 清映射 + 重建连接，再试一次
+      //（预算 retryBudget=1，防死循环）。第二次仍超时才把诚实文案交给用户，
+      // 并把这次重建出来、确认挂死的进程也收掉 —— 不留挂死进程给下次重试复用。
+      // 旧实现超时只是 reject：挂死进程原样留着，下一次重试复用它再拖满
+      // 一个默认超时窗口（现产品默认 90 秒）—— 用户干等一轮超时才得到
+      // 一句死板报错，而且越试越糟。
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const res = (await rpc.request('session/new', { cwd, mcpServers }, this.requestTimeoutMs)) as Json;
+          acpSessionId = res.sessionId as string;
+          this.acpSessions.set(ctx.sessionId, acpSessionId);
+
+          // Hermes 走 models.availableModels；DSH 0.2.2-rc.5 的 session/new
+          // 把它放在 configOptions[model].options 的 provider 分组里（实测
+          // models.availableModels 为空）。两者都收，前者排在前面保持旧行为。
+          const available = (res.models as { availableModels?: unknown } | undefined)?.availableModels;
+          const discovered = parseAcpModelConfigOptions(
+            (res.configOptions ?? res.configurationOptions) as readonly AcpConfigOptionLike[] | null | undefined
+          );
+          // 用户登记过的路由也属于这个 Agent；否则「设置里存好了」在菜单里
+          // 等于不存在。现场发现的排在前面，同名时保留 ACP 原文的展示名。
+          const routes = dedupeModelRoutes([
+            ...discovered,
+            ...modelRoutesForAgent(this.descriptor.id),
+          ]);
+          if (routes.length > 0) this.modelRoutes = routes;
+          const merged = mergeAcpModelOptions(available, routes);
+          if (merged.length > 0) this.models = merged;
+          break;
+        } catch (err) {
+          const timeout = err instanceof AcpRequestTimeoutError;
+          if (timeout && attempt < SESSION_NEW_RETRY_BUDGET) {
+            console.error('[ACP] session/new 超时，自动重启连接（杀进程树）并重试');
+            try {
+              rpc = await this.recoverRpc();
+            } catch (recoverErr) {
+              yield {
+                type: 'error',
+                message: `无法连接 ACP Agent：${(recoverErr as Error).message}`,
+              };
+              return;
+            }
+            continue;
+          }
+          if (timeout && attempt > 0) {
+            // 重试过的那次进程同样挂死：它上面不可能有别的会话（重建时
+            // 映射已清空），收掉它，别把挂死状态留给下一次 send。
+            this.destroyConnection();
+            yield {
+              type: 'error',
+              message: sessionTimeoutExhausted(this.descriptor.name, 'session/new'),
+            };
+            return;
+          }
+          yield {
+            type: 'error',
+            message: `创建 ACP 会话失败：${(err as Error).message}`,
+          };
+          return;
+        }
+      }
+    }
+
+    // 模型路由：只有带 provider 的路由才需要显式下发。老会话里的裸模型名
+    // 继续交给 ACP Agent 自己决定（Hermes 的既有行为不变）。
+    // 归属闸在这里是硬要求：没在本次 session/new 里发现的路由宁可报错，
+    // 也不能让 ACP 悄悄用默认模型回一句「成功」。
+    const requestedRoute = parseModelRouteValue(ctx.model);
+    if (requestedRoute?.providerId) {
+      const resolved = resolveModelRoute(requestedRoute, {
+        agentId: this.descriptor.id,
+        availableRoutes: this.modelRoutes,
+        supportedDialects: ['acp-config'],
+      });
+      if (!resolved.ok) {
+        yield { type: 'error', message: `模型路由未生效：${resolved.message}` };
+        return;
+      }
+      const application = applyModelRoute(resolved.route, 'acp-config');
+      // 编译期收窄：applyModelRoute 对 acp-config 只会返回第一种形状。
+      // 真出现别的方言就是接线接错了，宁可报错也不把未知参数发给 ACP。
+      if (application.dialect !== 'acp-config') {
+        yield { type: 'error', message: `模型路由方言错误：${application.dialect}` };
+        return;
+      }
+      try {
+        await rpc.request(
+          application.method,
+          { sessionId: acpSessionId, ...application.params },
+          this.requestTimeoutMs
+        );
+      } catch (err) {
+        yield { type: 'error', message: `切换模型失败：${(err as Error).message}` };
+        return;
+      }
+    }
+
+    yield {
+      type: 'init',
+      sessionId: ctx.sessionId,
+      model: ctx.model,
+      resumeToken: acpSessionId,
+      source: 'native',
+    };
+
+    const queue = new AsyncQueue<AgentEvent>();
+    this.streams.set(acpSessionId, queue);
+    this.allowlists.set(acpSessionId, ctx.allowedTools);
+
+    const acpSession = acpSessionId;
+    // ACP 的中止方式是发 session/cancel 通知（linkAbort 会处理「信号已中止」）
+    const unlinkAbort = linkAbort(ctx.signal, () => {
+      rpc.notify('session/cancel', { sessionId: acpSession });
+      queue.close();
+    });
+
+    // prompt 的返回是「整轮结束」，流式内容走 session/update 通知
+    rpc
+      .request(
+        'session/prompt',
+        {
+          sessionId: acpSessionId,
+          prompt: [{ type: 'text', text: buildPrompt(ctx) }],
+        },
+        this.requestTimeoutMs,
+        // 有产出就续期：慢任务（工具调用多、思考多轮）不再被固定 90s 误杀；
+        // 完全静默仍按 requestTimeoutMs 快速失败；总时长受 promptHardCapMs 封顶。
+        { windowMs: this.requestTimeoutMs, hardCapMs: this.promptHardCapMs }
+      )
+      .then(res => {
+        const usage = (res as Json)?.usage as Json | undefined;
+        queue.push({
+          type: 'done',
+          durationMs: Date.now() - started,
+          // ACP 只给 token 数，不给钱 —— 放进 tokens，别塞进 cost
+          tokens: typeof usage?.totalTokens === 'number' ? (usage.totalTokens as number) : undefined,
+        });
+        queue.close();
+      })
+      .catch(err => {
+        queue.push({ type: 'error', message: (err as Error).message });
+        queue.push({ type: 'done', durationMs: Date.now() - started });
+        queue.close();
+      });
+
+    try {
+      for await (const ev of queue) yield ev;
+    } finally {
+      unlinkAbort();
+      this.streams.delete(acpSessionId);
+      this.allowlists.delete(acpSessionId);
+    }
+  }
+
+  abort(sessionId: string): void {
+    const acpSessionId = this.acpSessions.get(sessionId);
+    if (acpSessionId && this.rpc) {
+      this.rpc.notify('session/cancel', { sessionId: acpSessionId });
+      this.streams.get(acpSessionId)?.close();
+    }
+  }
+
+  resolvePermission(requestId: string, decision: PermissionDecision): boolean {
+    const pending = this.pendingPerms.get(requestId);
+    if (!pending || !this.rpc) return false;
+    this.pendingPerms.delete(requestId);
+
+    // 按 id 精确回选；没带 id 就按行为找第一档；找不到一律 cancelled。
+    // 绝不能「退回第一个选项」—— 服务端给的顺序里第一个可能是 reject。
+    const picked = selectAcpOption(pending.options, decision);
+    this.rpc.respond(
+      pending.rpcId,
+      picked
+        ? { outcome: { outcome: 'selected', optionId: picked.id } }
+        : { outcome: { outcome: 'cancelled' } }
+    );
+    return true;
+  }
+
+  /** 进程退出时清理，供 registry 在服务关闭时调用 */
+  dispose(): void {
+    const rpc = this.rpc;
+    if (rpc && !rpc.isClosed) rpc.notify('session/cancel', {});
+    // 复用自愈的清理口：taskkill /T 杀整棵树（hermes-acp 的 python 子进程
+    // 一并回收，不留残留），映射清空口径与自愈 / onClose 一致。
+    this.destroyConnection();
+  }
+}
+
+// ============= 协议 → 统一事件 映射 =============
+
+/**
+ * 把 ACP 的 session/update 映射成统一事件；返回 null 表示无需呈现
+ *（空 chunk 这类「确实没内容」的情况，与「不认识」是两件事）。
+ *
+ * 导出是为了能直接断言「未知 update 走 raw 而不是被丢掉」（scripts/verify-a111）。
+ */
+export function mapUpdate(update: Json): AgentEvent | AgentEvent[] | null {
+  const kind = update.sessionUpdate as string | undefined;
+
+  switch (kind) {
+    case 'agent_message_chunk': {
+      const text = extractText(update.content);
+      return text ? { type: 'text', content: text } : null;
+    }
+    case 'agent_thought_chunk': {
+      const text = extractText(update.content);
+      return text ? { type: 'thinking', content: text } : null;
+    }
+    case 'tool_call': {
+      return {
+        type: 'tool',
+        id: String(update.toolCallId ?? randomUUID()),
+        name: String(update.title ?? update.kind ?? 'tool'),
+        input: (update.rawInput ?? {}) as Record<string, unknown>,
+      };
+    }
+    case 'tool_call_update': {
+      const status = String(update.status ?? '');
+      if (status !== 'completed' && status !== 'failed') return null;
+      const events: AgentEvent[] = [{
+        type: 'tool_result',
+        toolId: String(update.toolCallId ?? ''),
+        content: stringifyToolOutput(update),
+        isError: status === 'failed',
+      }];
+      if (status === 'completed' && Array.isArray(update.content)) {
+        for (const [index, item] of update.content.entries()) {
+          if (!item || typeof item !== 'object') continue;
+          const content = item as Json;
+          if (content.type === 'resource_link' && typeof content.uri === 'string') {
+            events.push({
+              type: 'artifact',
+              id: `acp-resource-${String(update.toolCallId ?? 'tool')}-${index}`,
+              name: String(content.name ?? `资源 ${index + 1}`),
+              mediaType: String(content.mimeType ?? 'application/octet-stream'),
+              uri: content.uri,
+              ...(typeof content.description === 'string' ? { description: content.description } : {}),
+            });
+          }
+          if (content.type === 'image' && typeof content.data === 'string') {
+            const mimeType = typeof content.mimeType === 'string' ? content.mimeType : 'image/png';
+            events.push({
+              type: 'artifact',
+              id: `acp-image-${String(update.toolCallId ?? 'tool')}-${index}`,
+              name: `图像产物 ${index + 1}`,
+              mediaType: mimeType,
+              data: { encoding: 'base64', content: content.data },
+              description: '由 ACP 工具结果返回的图像数据',
+            });
+          }
+        }
+      }
+      return events;
+    }
+    // A111：这里以前是 `return null`，注释写着「usage_update / availableCommands /
+    // plan / current_mode_update 等暂不呈现」—— 「暂不呈现」在实现上就是**丢掉**，
+    // 而丢掉的恰恰是 ACP 的原生能力：
+    //   plan                → agent 自己的任务清单
+    //   availableCommands   → 斜杠命令表
+    //   current_mode_update → 权限模式变化
+    //   usage_update        → 上下文用量
+    // 现在全部走 raw 旁路，UI 折叠展示，一条都不丢。
+    //
+    // 为什么**不**顺手把 usage_update 映射成 `usage`：ACP 报的是「上下文占用」，
+    // 本项目的 `usage.tokens` 语义是「本轮消耗」，两者混在一起会让成本统计变成
+    // 假数据 —— types.ts 里记过同一个坑（ACP 曾把 token 数塞进 cost，于是
+    // 12000 个 token 显示成 $12000）。语义没对齐就不硬映射，先原样留着。
+    default:
+      return {
+        type: 'raw',
+        channel: `acp:${kind || 'unknown'}`,
+        payload: update,
+      };
+  }
+}
+
+function extractText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map(c => extractText(c))
+      .filter(Boolean)
+      .join('');
+  }
+  if (content && typeof content === 'object') {
+    const c = content as Json;
+    if (c.type === 'text' && typeof c.text === 'string') return c.text;
+    if (c.type === 'resource_link') return `[${c.name ?? c.uri ?? 'link'}]`;
+  }
+  return '';
+}
+
+function stringifyToolOutput(update: Json): string {
+  const out = update.rawOutput ?? update.content;
+  if (out === undefined || out === null) return '已完成';
+  if (typeof out === 'string') return out;
+  const text = extractText(out);
+  return text || JSON.stringify(out).slice(0, 4000);
+}
+
+/** ACP 没有独立的 system prompt 概念，需要时并入用户消息 */
+function buildPrompt(ctx: SendContext): string {
+  // A209：ACP 同样没有系统提示参数，回答语言并入「提示段」末尾；
+  // 自动档下 withAnswerLanguage 原样返回 ctx.systemPrompt（含 undefined）。
+  const system = withAnswerLanguage(ctx.systemPrompt, ctx.answerLanguage);
+  return system
+    ? `${system}\n\n${ctx.prompt}`
+    : ctx.prompt;
+}

@@ -1,0 +1,94 @@
+node_modules/
+dist/
+dist-electron/
+release/
+release-out/
+release-p*/
+# release-latest/ 是「最新一版」的二进制快照（约 775 MB），release-builds/ 是
+# build-installer.mjs 在默认输出目录被安全软件咬住时的回退输出目录 ——
+# 两者都是本地产物，绝不能进库（漏一个 `git add -A` 就是 775 MB 进历史）。
+release-latest/
+release-builds/
+.trash-*/
+.tmp/
+# 根级 `.tmp-*` 是各棒会话留下的研究草稿（一次 A12x 调研留下 38 个文件、17.5 MB 的
+# 页面快照与 AST dump）。上面 `.tmp/` 那条只挡目录，挡不住这些散在根上的文件 ——
+# 与 release-latest 同一个理由：漏一次 `git add -A` 就是 17.5 MB 进历史。
+.tmp-*
+# 本地封存的运行时目录（内置运行时约 1 GB），只存在于本机，不入库。
+.hermes-runtime/
+# esbuild 产物：`scripts/build-electron.mjs` 写的是 `${OUT_DIR}/main.cjs`，
+# 而 `package.json` 的 `main` 指向 `dist-electron/bootstrap.cjs` —— 根级这份是
+# 用错误 cwd 跑构建留下的 stray 产物，不是源码。
+/main.cjs
+# 本机凭据文件：绝不能进版本库。`scripts/secret-scan.mjs` 另有 .env 专用规则，
+# 万一被 `git add -f` 强加进来仍会被拦下。示例文件是模板，允许入库。
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.log
+.DS_Store
+Thumbs.db
+
+# 构建缓存：每次 tsc -b 都会重写，内容无意义，提交只会制造噪音
+*.tsbuildinfo
+
+# 验证脚本的截图产物：每次跑 verify:* 都会整批重写。
+# 它们是「给人看的证据」，不是需要版本化的资产 —— 留在磁盘上即可。
+.render-check/
+# 设计预览页（preview-thinking.html）的截图产物，同理。
+.preview-shots/
+
+# 临时探针目录：会话里为了截图/量 DOM 现写的 .cjs/.ps1 与截图。
+# 里面常带本机绝对路径（如 C:\Users\<name>\AppData\Roaming\npm\node_modules），
+# 而且随时会被整批重写 —— 不是源码，不该进版本库。
+.uploads/
+
+# ── data/ 整个目录都是本机运行时数据，一律不进版本库 ──────────────────
+# 逐项说明（漏任何一条都可能把隐私推上远端）：
+#   chat.db / *.db-shm / *.db-wal  sessions / messages 真实对话内容
+#   agent-credentials.json         各 Agent 的 API Key / 访问令牌（最敏感）
+#   permission-rules.json          用户自定义权限规则，含本机路径
+#   cdp.json                       浏览器调试端口 / CDP 地址
+#   model-catalog.json             模型目录，含已授权 provider
+#   memory/                        MEMORY.md / USER.md / skills，含个人偏好
+#   images/                        生成的图片，可能含隐私内容
+#
+# 核查结论：全量对象名扫描（git rev-list --objects --all）确认 data/ 从未进过
+# 版本库。这条规则的意义只在于说明「为什么不能进」。
+data/
+
+# ── 内部开发文档：不进版本库 ─────────────────────────────────────────
+# 施工记录类文档（需求原话、本机绝对路径、内部决策与踩坑记录）不是产品的一部分 ——
+# 推到远端既泄露上下文，也让仓库读起来像草稿堆。**文件保留在本地，只是不被跟踪。**
+#
+# 被跟踪的 Markdown 共 24 份（`git ls-files '*.md'`），都是「产品的一部分」：
+#   README.md          对外说明
+#   DEVELOPMENT.md     怎么构建/跑测试
+#   CHANGELOG.md / CONTRIBUTING.md / SECURITY.md / THIRD-PARTY.md / TRADEMARKS.md
+#   DESIGN-SYSTEM.md   设计规范（4 表面 / 8 档字号 / 8pt 网格 / 15 控件类）
+#   release-notes/*.md 各版本发布说明、.github/PULL_REQUEST_TEMPLATE.md
+# 下面排除的是**内部施工记录**；别把上面这几份公开文档也一起 ignore 了。
+/AGENTS.md
+/TASKS.md
+/HANDOFF.md
+/HANDOFF-*.md
+/GAP-CHECKLIST.md
+/DIAGNOSIS-PERF.md
+/UIUX-AUDIT.md
+/PLAN-*.md
+/preview-thinking.html
+
+# ── Agent 工作记忆：含本机路径与内部决策，不进版本库 ──────────────
+/.workbuddy-ai/
+
+# ── 仓库外调研目录的兜底 ────────────────────────────────────────────
+# 真实笔记存放在仓库根目录之外的 .local-notes/，这里只防同名目录被放进仓库根。
+/.local-notes/
+
+# ── 根级数据库文件：会话库与索引库不进版本库 ─────────────────────────
+# data/ 下的已由上面的 data/ 规则挡住；这里补仓库根这一层（chat.db 等）。
+/*.db
+/*.sqlite
