@@ -23,6 +23,7 @@ const PAGE_PATH = /^\/remote(?:\/chat\/[\w-]{1,120})?$/;
 const READ_PATH = /^\/api\/(?:agents|user-profile|runs\/active|runs\/[\w-]{1,120}\/stream|(?:avatars|images|chat\/attachment-image)\/[\w.-]+|verify\/results)$/;
 const WRITE_PATH = /^\/api\/(?:permission-response|runs\/[\w-]{1,120}\/stop)$/;
 const HOSTED_TASK_ACTION = /^\/api\/tasks\/[\w-]{1,120}\/(?:run|runs\/[\w-]{1,120}\/accept)$/;
+const HOSTED_SESSION_ACTION = /^\/api\/sessions\/([\w-]{1,120})(\/archive)?$/;
 const RESEARCH_PATH = /^\/api\/research\/[\w-]{1,120}$/;
 const ASSIGNMENT_PATH = /^\/api\/research\/[\w-]{1,120}\/assignments$/;
 const ASSIGNMENT_DECISION_PATH = /^\/api\/research\/[\w-]{1,120}\/assignments\/[\w-]{1,120}\/(?:accept|dismiss)$/;
@@ -120,12 +121,12 @@ export function createRemoteChat({ app, localToken, render, webReady, getSession
     const address = internal.address();
     if (!address || typeof address === 'string') throw new Error('Clab Connect bridge unavailable');
     return {
-      async request(device: RemoteChatDevice, path: string, body?: object) {
+      async request(device: RemoteChatDevice, path: string, body?: object, method?: 'PATCH' | 'DELETE') {
         const grant = randomBytes(32).toString('hex');
         requests.set(grant, device);
         try {
           return await fetch(`http://127.0.0.1:${address.port}${path}`, {
-            method: body ? 'POST' : 'GET',
+            method: method ?? (body ? 'POST' : 'GET'),
             headers: { 'x-clab-connect-request': grant, 'Content-Type': 'application/json' },
             body: body && JSON.stringify(body),
             redirect: 'error',
@@ -396,7 +397,23 @@ export function createRemoteChat({ app, localToken, render, webReady, getSession
     const researchControl = (req.method === 'POST' && (RESEARCH_ACTION_PATH.test(path) || BOOK_DECISION_PATH.test(path) || TEAM_WRITE_PATH.test(path) || ASSIGNMENT_DECISION_PATH.test(path))) ||
       (req.method === 'DELETE' && RESEARCH_ITEM_PATH.test(path));
     const hostedTask = req.method === 'POST' && hostedRequests.has(req) && HOSTED_TASK_ACTION.test(path);
-    if (!reading && !sending && !researchControl && !hostedTask && !(req.method === 'POST' && WRITE_PATH.test(path))) return res.sendStatus(404);
+    const managedSession = hostedRequests.has(req) ? HOSTED_SESSION_ACTION.exec(path) : null;
+    const hostedSession = managedSession && (req.method === 'PATCH' || (req.method === 'DELETE' && !managedSession[2]));
+    if (!reading && !sending && !researchControl && !hostedTask && !hostedSession &&
+        !(req.method === 'POST' && WRITE_PATH.test(path))) return res.sendStatus(404);
+    if (hostedSession && managedSession) {
+      if (req.method === 'PATCH') {
+        const patch = req.body;
+        const valid = patch && Object.keys(patch).length === 1 && (managedSession[2] ? patch.archived === true :
+          typeof patch.pinned === 'boolean' || (typeof patch.title === 'string' && patch.title.trim().length > 0 && patch.title.length <= 180));
+        if (!valid) return res.sendStatus(400);
+      }
+      const id = managedSession[1];
+      if ((req.method === 'DELETE' || managedSession[2]) &&
+          (remoteTurns.has(id) || localTurns.has(id) || hasActiveRun(id))) {
+        return res.status(409).json({ error: '请先停止此会话中正在运行的任务' });
+      }
+    }
 
     if (sending) {
       const { sessionId, message, resumeChoice, clientMessageId } = req.body ?? {};

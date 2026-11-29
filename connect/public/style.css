@@ -66,7 +66,58 @@ a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
   padding: calc(8px + env(safe-area-inset-top)) 16px 8px;
   background: var(--canvas);
 }
-.thread-bar { background: var(--paper); border-bottom: 1px solid var(--edge); }
+.thread-bar {
+  position: relative;
+  z-index: 2;
+  gap: 6px;
+  min-height: calc(48px + env(safe-area-inset-top));
+  padding: calc(2px + env(safe-area-inset-top)) 10px 2px;
+  background: var(--paper);
+}
+.thread-key {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+}
+.thread-key::before {
+  position: absolute;
+  z-index: -1;
+  inset: 4px;
+  border: 1px solid color-mix(in srgb, var(--edge) 68%, transparent);
+  border-radius: inherit;
+  background: var(--paper);
+  box-shadow: 0 2px 5px #0000000b, 0 0 14px #00000005;
+  content: '';
+}
+.thread-key[aria-expanded="true"]::before { background: var(--wash); }
+.thread-key > .icon, .thread-key > span > .icon { width: 19px; height: 19px; }
+.thread-key-dot { position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border: 1px solid var(--paper); border-radius: 50%; background: var(--send-fill); }
+.thread-tools { position: relative; flex: none; }
+.thread-menu {
+  position: absolute;
+  inset: calc(100% + 3px) 4px auto auto;
+  width: min(198px, calc(100vw - 28px));
+  max-height: 75dvh;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  background: var(--paper);
+  box-shadow: 0 3px 10px #00000010, 0 12px 32px #00000013;
+}
+.thread-menu-group:not([hidden]) + .thread-menu-group { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--edge); }
+.thread-menu :is(button, a) { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 42px; padding: 5px 10px; border-radius: 9px; font-size: .875rem; text-align: left; text-decoration: none; white-space: nowrap; }
+.thread-menu :is(button:not(:disabled), a):is(:hover, :focus-visible) { background: var(--wash); }
+.thread-menu .icon { width: 17px; height: 17px; }
+.thread-menu-count { margin-left: auto; color: var(--muted); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.thread-menu-danger { color: #b23737; }
+@media (prefers-color-scheme: dark) { .thread-menu-danger { color: #f28b8b; } }
 .brand-button, .toolbar-actions { display: flex; align-items: center; gap: 9px; }
 .brand-button { min-height: 44px; padding: 0 6px 0 0; border-radius: 9px; }
 .brand-button strong { font-size: 1.12rem; letter-spacing: -.025em; }
@@ -92,8 +143,9 @@ a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .icon-button { background: var(--wash); color: var(--ink); }
 .icon-button[aria-expanded="true"] { background: var(--selected); }
 .thread-heading { flex: 1; min-width: 0; }
-.thread-heading h1 { margin: 0; font-size: 1rem; line-height: 1.35; font-weight: 690; }
-.thread-heading button { display: flex; align-items: center; gap: 4px; max-width: 100%; min-height: 24px; padding: 0; background: transparent; color: var(--muted); font-size: .78rem; }
+.thread-heading h1 { margin: 0; font-size: .94rem; line-height: 1.2; font-weight: 690; }
+.thread-heading button { display: flex; align-items: center; gap: 4px; max-width: 100%; min-height: 16px; padding: 0; background: transparent; color: var(--muted); font-size: .72rem; }
+.thread-heading button .icon { width: 12px; height: 12px; }
 .thread-heading h1, #context { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .connection-banner {
   flex: none;
@@ -326,14 +378,16 @@ a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .sheet-option[aria-pressed="true"] { background: var(--selected); color: var(--ink); font-weight: 630; }
 .sheet-option .icon { width: 18px; height: 18px; }
 .sheet-note { margin: 4px 0 14px; overflow-wrap: anywhere; }
-.research-correction, .new-chat-form { display: grid; justify-items: start; gap: 8px; }
-.research-correction textarea, .new-chat-form textarea, .new-chat-form select {
+.research-correction, .new-chat-form, .thread-edit-form { display: grid; justify-items: start; gap: 8px; }
+.research-correction textarea, .new-chat-form textarea, .new-chat-form select, .thread-edit-form input {
   width: 100%; padding: 8px; border: 1px solid var(--edge); border-radius: 10px;
   background: var(--canvas); font: inherit; color: inherit;
 }
 .research-correction textarea, .new-chat-form textarea { resize: vertical; }
 .new-chat-form label { display: grid; width: 100%; gap: 4px; }
-.research-correction p:empty, .new-chat-form p:empty { display: none; }
+.research-correction p:empty, .new-chat-form p:empty, .thread-edit-form p:empty { display: none; }
+.thread-dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.thread-delete-confirm { background: #ad3333; }
 @media (hover: hover) {
   .row:hover, .sheet-option:hover:not([aria-pressed="true"]), .copy-button:hover { background: var(--wash); }
   .icon-button:hover { background: var(--selected); }

@@ -22,7 +22,10 @@ const INVITE_MS = 10 * 60_000;
 const DEVICE_MS = 30 * 24 * 60 * 60_000;
 const SESSION_ID = /^[\w-]{1,120}$/;
 type StoredDevice = RemoteChatDevice & ConnectDeviceKey & { push?: PushSubscription };
-type Bridge = { request(device: RemoteChatDevice, path: string, body?: object): Promise<Response>; close(): void };
+type Bridge = {
+  request(device: RemoteChatDevice, path: string, body?: object, method?: 'PATCH' | 'DELETE'): Promise<Response>;
+  close(): void;
+};
 class HostRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
@@ -97,7 +100,7 @@ export function createHostedConnect({
         if (Array.isArray(parsed)) members = parsed.filter(value => typeof value === 'string').slice(0, 9);
       } catch { /* Older records can omit group members. */ }
     }
-    return { id, title: title.slice(0, 180), kind, agentId: agent_id, members, project: group,
+    return { id, title: title.slice(0, 180), kind, agentId: agent_id, members, project: group, pinned: row.pinned === 1,
       research: orchestration === 'research', updatedAt: updated_at };
   }
 
@@ -138,9 +141,9 @@ export function createHostedConnect({
     res.json(status());
   });
 
-  async function requestJson<T = unknown>(device: RemoteChatDevice, path: string, body?: object): Promise<T> {
+  async function requestJson<T = unknown>(device: RemoteChatDevice, path: string, body?: object, method?: 'PATCH' | 'DELETE'): Promise<T> {
     if (!bridge) throw new Error('原主机正在启动。');
-    const response = await bridge.request(device, path, body);
+    const response = await bridge.request(device, path, body, method);
     if (response.ok && response.headers.get('content-type')?.includes('text/event-stream')) {
       // The run and its saved messages stay on the host. Drain the stream without buffering it.
       void response.body?.pipeTo(new WritableStream()).catch(() => {});
@@ -260,7 +263,7 @@ export function createHostedConnect({
         ...(active?.researchSessionIds ?? []), ...(active?.runs ?? []).map((run: { sessionId: string }) => run.sessionId),
       ]);
       return { canStartChat: !!chatAgents, attentionCount: attentionKeys().size, sessions: sessions().sort((a, b) => Number(activeIds.has(b.id)) - Number(activeIds.has(a.id)) ||
-        b.updated_at.localeCompare(a.updated_at)).slice(0, 100)
+        Number(b.pinned === 1) - Number(a.pinned === 1) || b.updated_at.localeCompare(a.updated_at)).slice(0, 100)
         .map(row => ({ ...sessionSummary(row), running: activeIds.has(row.id) })) };
     }
     if (input.action === 'chat-agents') return { agents: chatAgents?.() ?? [] };
@@ -301,6 +304,31 @@ export function createHostedConnect({
     const id = typeof input.sessionId === 'string' && SESSION_ID.test(input.sessionId) ? input.sessionId : '';
     const row = id ? session(id) : undefined;
     if (!row) throw new Error('找不到这条会话。');
+    if (input.action === 'manage-session') {
+      const endpoint = '/api/sessions/' + id;
+      switch (input.operation) {
+        case 'pin': {
+          if (typeof input.pinned !== 'boolean') throw new Error('置顶状态无效。');
+          await requestJson(device, endpoint, { pinned: input.pinned }, 'PATCH');
+          break;
+        }
+        case 'rename': {
+          const title = typeof input.title === 'string' ? input.title.trim() : '';
+          if (!title || title.length > 180) throw new Error('请输入 1 至 180 字。');
+          await requestJson(device, endpoint, { title }, 'PATCH');
+          break;
+        }
+        case 'archive':
+          return requestJson(device, endpoint + '/archive', { archived: true }, 'PATCH');
+        case 'delete':
+          return requestJson(device, endpoint, undefined, 'DELETE');
+        default:
+          throw new Error('此会话操作不可用。');
+      }
+      const updated = session(id);
+      if (!updated) throw new Error('找不到这条会话。');
+      return { session: sessionSummary(updated) };
+    }
     if (input.action === 'attachment') {
       const { messageId, attachmentId, offset } = input;
       if (typeof messageId !== 'string' || !SESSION_ID.test(messageId) || typeof attachmentId !== 'string' ||
@@ -360,7 +388,7 @@ export function createHostedConnect({
         readProfile(device),
       ]);
       return { attentionCount: attentionKeys().size, session: { ...sessionSummary(row), cwd: row.cwd || null, running: research?.active || isRunning?.(id) },
-        messages: recent.reverse(), hasEarlier: before > recent.length, userProfile: identity?.profile,
+        messages: recent.reverse(), hasEarlier: before > recent.length, userProfile: identity?.profile, canManage: true,
         research: research && { active: research.active, steering: research.steering, goal: research.task?.goal?.slice(0, 700),
           automaticSend: true, paused: research.paused, waitingForDecision: !!research.task?.decision,
           status: research.task?.status, pending: research.items?.length ?? 0, proposal: research.proposal },

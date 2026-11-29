@@ -25,14 +25,30 @@
       </div>
     </header>
     <header id="thread-bar" class="toolbar thread-bar" hidden>
-      <button id="back" class="icon-button" type="button" aria-label="返回会话" data-icon="back"></button>
+      <button id="back" class="thread-key" type="button" aria-label="返回会话" data-icon="chevron-left"></button>
       <div class="thread-heading">
         <h1 id="title"></h1>
-        <button type="button" id="thread-location" aria-label="查看会话位置" aria-haspopup="dialog" disabled><span id="context"></span><span aria-hidden="true"> ›</span></button>
+        <button type="button" id="thread-location" aria-label="查看会话位置" aria-haspopup="dialog" disabled><span data-icon="monitor"></span><span id="context"></span></button>
       </div>
-      <div class="toolbar-actions">
-        <button id="thread-attention" class="filter-button attention-button" type="button" aria-haspopup="dialog">待处理<span id="thread-attention-count" hidden></span></button>
-        <button id="research-detail" class="icon-button" type="button" aria-label="研究详情" data-icon="activity" hidden></button>
+      <div id="thread-tools" class="thread-tools">
+        <button id="thread-tools-toggle" class="thread-key" type="button" aria-label="会话功能" aria-expanded="false" aria-controls="thread-menu">
+          <span data-icon="more"></span><span id="thread-attention-dot" class="thread-key-dot" aria-hidden="true" hidden></span>
+        </button>
+        <div id="thread-menu" class="thread-menu" role="group" aria-label="会话功能" hidden>
+          <div class="thread-menu-group" id="thread-management" hidden>
+            <button id="thread-pin" type="button"><span data-icon="pin"></span><span id="thread-pin-label">置顶</span></button>
+            <button id="thread-rename" type="button" aria-haspopup="dialog"><span data-icon="edit"></span>重命名</button>
+            <button id="thread-archive" type="button"><span data-icon="archive"></span>归档</button>
+          </div>
+          <div class="thread-menu-group">
+            <button id="thread-attention" type="button" aria-haspopup="dialog"><span data-icon="inbox"></span>待处理<span id="thread-attention-count" class="thread-menu-count" hidden></span></button>
+            <button id="research-detail" type="button" aria-haspopup="dialog" hidden><span data-icon="activity"></span>研究详情</button>
+            <a href="https://github.com/Rimagination/clab/issues" target="_blank" rel="noopener noreferrer"><span data-icon="feedback"></span>问题反馈</a>
+          </div>
+          <div class="thread-menu-group" id="thread-destructive" hidden>
+            <button id="thread-delete" class="thread-menu-danger" type="button" aria-haspopup="dialog"><span data-icon="trash"></span>删除</button>
+          </div>
+        </div>
       </div>
     </header>
     <div id="connection-banner" class="connection-banner" hidden role="status"></div>

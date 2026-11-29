@@ -87,7 +87,8 @@ const remote = createRemoteChat({
 });
 const hosted = createHostedConnect({
   app, origin: worker, hostKey, dataDirectory,
-  openBridge: remote.openHostedBridge, sessions: () => [session, idle, ...[...createdChats.values()].map(chat => chat.session)], session: getSession,
+  openBridge: remote.openHostedBridge, sessions: () => [session, idle, ...[...createdChats.values()].map(chat => chat.session)].filter(row => !row.archived_at),
+  session: getSession,
   messages: id => createdChats.get(id)?.messages ?? (id === session.id ? messages : history),
   chatAgents: () => [{ id: 'codex', name: 'Codex' }, { id: 'workbuddy', name: 'WorkBuddy' }],
   project: () => ({ id: 'lab', name: '文献复核' }),
@@ -110,6 +111,24 @@ app.post('/api/tasks/:id/runs/:runId/accept', (req, res) => {
 });
 app.get('/api/runs/active', (_req, res) => res.json({ researchSessionIds: active ? [session.id] : [] }));
 app.get('/api/user-profile', (_req, res) => res.json(userProfile));
+app.patch('/api/sessions/:id', (req, res) => {
+  const row = getSession(req.params.id);
+  if (!row) return res.sendStatus(404);
+  const { title: revisedTitle, pinned } = req.body;
+  if (typeof revisedTitle === 'string') row.title = revisedTitle;
+  if (typeof pinned === 'boolean') row.pinned = Number(pinned);
+  res.json({ success: true });
+});
+app.patch('/api/sessions/:id/archive', (req, res) => {
+  const row = getSession(req.params.id);
+  if (!row) return res.sendStatus(404);
+  assert.deepEqual(req.body, { archived: true });
+  row.archived_at = new Date().toISOString();
+  res.json({ archivedAt: row.archived_at });
+});
+app.delete('/api/sessions/:id', (req, res) => {
+  res.json({ success: createdChats.delete(req.params.id) });
+});
 app.get('/api/research/:id', (_req, res) => res.json({ active, task: { goal: 'Check fixture results' }, items: active ? followUps : [], proposal }));
 app.post('/api/research/:id/assignments/:proposalId/:decision', (req, res) => {
   if (req.params.id !== session.id || req.params.proposalId !== proposal?.id) return res.sendStatus(409);
@@ -167,6 +186,15 @@ const request = async (path, options) => {
 let browser;
 try {
   assert.equal((await fetch(worker + '/health')).status, 200);
+  const bridge = await remote.openHostedBridge();
+  try {
+    const fixtureDevice = { id: 'menu-verifier' };
+    const sessionPath = '/api/sessions/' + session.id;
+    assert.equal((await bridge.request(fixtureDevice, sessionPath, { model: 'not-a-menu-field' }, 'PATCH')).status, 400);
+    assert.equal((await bridge.request(fixtureDevice, sessionPath, undefined, 'DELETE')).status, 409);
+  } finally {
+    bridge.close();
+  }
   await hosted.start();
   for (let attempt = 0; !(await request('')).online; attempt++) {
     assert.ok(attempt < 40, 'host should connect');
@@ -264,6 +292,21 @@ try {
   assert.equal((await (await fetch(worker + '/manifest.webmanifest')).json()).display, 'standalone');
   await page.getByRole('button', { name: new RegExp(title) }).click();
   await page.getByText(body).waitFor();
+  const threadToolbar = page.locator('#thread-bar');
+  const threadTools = page.getByRole('button', { name: '会话功能', exact: true });
+  const threadMenu = page.getByRole('group', { name: '会话功能', exact: true });
+  const slimToolbar = await threadToolbar.boundingBox();
+  assert.ok(slimToolbar.height >= 44 && slimToolbar.height <= 50);
+  await threadTools.click();
+  assert.equal(await threadMenu.getByRole('button', { name: '删除', exact: true }).isDisabled(), true);
+  assert.equal(await threadMenu.getByRole('button', { name: '归档', exact: true }).isDisabled(), true);
+  assert.equal(await threadMenu.getByRole('link', { name: '问题反馈', exact: true }).getAttribute('href'), 'https://github.com/Rimagination/clab/issues');
+  await page.keyboard.press('Escape');
+  await threadMenu.waitFor({ state: 'hidden' });
+  assert.equal(await threadTools.getAttribute('aria-expanded'), 'false');
+  await threadTools.click();
+  await threadMenu.getByRole('button', { name: '待处理', exact: true }).click();
+  await page.getByRole('dialog', { name: '待处理' }).getByRole('button', { name: '关闭', exact: true }).click();
   const sender = page.locator('[data-message-id="user-1"]');
   await sender.getByText(initialNickname, { exact: true }).waitFor();
   const uploadedAvatar = sender.locator('[data-user-avatar-image]');
@@ -323,7 +366,8 @@ try {
   await preview.getByRole('button', { name: '取消变更' }).click();
   await preview.waitFor({ state: 'hidden' });
   assert.deepEqual(decisions, ['accept', 'dismiss']);
-  await page.getByRole('button', { name: '研究详情' }).click();
+  await threadTools.click();
+  await threadMenu.getByRole('button', { name: '研究详情' }).click();
   await page.getByRole('dialog').getByText('Check fixture results').waitFor();
   await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
   await page.getByRole('textbox').fill('Queue another check');
@@ -331,7 +375,8 @@ try {
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.getByText('已加入研究队列。').waitFor();
   assert.equal(sent.length, 0);
-  await page.getByRole('button', { name: '研究详情' }).click();
+  await threadTools.click();
+  await threadMenu.getByRole('button', { name: '研究详情' }).click();
   await page.getByRole('dialog', { name: '研究详情' }).getByRole('button', { name: '纠正方向' }).click();
   const correction = page.getByRole('dialog', { name: '纠正方向' });
   await correction.getByRole('textbox', { name: '新的研究方向' }).fill('Correct the scope');
@@ -362,6 +407,26 @@ try {
   await page.locator('#scroll').evaluate(node => { node.scrollTop = 0; });
   await page.getByText('历史消息 0', { exact: true }).waitFor();
   assert.ok(await page.locator('#scroll').evaluate(node => node.scrollTop > 60), 'loading history keeps the visible message anchored');
+  await threadTools.click();
+  assert.ok(await threadMenu.evaluate(menu => menu.getBoundingClientRect().right <= innerWidth));
+  await threadMenu.getByRole('button', { name: '重命名', exact: true }).click();
+  const rename = page.getByRole('dialog', { name: '重命名会话' });
+  await rename.getByRole('textbox', { name: '会话名称' }).fill('移动会话改名');
+  await rename.getByRole('button', { name: '保存名称' }).click();
+  await threadToolbar.getByRole('heading', { name: '移动会话改名' }).waitFor();
+  await threadTools.click();
+  await threadMenu.getByRole('button', { name: '置顶', exact: true }).click();
+  await threadTools.click();
+  await threadMenu.getByRole('button', { name: '取消置顶', exact: true }).waitFor();
+  assert.equal(idle.pinned, 1);
+  await page.getByRole('button', { name: '返回会话' }).click();
+  await page.getByRole('heading', { name: '置顶', exact: true }).waitFor();
+  await page.getByRole('button', { name: /移动会话改名/ }).click();
+  await threadTools.click();
+  await threadMenu.getByRole('button', { name: '归档', exact: true }).click();
+  await page.getByRole('heading', { name: '会话', exact: true }).waitFor();
+  assert.ok(idle.archived_at);
+  assert.equal(await page.getByRole('button', { name: /移动会话改名/ }).count(), 0);
   await page.evaluate(() => {
     const url = new URL(location.href);
     url.searchParams.delete('task');
@@ -384,7 +449,17 @@ try {
   assert.equal(newChatRequests[0].sessionId, newChatRequests[1].sessionId);
   assert.equal(newChatRequests[1].agentId, 'workbuddy');
   await page.getByRole('button', { name: '返回会话' }).click();
-  await page.getByRole('button', { name: new RegExp(firstMessage) }).waitFor();
+  await page.getByRole('button', { name: new RegExp(firstMessage) }).click();
+  await threadTools.click();
+  await threadMenu.getByRole('button', { name: '删除', exact: true }).click();
+  const deleting = page.getByRole('dialog', { name: '删除会话' });
+  await deleting.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(createdChats.size, 1);
+  await threadTools.click();
+  await threadMenu.getByRole('button', { name: '删除', exact: true }).click();
+  await deleting.getByRole('button', { name: '删除会话', exact: true }).click();
+  await page.getByRole('heading', { name: '会话', exact: true }).waitFor();
+  assert.equal(createdChats.size, 0);
   assert.ok(frames.length > 10);
   assert.ok(frames.every(frame => !frame.includes(invitationSecret) && !frame.includes(body) && !frame.includes(title) &&
     !frame.includes(initialNickname) && !frame.includes(nextNickname) && !frame.includes(profileFile) &&
@@ -403,7 +478,7 @@ try {
   assert.equal(replayed, false, 'a captured hello cannot be replayed through another socket');
   const revoked = await request('/devices/' + paired.devices[0].id, { method: 'DELETE' });
   assert.equal(revoked.devices.length, 0);
-  console.log('Clab Connect verified: encrypted pairing, profile sync, attachments, project tasks, research follow-up, chat, replay protection, and revoke.');
+  console.log('Clab Connect verified: compact conversation menu, session management, encrypted pairing, profile sync, attachments, project tasks, chat, and revoke.');
 } finally {
   await browser?.close();
   hosted.stop();

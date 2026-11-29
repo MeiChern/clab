@@ -115,7 +115,7 @@ class Channel {
 
 
 type Session = {
-  id: string; title: string; running?: boolean; research: boolean; kind?: string;
+  id: string; title: string; running?: boolean; pinned?: boolean; research: boolean; kind?: string;
   project?: { id: string; name: string }; agentId?: string | null; members?: string[]; updatedAt?: string;
 };
 type Message = {
@@ -127,6 +127,7 @@ type Thread = {
   session: Session & { cwd?: string | null }; messages: Message[]; hasEarlier: boolean;
   attentionCount?: number;
   userProfile?: ConnectUserProfile;
+  canManage?: boolean;
   research?: { goal?: string; active: boolean; steering: boolean; status?: string; pending: number;
     automaticSend?: boolean; paused?: boolean; waitingForDecision?: boolean; proposal?: ResearchAssignmentProposal | null };
 };
@@ -168,6 +169,7 @@ let connected = false;
 let reconnecting = false;
 let refreshing = false;
 let submitting = false;
+let managingSession = false;
 let newChatDraft: NewChatDraft | undefined;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let backoff = 1500;
@@ -203,6 +205,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, value: string, classN
 
 function connectionState(online: boolean, detail = '') {
   connected = online;
+  updateThreadMenu();
   $<HTMLButtonElement>('new-chat').disabled = !online;
   $('host-dot').classList.toggle('offline', !online);
   $('host-text').textContent = online ? '原主机在线' : '正在连接原主机';
@@ -272,6 +275,8 @@ function renderList() {
     let graphic: string;
     if (session.running) {
       [key, label, graphic] = ['running', '正在执行', 'activity'];
+    } else if (session.pinned) {
+      [key, label, graphic] = ['pinned', '置顶', 'pin'];
     } else if (grouping === 'date') {
       label = dayLabel(session.updatedAt);
       [key, graphic] = ['date:' + label, 'calendar'];
@@ -285,7 +290,8 @@ function renderList() {
     group.set(key, bucket);
   }
   const list = $('list');
-  const groups = [...group].sort(([a], [b]) => Number(b === 'running') - Number(a === 'running'));
+  const rank = (key: string) => key === 'running' ? 0 : key === 'pinned' ? 1 : 2;
+  const groups = [...group].sort(([a], [b]) => rank(a) - rank(b));
   list.replaceChildren(...groups.map(([key, item]) => {
     const section = el('section', '', 'session-group' + (key === 'running' ? ' active' : ''));
     const heading = el('h2', '', 'project-heading');
@@ -306,6 +312,7 @@ function renderList() {
 }
 
 function showView(view: 'home' | 'thread' | 'welcome') {
+  if (view !== 'thread') setThreadMenu(false);
   $('home-bar').hidden = view === 'thread';
   $('home-actions').hidden = view !== 'home';
   $('thread-bar').hidden = view !== 'thread';
@@ -321,6 +328,8 @@ function openThread(session: Session) {
   listScroll = scroller.scrollTop;
   selected = session;
   current = undefined;
+  setThreadMenu(false);
+  updateThreadMenu();
   messages = [];
   hasEarlier = loadedEarlier = false;
   messageStamp = '';
@@ -639,11 +648,11 @@ function showThread(result: Thread) {
   const followLatest = initial || nearBottom();
   current = result;
   updateUserProfile(result.userProfile);
+  updateThreadMenu();
   $('title').textContent = result.session.title || '未命名会话';
   $('context').textContent = '原主机 · ' + (result.session.project?.name ||
     (result.session.cwd === null ? '未绑定工作文件夹' : result.session.research ? '研究群' : agentName(result.session.agentId)));
   ($('thread-location') as HTMLButtonElement).disabled = false;
-  $('research-detail').hidden = !result.session.research;
   const running = result.research?.active || result.session.running;
   $('run-state').hidden = !running;
   $('run-copy').textContent = result.research?.steering ? '正在切换研究方向' : result.research?.active ? '研究进行中' : '正在处理';
@@ -779,6 +788,7 @@ async function connect() {
 }
 
 function showSheet(title: string, ...content: Node[]) {
+  setThreadMenu(false);
   attachmentPreview?.abort();
   attachmentPreview = undefined;
   $('sheet-title').textContent = title;
@@ -856,6 +866,7 @@ async function showNewChat() {
 }
 
 function renderAttentionCount(count = 0) {
+  $('thread-attention-dot').hidden = count === 0;
   for (const id of ['attention-count', 'thread-attention-count']) {
     const badge = $(id);
     badge.textContent = String(count);
@@ -1080,6 +1091,120 @@ function resizeInput() {
   text.style.height = Math.min(132, text.scrollHeight) + 'px';
   if (atEnd && selected) jumpToLatest();
 }
+
+function setThreadMenu(open: boolean) {
+  $('thread-menu').hidden = !open;
+  $('thread-tools-toggle').setAttribute('aria-expanded', String(open));
+}
+
+function updateThreadMenu() {
+  const supported = current?.canManage === true;
+  const running = !!current?.session.running;
+  const disabled = !connected || managingSession;
+  $('thread-management').hidden = $('thread-destructive').hidden = !supported;
+  $('thread-pin-label').textContent = current?.session.pinned ? '取消置顶' : '置顶';
+  $<HTMLButtonElement>('thread-pin').disabled = $<HTMLButtonElement>('thread-rename').disabled = disabled;
+  $<HTMLButtonElement>('thread-archive').disabled = $<HTMLButtonElement>('thread-delete').disabled = disabled || running;
+  $('research-detail').hidden = !current?.session.research;
+}
+
+type SessionOperation = { operation: 'pin'; pinned: boolean } | { operation: 'rename'; title: string }
+  | { operation: 'archive' | 'delete' };
+
+async function manageSession(sessionId: string, change: SessionOperation) {
+  if (!channel || !connected) throw new Error('原主机暂时未连接。');
+  if (selected?.id !== sessionId || !current?.canManage || managingSession) return;
+  managingSession = true;
+  updateThreadMenu();
+  setFeedback('');
+  try {
+    const result = await channel.call<{ session?: Session }>({ action: 'manage-session', sessionId, ...change });
+    if (selected?.id !== sessionId || !current) return;
+    if (change.operation === 'archive' || change.operation === 'delete') {
+      if (change.operation === 'delete' && sheet.open) sheet.close();
+      sessions = sessions.filter(session => session.id !== sessionId);
+      backToList();
+    } else if (result.session) {
+      selected = { ...selected, ...result.session };
+      current.session = { ...current.session, ...result.session };
+      sessions = sessions.map(session => session.id === sessionId ? { ...session, ...result.session } : session);
+      $('title').textContent = result.session.title;
+    }
+  } finally {
+    managingSession = false;
+    updateThreadMenu();
+  }
+}
+
+function showSessionChange(operation: 'rename' | 'delete') {
+  if (!current?.canManage) return;
+  const { id, title } = current.session;
+  const rename = operation === 'rename';
+  const form = el('form', '', 'thread-edit-form');
+  const name = el('input', '');
+  name.setAttribute('aria-label', '会话名称');
+  name.value = title;
+  name.maxLength = 180;
+  name.required = true;
+  const submit = el('button', rename ? '保存名称' : '删除会话', rename ? 'primary' : 'primary thread-delete-confirm');
+  submit.type = 'submit';
+  const feedback = el('p', '', 'caption');
+  feedback.setAttribute('role', 'status');
+  if (rename) form.append(name);
+  const controls = el('div', '', 'thread-dialog-actions');
+  if (!rename) {
+    const cancel = el('button', '取消', 'attachment-action');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => sheet.close());
+    controls.append(cancel);
+  }
+  controls.append(submit);
+  form.append(controls, feedback);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const next = name.value.trim();
+    if (rename && !next) return;
+    submit.disabled = true;
+    try {
+      await manageSession(id, rename ? { operation, title: next } : { operation });
+      if (form.isConnected && sheet.open) sheet.close();
+    } catch (error) { feedback.textContent = errorText(error); }
+    finally { submit.disabled = false; }
+  });
+  if (rename) {
+    showSheet('重命名会话', form);
+    name.focus();
+    name.select();
+  } else {
+    showSheet('删除会话', el('p', '将永久删除「' + title + '」及其聊天记录。', 'sheet-note'), form);
+  }
+}
+
+$('thread-tools-toggle').addEventListener('click', () => setThreadMenu($('thread-menu').hidden));
+for (const event of ['pointerdown', 'focusin']) {
+  document.addEventListener(event, event => {
+    if (!$('thread-menu').hidden && event.target instanceof Node && !$('thread-tools').contains(event.target)) setThreadMenu(false);
+  });
+}
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || $('thread-menu').hidden) return;
+  event.preventDefault();
+  setThreadMenu(false);
+  $('thread-tools-toggle').focus();
+});
+$('thread-menu').querySelector('a')?.addEventListener('click', () => setThreadMenu(false));
+$('thread-pin').addEventListener('click', () => {
+  if (!current) return;
+  setThreadMenu(false);
+  void manageSession(current.session.id, { operation: 'pin', pinned: !current.session.pinned }).catch(error => setFeedback(errorText(error)));
+});
+$('thread-rename').addEventListener('click', () => showSessionChange('rename'));
+$('thread-archive').addEventListener('click', () => {
+  if (!current) return;
+  setThreadMenu(false);
+  void manageSession(current.session.id, { operation: 'archive' }).catch(error => setFeedback(errorText(error)));
+});
+$('thread-delete').addEventListener('click', () => showSessionChange('delete'));
 
 $('filter').addEventListener('click', () => {
   showSheet('分组方式', ...(['project', 'date', 'status'] as const).map(value =>

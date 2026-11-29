@@ -8,6 +8,14 @@ const iconPaths: Record<string, string> = {
   plus: 'M12 5v14M5 12h14',
   search: 'M16 16l4 4M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0',
   back: 'm14 6-6 6 6 6M8 12h12',
+  'chevron-left': 'm14 6-6 6 6 6',
+  more: 'M5 12h.01M12 12h.01M19 12h.01',
+  pin: 'm15 3 6 6-3 1-2 5v2l-2 2-9-9 2-2h2l5-2 1-3ZM9 15l-5 5',
+  edit: 'm15 5 4 4M4 20l4.5-.9L20 7.6a2.8 2.8 0 0 0-4-4L4.9 15.5 4 20Z',
+  archive: 'M4 8h16v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8ZM3 4h18v4H3zM10 12h4',
+  inbox: 'M3 13l2-8h14l2 8v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-5Zm0 0h6l1.4 2h3.2l1.4-2h6',
+  feedback: 'M4 5h16v14H4zM4 7l8 6 8-6',
+  trash: 'M3 6h18M9 6V3h6v3M5 6l1 14h12l1-14M10 10v6m4-6v6',
   down: 'M12 4v15m-5-5 5 5 5-5',
   close: 'm6 6 12 12M18 6 6 18',
   filter: 'M4 7h16M7 12h10m-7 5h4',
@@ -33,7 +41,7 @@ export function icon(name: string) {
   path.setAttribute('d', iconPaths[name] ?? '');
   path.setAttribute('fill', 'none');
   path.setAttribute('stroke', 'currentColor');
-  path.setAttribute('stroke-width', '1.65');
+  path.setAttribute('stroke-width', name === 'more' ? '2.8' : '1.65');
   path.setAttribute('stroke-linecap', 'round');
   path.setAttribute('stroke-linejoin', 'round');
   svg.append(path);
