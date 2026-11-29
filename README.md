@@ -4,7 +4,7 @@
 <h1 align="center">Clab</h1>
 <p align="center">和不同 Agent 分别聊，需要协作时就拉个群。</p>
 <p align="center"><a href="https://clab.work/">官网</a> · <a href="https://github.com/Rimagination/clab/releases/latest">下载 Windows 版</a> · <a href="./README.en.md">English</a></p>
-<p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a></p>
+<p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
 
 ![Clab 中的 Codex、Claude Code、Gemini CLI 和 WorkBuddy 会话列表](website/assets/product-inbox.webp)
 
@@ -171,6 +171,25 @@ npm run verify:package # 打包产物逐字节核对
 ![权限门禁](docs/screenshots/04-settings.png)
 
 *服务端内置 23 类危险命令 + 14 条需确认，`rm -rf`、强推主分支这类直接拒绝，任何模式都放不过去。*
+
+## 致谢
+
+感谢以下团队和创作者分享他们的产品、设计与开发经验。
+
+| 项目 | 给 Clab 的参考 |
+| --- | --- |
+| [AionUi](https://github.com/iOfficeAI/AionUi) | 多 Agent 接入、文件预览与移动端入口。 |
+| [Douchat](https://github.com/thinkany-ai/douchat) | 联系人列表和多 Agent 群聊。 |
+| [OpenBot](https://github.com/nightly-labs/openbot) | 任务交接与失败后的恢复。 |
+| [T3 Code](https://github.com/pingdotgg/t3code) · [BaoCode](https://github.com/baocode-dev/baocode) | 查看代码变更和处理审查反馈的流程。 |
+| [Persona Side](https://personaside.com/) | 跨设备续聊、手机处理待办，以及官网的版式和插画。 |
+| [Claude Research](https://www.anthropic.com/research/multi-agent-research-system) | 深度研究中的拆题、并行检索与结果汇总。 |
+| [ClawsGO](https://clawsgo.ai/) | 随着页面滚动逐项展示功能。 |
+| [DeepSeek Harness](https://deepseek.com/harness/) | 用简短文案配合逐项播放的产品演示。 |
+| [Designeer](https://designeer.xyz/) | 官网设计案例的发现与比较。 |
+| [ScanSci PDF](https://github.com/Rimagination/scansci-pdf) | README 的项目介绍与快速上手结构。 |
+
+也感谢 Clab 所用协议、库与工具的维护者。组件许可和品牌素材的归属见 [第三方许可](./THIRD-PARTY.md)与[商标说明](./TRADEMARKS.md)。
 
 ## 许可
 

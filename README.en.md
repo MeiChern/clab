@@ -4,7 +4,7 @@
 <h1 align="center">Clab</h1>
 <p align="center">Chat with your Agents individually, or bring them together to divide the work.</p>
 <p align="center"><a href="https://clab.work/">Website</a> · <a href="https://github.com/Rimagination/clab/releases/latest">Download for Windows</a> · <a href="./README.md">简体中文</a></p>
-<p align="center"><a href="#what-it-is">What it is</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#quick-start">Quick start</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a></p>
+<p align="center"><a href="#what-it-is">What it is</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#quick-start">Quick start</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a> · <a href="#acknowledgments">Acknowledgments</a></p>
 
 ![Codex, Claude Code, Gemini CLI, and WorkBuddy chats in the Clab conversation list](website/assets/product-inbox.webp)
 
@@ -137,6 +137,25 @@ Out-of-bounds operations get intercepted and asked:
 ![Permission gate](docs/screenshots/04-settings.png)
 
 *The server ships 23 dangerous-command classes + 14 confirmation classes built in; `rm -rf` and force-pushing main are rejected outright in any mode.*
+
+## Acknowledgments
+
+Thanks to the teams and creators who shared their products, designs, and engineering work.
+
+| Project | What informed Clab |
+| --- | --- |
+| [AionUi](https://github.com/iOfficeAI/AionUi) | Agent onboarding, file previews, and mobile access. |
+| [Douchat](https://github.com/thinkany-ai/douchat) | The contact list and multi-agent group chat. |
+| [OpenBot](https://github.com/nightly-labs/openbot) | Task handoffs and recovery when a task fails. |
+| [T3 Code](https://github.com/pingdotgg/t3code) · [BaoCode](https://github.com/baocode-dev/baocode) | Reviewing code changes and following up on review feedback. |
+| [Persona Side](https://personaside.com/) | Continuing chats across devices, handling pending items on a phone, and the website's layout and illustrations. |
+| [Claude Research](https://www.anthropic.com/research/multi-agent-research-system) | Breaking down research questions, searching in parallel, and synthesizing findings. |
+| [ClawsGO](https://clawsgo.ai/) | Revealing features as visitors scroll. |
+| [DeepSeek Harness](https://deepseek.com/harness/) | Short copy paired with individual product demos. |
+| [Designeer](https://designeer.xyz/) | Finding and comparing website design references. |
+| [ScanSci PDF](https://github.com/Rimagination/scansci-pdf) | The README's project introduction and quick-start structure. |
+
+Thanks also to the maintainers of the protocols, libraries, and tools Clab uses. See [third-party licenses](./THIRD-PARTY.md) and [trademark notices](./TRADEMARKS.md) for attribution details.
 
 ## License
 
