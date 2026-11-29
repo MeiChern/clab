@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Clab</h1>
 <p align="center">Chat with your Agents individually, or bring them together to divide the work.</p>
-<p align="center"><a href="https://clab.work/">Website</a> · <a href="https://github.com/Rimagination/clab/releases/latest">Download for Windows</a> · <a href="./README.md">简体中文</a></p>
+<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">Download for Windows</a> · <a href="./README.md">简体中文</a></p>
 <p align="center"><a href="#what-it-is">What it is</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#quick-start">Quick start</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a> · <a href="#acknowledgments">Acknowledgments</a></p>
 
 ![Codex, Claude Code, Gemini CLI, and WorkBuddy chats in the Clab conversation list](website/assets/product-inbox.webp)
@@ -25,7 +25,7 @@ Clab is a local desktop workspace for working with multiple Agents. Open Codex, 
 
 ## Quick start
 
-1. Download the Clab 0.1.0 Windows x64 installer from [GitHub Releases](https://github.com/Rimagination/clab/releases/latest) and launch Clab.
+1. Download and run the [Clab 0.1.0 installer for Windows x64](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe), then open Clab.
 2. Open Contacts and choose an Agent that is already signed in. Use Get Agents to see installation or sign-in options.
 3. Create a group and give each Agent one assignment. For example, have Codex draft a registration form, Claude Code check the flow, and Gemini CLI write an announcement.
 

@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Clab</h1>
 <p align="center">和不同 Agent 分别聊，需要协作时就拉个群。</p>
-<p align="center"><a href="https://clab.work/">官网</a> · <a href="https://github.com/Rimagination/clab/releases/latest">下载 Windows 版</a> · <a href="./README.en.md">English</a></p>
+<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">下载 Windows 版</a> · <a href="./README.en.md">English</a></p>
 <p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
 
 ![Clab 中的 Codex、Claude Code、Gemini CLI 和 WorkBuddy 会话列表](website/assets/product-inbox.webp)
@@ -25,7 +25,7 @@ Clab 是一款本地多 Agent 协作桌面应用。Codex、Claude Code、Gemini 
 
 ## 快速开始
 
-1. 在 [GitHub Releases](https://github.com/Rimagination/clab/releases/latest) 下载 Clab 0.1.0 的 Windows x64 安装包，安装并打开 Clab。
+1. 下载 [Clab 0.1.0 Windows x64 安装包](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe)，安装并打开 Clab。
 2. 打开「通讯录」，选择已经登录的 Agent。需要新增时，从「获取 Agent」进入对应的安装或授权流程。
 3. 试着拉一个群，给每位成员分一项任务。例如让 Codex 整理报名页、Claude Code 核对报名流程、Gemini CLI 起草活动通知。
 
