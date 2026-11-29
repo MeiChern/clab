@@ -294,6 +294,7 @@ section[id] { scroll-margin-top: 32px; }
 .start p { margin-top: 8px; color: var(--muted); }
 .start-actions { display: grid; justify-items: center; gap: 7px; flex: none; }
 .start-actions small { color: var(--muted); font-size: .8125rem; }
+.start-links { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .start-source { color: var(--purple); font-size: .875rem; text-underline-offset: 3px; }
 .start-source:hover { text-decoration: underline; }
 .site-footer { border-top: 1px solid var(--line); }
