@@ -176,5 +176,5 @@ the staging area for potential secrets. Rules and acceptance criteria: `scripts/
 
 ## Contributing
 
-External PRs are not accepted for now. Open issues for problems and suggestions; security vulnerabilities go through the private channel above.
+Pull requests are welcome. Open an issue for bugs or suggestions. Report security vulnerabilities through the private channel linked above.
 Details in [CONTRIBUTING.md](./CONTRIBUTING.md).
