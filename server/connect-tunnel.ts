@@ -45,7 +45,7 @@ export async function startClabTunnel({
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', `default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' wss://${url.host}; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
+    res.setHeader('Content-Security-Policy', `default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src blob:; connect-src 'self' wss://${url.host}; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`);
     if (path === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"service":"Clab Connect","protocol":1}');
       return;

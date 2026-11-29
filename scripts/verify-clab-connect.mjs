@@ -1,7 +1,7 @@
 import './lib/temp-data-dir.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, rmdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
@@ -12,6 +12,7 @@ import { resolveChromePath } from './lib/chrome.mjs';
 import { connectRandom } from '../shared/connect-wire.ts';
 import { recordPendingPermissionMeta, takePendingPermissionMeta } from '../server/agents/permissionMeta.ts';
 import { SDK_PERMISSION_OPTIONS } from '../shared/permissions.ts';
+import { chatLocalFile } from '../shared/chat-media.ts';
 
 const worker = process.env.CLAB_CONNECT_TEST_ORIGIN ?? 'http://127.0.0.1:8789';
 const hostKey = 'ab'.repeat(32);
@@ -23,9 +24,29 @@ const body = 'Research report ciphertext fixture';
 const updated_at = new Date().toISOString();
 const session = { id: 'research-fixture', title, kind: 'group', orchestration: 'research', updated_at, agent_ids: '["codex","gemini"]', cwd: join(dataDirectory, 'Research') };
 const idle = { id: 'idle-fixture', title: 'Check citations', kind: 'direct', agent_id: 'codex', updated_at };
+const png = readFileSync(new URL('../build/icon-512.png', import.meta.url));
+const video = readFileSync(new URL('../website/assets/product-contacts.mp4', import.meta.url));
+const report = 'Attached report bytes from the original host.\n'.repeat(4600);
+const hiddenName = '.unshared.png';
+mkdirSync(session.cwd, { recursive: true });
+writeFileSync(join(session.cwd, 'crab.png'), png);
+writeFileSync(join(session.cwd, 'report.txt'), report);
+writeFileSync(join(session.cwd, 'demo.mp4'), video);
+writeFileSync(join(session.cwd, hiddenName), png);
+writeFileSync(join(dataDirectory, 'outside.png'), png);
+const audio = Buffer.alloc(44 + 8000);
+audio.write('RIFF'); audio.writeUInt32LE(audio.length - 8, 4); audio.write('WAVEfmt ', 8);
+audio.writeUInt32LE(16, 16); audio.writeUInt16LE(1, 20); audio.writeUInt16LE(1, 22);
+audio.writeUInt32LE(8000, 24); audio.writeUInt32LE(16000, 28);
+audio.writeUInt16LE(2, 32); audio.writeUInt16LE(16, 34); audio.write('data', 36); audio.writeUInt32LE(8000, 40);
+writeFileSync(join(session.cwd, 'voice.wav'), audio);
+const imageSource = chatLocalFile(join(session.cwd, 'crab.png'));
 const messages = [{ id: 'user-1', role: 'user', content: '请检查引用、样本和原始数据。', created_at: updated_at },
-  { id: 'msg-1', role: 'assistant', author_agent_id: 'codex', created_at: updated_at, duration_ms: 1500, tokens: 127,
-    content: body + '\n\n**已核对原文**，复核时可用 `source.txt`。\n\n| 来源 | 结果 | 期效 | 备注 |\n| --- | --- | --- | --- |\n| Sources | 一致 | 30 天 | 已复核 |\n\n<script type="text/plain">fixture-hidden</script>' }];
+  { id: 'msg-1', session_id: session.id, role: 'assistant', author_agent_id: 'codex', created_at: updated_at, duration_ms: 1500, tokens: 127,
+    blocks: JSON.stringify([{ type: 'artifact', uri: 'voice.wav' }, { type: 'artifact', uri: 'demo.mp4' }]),
+    content: body + '\n\n**已核对原文**，复核时可用 `source.txt`。\n\n| 来源 | 结果 | 期效 | 备注 |\n| --- | --- | --- | --- |\n| Sources | 一致 | 30 天 | 已复核 |\n\n<script type="text/plain">fixture-hidden</script>' +
+      '\n\n[打开画好的螃蟹](<' + imageSource + '>) · [查看报告](report.txt)\n\n' +
+      '[越界](../outside.png) · [隐藏文件](' + hiddenName + ')' }];
 const history = Array.from({ length: 24 }, (_, i) => ({
   id: 'history-' + i, role: 'user', content: '历史消息 ' + i, created_at: updated_at,
 }));
@@ -242,6 +263,38 @@ try {
   assert.equal(await page.locator('.message-body pre, .message-body code').count(), 1);
   assert.equal(await page.locator('.table-scroll table').count(), 1);
   assert.equal(await page.locator('.message-body script').count(), 0);
+  const inlineCrab = page.getByRole('button', { name: '打开 crab.png', exact: true });
+  await inlineCrab.locator('img').waitFor();
+  await page.waitForFunction(() => document.querySelector('.chat-attachment img')?.naturalWidth > 0);
+  assert.equal(await page.getByRole('button', { name: /outside\.png|\.unshared\.png/ }).count(), 0);
+  await page.getByRole('button', { name: '打开画好的螃蟹', exact: true }).click();
+  const mediaSheet = page.getByRole('dialog');
+  await mediaSheet.getByRole('img', { name: 'crab.png' }).waitFor();
+  const [imageDownload] = await Promise.all([
+    page.waitForEvent('download'), mediaSheet.getByRole('link', { name: '下载', exact: true }).click(),
+  ]);
+  assert.equal(imageDownload.suggestedFilename(), 'crab.png');
+  assert.deepEqual(readFileSync(await imageDownload.path()), png);
+  await mediaSheet.getByRole('button', { name: '关闭', exact: true }).click();
+  await mediaSheet.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '查看报告', exact: true }).click();
+  await mediaSheet.locator('pre').waitFor();
+  assert.equal(await mediaSheet.locator('pre').textContent(), report);
+  await mediaSheet.getByRole('button', { name: '关闭', exact: true }).click();
+  await mediaSheet.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '打开 voice.wav', exact: true }).click();
+  await mediaSheet.locator('audio[controls]').waitFor();
+  await page.waitForFunction(() => document.querySelector('audio')?.duration === 0.5);
+  const [audioDownload] = await Promise.all([
+    page.waitForEvent('download'), mediaSheet.getByRole('link', { name: '下载', exact: true }).click(),
+  ]);
+  assert.deepEqual(readFileSync(await audioDownload.path()), audio);
+  await mediaSheet.getByRole('button', { name: '关闭', exact: true }).click();
+  await mediaSheet.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '打开 demo.mp4', exact: true }).click();
+  await mediaSheet.locator('video[controls][playsinline]').waitFor();
+  await page.waitForFunction(() => (document.querySelector('video')?.duration ?? 0) > 0);
+  await mediaSheet.getByRole('button', { name: '关闭', exact: true }).click();
   await page.getByText('1.5 秒 · 127 Token', { exact: false }).waitFor();
   if (screenshot) await page.screenshot({ path: join(screenshot, 'conversation.png') });
   const preview = page.getByRole('region', { name: '待确认的分工' });
@@ -315,7 +368,8 @@ try {
   await page.getByRole('button', { name: '返回会话' }).click();
   await page.getByRole('button', { name: new RegExp(firstMessage) }).waitFor();
   assert.ok(frames.length > 10);
-  assert.ok(frames.every(frame => !frame.includes(invitationSecret) && !frame.includes(body) && !frame.includes(title) && !frame.includes(dataDirectory)));
+  assert.ok(frames.every(frame => !frame.includes(invitationSecret) && !frame.includes(body) && !frame.includes(title) &&
+    !frame.includes(dataDirectory) && !frame.includes('crab.png') && !frame.includes(png.subarray(0, 96).toString('base64'))));
   const hostId = createHash('sha256').update(hostKey).digest('hex').slice(0, 32);
   const replayUrl = new URL(`/socket/${hostId}/${connectRandom()}`, worker);
   replayUrl.protocol = replayUrl.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -330,7 +384,7 @@ try {
   assert.equal(replayed, false, 'a captured hello cannot be replayed through another socket');
   const revoked = await request('/devices/' + paired.devices[0].id, { method: 'DELETE' });
   assert.equal(revoked.devices.length, 0);
-  console.log('Clab Connect verified: encrypted pairing, reconnect, project task deep links, retry and acceptance, research follow-up, chat, replay protection, and revoke.');
+  console.log('Clab Connect verified: encrypted pairing, reconnect, attachment preview and download, project tasks, research follow-up, chat, replay protection, and revoke.');
 } finally {
   await browser?.close();
   hosted.stop();
@@ -338,5 +392,8 @@ try {
   server.closeAllConnections();
   server.close();
   rmSync(join(dataDirectory, 'clab-connect-devices.json'), { force: true });
+  rmSync(join(dataDirectory, 'outside.png'), { force: true });
+  for (const file of ['crab.png', 'report.txt', 'voice.wav', 'demo.mp4', hiddenName]) rmSync(join(session.cwd, file), { force: true });
+  rmdirSync(session.cwd);
   rmdirSync(dataDirectory);
 }

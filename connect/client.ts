@@ -1,5 +1,9 @@
 import { agentName, avatar, icon, markdown } from './presentation.js';
 import { v4 as uuidv4 } from 'uuid';
+import {
+  CONNECT_ATTACHMENT_CHUNK_BYTES, CONNECT_ATTACHMENT_MAX_BYTES, type ConnectAttachment,
+} from '../shared/connect-attachments.js';
+import { splitChatAttachments } from '../shared/pasted-image.js';
 import type { AssignmentDecision, ResearchAssignmentProposal } from '../shared/research-assignment-proposal.js';
 import type { ResearchAttentionItem } from '../shared/research-queue.js';
 import type { PermissionOption } from '../shared/permissions.js';
@@ -117,6 +121,7 @@ type Session = {
 type Message = {
   id: string; role: string; content: string; agent?: string; at?: string; truncated: boolean;
   durationMs?: number | null; tokens?: number | null;
+  attachments?: ConnectAttachment[];
 };
 type Thread = {
   session: Session & { cwd?: string | null }; messages: Message[]; hasEarlier: boolean;
@@ -168,12 +173,24 @@ let backoff = 1500;
 let openAttentionOnConnect = url.searchParams.get('attention') === '1';
 let openTaskFromLink = !!taskFromLink;
 let taskRequest = 0;
+let inlineMedia = new AbortController();
+let attachmentPreview: AbortController | undefined;
+let inlineMediaBytes = 0;
+const inlineImages = new Map<string, Promise<string>>();
+const inlineLoads = new WeakMap<Element, () => void>();
+const inlineObserver = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    inlineObserver.unobserve(entry.target);
+    inlineLoads.get(entry.target)?.();
+  }
+}, { root: scroller, rootMargin: '150px 0px' });
 const expandedGroups = new Set<string>();
 
 document.querySelectorAll<HTMLElement>('[data-icon]').forEach(node => node.append(icon(node.dataset.icon ?? '')));
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : '暂时无法连接，请重试。';
-function el(tag: string, value: string, className?: string) {
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, value: string, className?: string) {
   const element = document.createElement(tag);
   element.textContent = value;
   if (className) element.className = className;
@@ -296,6 +313,7 @@ function showView(view: 'home' | 'thread' | 'welcome') {
 }
 
 function openThread(session: Session) {
+  clearInlineMedia();
   listScroll = scroller.scrollTop;
   selected = session;
   current = undefined;
@@ -317,6 +335,7 @@ function openThread(session: Session) {
 }
 
 function backToList() {
+  clearInlineMedia();
   selected = current = undefined;
   showView('home');
   renderList();
@@ -329,20 +348,163 @@ function setFeedback(value: string) {
   $('feedback').hidden = !value;
 }
 
+async function loadAttachment(sessionId: string, messageId: string, file: ConnectAttachment,
+  signal: AbortSignal, progress?: (done: number) => void) {
+  const connection = channel;
+  if (!connection) throw new Error('原主机暂时未连接。');
+  if (!Number.isSafeInteger(file.bytes) || file.bytes < 0 || file.bytes > CONNECT_ATTACHMENT_MAX_BYTES) {
+    throw new Error('该文件超过 64 MiB，请在原主机打开或下载。');
+  }
+  const chunks: ArrayBuffer[] = [];
+  for (let offset = 0; offset < file.bytes;) {
+    signal.throwIfAborted();
+    const response = await connection.call<{ data: string }>({
+      action: 'attachment', sessionId, messageId, attachmentId: file.id, offset,
+    });
+    signal.throwIfAborted();
+    const decoded = atob(response.data);
+    if (decoded.length !== Math.min(CONNECT_ATTACHMENT_CHUNK_BYTES, file.bytes - offset)) {
+      throw new Error('文件传输不完整，请重新打开。');
+    }
+    const bytes = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i);
+    chunks.push(bytes.buffer);
+    offset += bytes.length;
+    progress?.(offset);
+  }
+  signal.throwIfAborted();
+  return new Blob(chunks, { type: file.mime });
+}
+
+function clearInlineMedia() {
+  inlineObserver.disconnect();
+  inlineMedia.abort();
+  for (const pending of inlineImages.values()) void pending.then(url => URL.revokeObjectURL(url), () => {});
+  inlineImages.clear();
+  inlineMediaBytes = 0;
+  inlineMedia = new AbortController();
+}
+
+function attachmentCards(message: Message, sessionId: string) {
+  const files = el('div', '', 'chat-attachments');
+  for (const file of message.attachments ?? []) {
+    const button = el('button', '', 'chat-attachment');
+    button.type = 'button';
+    button.setAttribute('aria-label', '打开 ' + file.name);
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.addEventListener('click', () => void openChatAttachment(sessionId, message.id, file));
+    button.append(el('span', file.name, 'chat-attachment-name'));
+    files.append(button);
+    if (file.preview !== 'image' || file.bytes > 12 * 1024 * 1024) continue;
+    inlineLoads.set(button, () => {
+      let pending = inlineImages.get(file.id);
+      if (!pending) {
+        if (inlineMediaBytes + file.bytes > 24 * 1024 * 1024) return;
+        const signal = inlineMedia.signal;
+        inlineMediaBytes += file.bytes;
+        pending = loadAttachment(sessionId, message.id, file, signal).then(blob => URL.createObjectURL(blob));
+        inlineImages.set(file.id, pending);
+        void pending.catch(() => {
+          if (inlineImages.get(file.id) === pending) {
+            inlineImages.delete(file.id);
+            inlineMediaBytes -= file.bytes;
+          }
+        });
+      }
+      void pending.then(source => {
+        if (!button.isConnected) return;
+        const image = new Image();
+        image.alt = '';
+        image.decoding = 'async';
+        image.addEventListener('error', () => image.remove(), { once: true });
+        image.src = source;
+        button.prepend(image);
+      }, () => {});
+    });
+    inlineObserver.observe(button);
+  }
+  return files;
+}
+
+async function openChatAttachment(sessionId: string, messageId: string, file: ConnectAttachment) {
+  const body = el('div', '', 'attachment-preview');
+  const status = el('p', '正在从原主机读取…', 'sheet-note');
+  status.setAttribute('role', 'status');
+  showSheet(file.name, status, body);
+  const controller = new AbortController();
+  attachmentPreview = controller;
+  const signal = controller.signal;
+  try {
+    const inline = await inlineImages.get(file.id)?.catch(() => undefined);
+    const blob = inline ? undefined : await loadAttachment(sessionId, messageId, file, signal, done => {
+      status.textContent = '正在从原主机读取 · ' + Math.floor(done / file.bytes * 100) + '%';
+    });
+    signal.throwIfAborted();
+    const source = inline ?? URL.createObjectURL(blob!);
+    if (!inline) signal.addEventListener('abort', () => URL.revokeObjectURL(source), { once: true });
+    const actions = el('div', '', 'attachment-actions');
+    const download = el('a', '下载', 'attachment-action');
+    download.href = source;
+    download.download = file.name;
+    actions.append(download);
+    status.hidden = true;
+
+    if (file.preview === 'image') {
+      const image = new Image();
+      image.src = source;
+      image.alt = file.name;
+      body.append(image);
+    } else if (file.preview === 'video' || file.preview === 'audio') {
+      const player = document.createElement(file.preview);
+      player.src = source;
+      player.controls = true;
+      player.preload = 'metadata';
+      if (player instanceof HTMLVideoElement) player.playsInline = true;
+      player.addEventListener('error', () => {
+        if (!signal.aborted) { status.hidden = false; status.textContent = '此浏览器无法播放，可下载文件。'; }
+      });
+      body.append(player);
+    } else if (file.preview === 'pdf') {
+      const open = el('a', '打开 PDF', 'attachment-action');
+      open.href = source;
+      open.target = '_blank';
+      open.rel = 'noopener noreferrer';
+      actions.prepend(open);
+    } else if (file.preview === 'text' && blob && file.bytes <= 256 * 1024) {
+      const content = await blob.text();
+      signal.throwIfAborted();
+      body.append(el('pre', content));
+    }
+    body.append(actions);
+  } catch (error) {
+    if (signal.aborted) return;
+    status.textContent = errorText(error);
+    const retry = el('button', '重试', 'attachment-action');
+    retry.type = 'button';
+    retry.addEventListener('click', () => void openChatAttachment(sessionId, messageId, file));
+    if (file.bytes <= CONNECT_ATTACHMENT_MAX_BYTES) body.append(retry);
+  }
+}
+
 function chatMessage(message: Message) {
   const user = message.role === 'user';
   const article = el('article', '', 'message' + (user ? ' user' : ''));
   article.dataset.messageId = message.id;
+  const sessionId = selected?.id;
+  const files = sessionId && message.attachments?.length ? attachmentCards(message, sessionId) : undefined;
   if (user) {
     article.setAttribute('aria-label', '我的消息');
-    article.textContent = message.content;
+    article.textContent = files ? splitChatAttachments(message.content)?.text ?? message.content : message.content;
+    if (files) article.append(files);
     return article;
   }
   const heading = el('div', '', 'message-head');
   heading.append(avatar(message.agent), el('span', agentName(message.agent)));
   const rich = el('div', '', 'message-body');
-  rich.append(markdown(message.content));
-  if (!rich.textContent?.trim() && message.content) rich.textContent = message.content;
+  rich.append(markdown(message.content, message.attachments, file => {
+    if (sessionId) void openChatAttachment(sessionId, message.id, file);
+  }));
+  if (!rich.textContent?.trim() && message.content && !files) rich.textContent = message.content;
   const footer = el('div', '', 'message-footer');
   const copy = document.createElement('button');
   copy.type = 'button';
@@ -366,7 +528,9 @@ function chatMessage(message: Message) {
   footer.append(copy);
   if (metrics.length) footer.append(el('span', metrics.join(' · ')));
   if (message.truncated) footer.append(el('span', '部分内容已省略，可在原主机查看全文。'));
-  article.append(heading, rich, footer);
+  article.append(heading, rich);
+  if (files) article.append(files);
+  article.append(footer);
   return article;
 }
 
@@ -384,6 +548,7 @@ function renderMessages(keepReadingPosition = false) {
   const stamp = JSON.stringify(messages);
   if (stamp === messageStamp) return;
   messageStamp = stamp;
+  inlineObserver.disconnect();
   const anchorTop = scroller.getBoundingClientRect().top;
   const anchor = keepReadingPosition ? [...container.querySelectorAll<HTMLElement>('.message')].find(node => node.getBoundingClientRect().bottom > anchorTop) : undefined;
   const anchorId = anchor?.dataset.messageId;
@@ -578,6 +743,8 @@ async function connect() {
 }
 
 function showSheet(title: string, ...content: Node[]) {
+  attachmentPreview?.abort();
+  attachmentPreview = undefined;
   $('sheet-title').textContent = title;
   $('sheet-content').replaceChildren(...content);
   if (!sheet.open) sheet.showModal();
@@ -897,7 +1064,7 @@ $('research-detail').addEventListener('click', () => {
   if (!research || !id) return;
   const status = research.steering ? '正在切换方向' : research.active ? '研究进行中' :
     research.status === 'complete' ? '研究已完成' : '研究任务';
-  const content = [el('p', status, 'sheet-note')];
+  const content: Node[] = [el('p', status, 'sheet-note')];
   if (research.goal) content.push(el('p', research.goal, 'sheet-note'));
   if (research.pending) content.push(el('p', research.pending + ' 项任务排队', 'caption'));
   if (research.active && !research.steering) content.push(option('纠正方向', false, () => showResearchCorrection(id), false, false));
@@ -972,6 +1139,11 @@ async function decideAssignment(decision: AssignmentDecision) {
 $('assignment-accept').addEventListener('click', () => void decideAssignment('accept'));
 $('assignment-dismiss').addEventListener('click', () => void decideAssignment('dismiss'));
 $('close-sheet').addEventListener('click', () => sheet.close());
+sheet.addEventListener('close', () => {
+  attachmentPreview?.abort();
+  attachmentPreview = undefined;
+  $('sheet-content').replaceChildren();
+});
 sheet.addEventListener('click', event => {
   if (event.target !== sheet) return;
   const b = sheet.getBoundingClientRect();

@@ -400,6 +400,7 @@ const hostedConnect = createHostedConnect({
   sessions: db.getSessionsWithMessageCounts,
   session: db.getSession,
   messages: db.getMessagesBySession,
+  message: db.getMessage,
   chatAgents: () => {
     const hidden = new Set(loadHiddenAgentIds());
     return registry.list().filter(agent => !hidden.has(agent.id) && agent.capabilities.includes('chat') &&

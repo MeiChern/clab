@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify';
-import { marked } from 'marked';
+import { marked, Renderer } from 'marked';
 import { AGENT_LOGOS } from '../src/basicAgentLogos.js';
+import type { ConnectAttachment } from '../shared/connect-attachments.js';
 
 const iconPaths: Record<string, string> = {
   plus: 'M12 5v14M5 12h14',
@@ -84,11 +85,25 @@ export function avatar(id?: string | null, members: string[] = [], group = false
   return node;
 }
 
-export function markdown(source: string) {
-  const fragment = DOMPurify.sanitize(marked.parse(source, { async: false, gfm: true }), {
+export function markdown(source: string, attachments: ConnectAttachment[] = [], openAttachment?: (file: ConnectAttachment) => void) {
+  const localLinks = new Map(attachments.map(file => [file.source, file.id]));
+  const renderer = new Renderer();
+  const plainLink = renderer.link;
+  const plainImage = renderer.image;
+  renderer.link = function (token) {
+    const id = localLinks.get(token.href);
+    return id && /^[a-f0-9]{32}$/.test(id)
+      ? '<button type="button" data-attachment="' + id + '">' + this.parser.parseInline(token.tokens) + '</button>'
+      : plainLink.call(this, token);
+  };
+  renderer.image = function (token) {
+    return localLinks.has(token.href) ? '' : plainImage.call(this, token);
+  };
+  const fragment = DOMPurify.sanitize(marked.parse(source, { async: false, gfm: true, renderer }), {
     ALLOWED_TAGS: ['p', 'strong', 'em', 'b', 'i', 's', 'del', 'a', 'code', 'pre', 'br', 'hr', 'ul', 'ol', 'li',
-      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'table', 'thead', 'tbody', 'tr', 'td', 'th'],
-    ALLOWED_ATTR: ['href', 'title', 'start'],
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'button'],
+    ALLOWED_ATTR: ['href', 'title', 'start', 'type', 'data-attachment'],
+    ADD_URI_SAFE_ATTR: ['data-attachment'],
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
     ALLOWED_URI_REGEXP: /^https?:\/\//i,
@@ -97,6 +112,16 @@ export function markdown(source: string) {
   for (const link of fragment.querySelectorAll('a[href]')) {
     link.setAttribute('target', '_blank');
     link.setAttribute('rel', 'noopener noreferrer');
+  }
+  for (const button of fragment.querySelectorAll('button')) {
+    const file = attachments.find(item => item.id === button.dataset.attachment);
+    if (!file || !openAttachment) {
+      button.replaceWith(...button.childNodes);
+      continue;
+    }
+    button.type = 'button';
+    button.className = 'inline-attachment-link';
+    button.addEventListener('click', () => openAttachment(file));
   }
   for (const table of fragment.querySelectorAll('table')) {
     const wrapper = document.createElement('div');

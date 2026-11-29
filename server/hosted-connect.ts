@@ -15,6 +15,7 @@ import type { DbMessage, DbProject, DbSession } from './db.js';
 import { clabTunnelConfig, startClabTunnel } from './connect-tunnel.js';
 import { listPendingPermissionMeta } from './agents/permissionMeta.js';
 import { createConnectPush, readPushSubscription, type PushSubscription } from './connect-push.js';
+import { connectMessageAttachments, readConnectAttachment } from './connect-attachments.js';
 
 const INVITE_MS = 10 * 60_000;
 const DEVICE_MS = 30 * 24 * 60 * 60_000;
@@ -34,6 +35,7 @@ type Options = {
   openBridge(): Promise<Bridge>;
   sessions(): DbSession[]; session(id: string): DbSession | null | undefined;
   messages(id: string): DbMessage[];
+  message?(id: string): DbMessage | undefined;
   chatAgents?(): { id: string; name: string }[];
   project?(id: string): Pick<DbProject, 'id' | 'name'> | undefined;
   isRunning?(id: string): boolean;
@@ -47,7 +49,7 @@ function readFile(path: string) {
 }
 
 export function createHostedConnect({
-  app, dataDirectory, openBridge, sessions, session, messages, chatAgents,
+  app, dataDirectory, openBridge, sessions, session, messages, message, chatAgents,
   project, isRunning, attention = () => [], projectTask, projectAttention = () => [],
   assetsDirectory = join(process.cwd(), 'connect', 'dist'),
   origin = CLAB_CONNECT_ORIGIN, hostKey = readFile(join(dataDirectory, 'clab-connect-host.key')).trim(),
@@ -282,6 +284,16 @@ export function createHostedConnect({
     const id = typeof input.sessionId === 'string' && SESSION_ID.test(input.sessionId) ? input.sessionId : '';
     const row = id ? session(id) : undefined;
     if (!row) throw new Error('找不到这条会话。');
+    if (input.action === 'attachment') {
+      const { messageId, attachmentId, offset } = input;
+      if (typeof messageId !== 'string' || !SESSION_ID.test(messageId) || typeof attachmentId !== 'string' ||
+          !connectId.test(attachmentId) || typeof offset !== 'number') throw new Error('附件请求无效。');
+      const saved = message ? message(messageId) : messages(id).find(entry => entry.id === messageId);
+      if (saved?.session_id !== id) throw new Error('找不到这条消息的附件。');
+      const file = connectMessageAttachments(saved, row, dataDirectory).find(entry => entry.info.id === attachmentId);
+      if (!file) throw new Error('附件已改变或不可用，请刷新会话后重试。');
+      return readConnectAttachment(file, offset);
+    }
     const researchPath = '/api/research/' + id;
     if (input.action === 'answer-attention') {
       const { decisionId, text } = input;
@@ -308,12 +320,23 @@ export function createHostedConnect({
       // Keep each encrypted frame bounded, even with long CJK research reports.
       const recent = [];
       let budget = 36_000;
+      let frameBytes = 0;
       for (let i = before - 1; i >= 0 && recent.length < 20 && budget > 4_000; i--) {
         const { id, role, content, author_agent_id, created_at, duration_ms, tokens } = history[i];
         const slice = content.slice(0, Math.min(32_000, budget));
-        budget -= slice.length;
-        recent.push({ id, role, content: slice, truncated: slice.length !== content.length,
-          agent: author_agent_id, at: created_at, durationMs: duration_ms, tokens });
+        const attachments = connectMessageAttachments(history[i], row, dataDirectory).map(file => file.info);
+        const entry = { id, role, content: slice, truncated: slice.length !== content.length,
+          agent: author_agent_id, at: created_at, durationMs: duration_ms, tokens,
+          ...(attachments.length && { attachments }) };
+        const bytes = () => Buffer.byteLength(JSON.stringify(entry), 'utf8') + 1;
+        if (!recent.length && bytes() > 205_000) {
+          entry.content = slice.slice(0, 24_000);
+          entry.truncated = true;
+        }
+        frameBytes += bytes();
+        if (frameBytes > 205_000) break;
+        budget -= entry.content.length;
+        recent.push(entry);
       }
       const research = row.orchestration === 'research' ? await requestJson<ResearchQueueState>(device, researchPath) : null;
       return { attentionCount: attentionKeys().size, session: { ...sessionSummary(row), cwd: row.cwd || null, running: research?.active || isRunning?.(id) },

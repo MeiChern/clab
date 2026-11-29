@@ -250,6 +250,28 @@ a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .message-body code { border-radius: 4px; background: var(--wash); padding: .1em .24em; font: .88em/1.6 ui-monospace, Consolas, monospace; }
 .message-body pre code { background: none; padding: 0; }
 .message-body blockquote { border-left: 2px solid var(--edge); padding-left: 10px; color: var(--muted); }
+.inline-attachment-link { display: inline; padding: 0; text-align: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.chat-attachments { display: grid; justify-items: start; gap: 8px; margin-top: 8px; }
+.chat-attachment {
+  display: grid;
+  gap: 5px;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--wash);
+  text-align: left;
+}
+.chat-attachment img { display: block; max-width: min(100%, 320px); max-height: 300px; border-radius: 6px; object-fit: contain; }
+.chat-attachment-name { align-self: center; overflow-wrap: anywhere; font-size: .86rem; }
+.attachment-preview > :is(img, video) { display: block; max-width: 100%; max-height: 60dvh; margin-inline: auto; border-radius: 8px; }
+.attachment-preview > audio { display: block; width: 100%; }
+.attachment-preview > pre { max-height: 55dvh; overflow: auto; margin: 0; padding: 12px; border-radius: 8px; background: var(--wash); white-space: pre-wrap; }
+.attachment-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.attachment-action { display: inline-grid; place-items: center; min-height: 44px; padding: 4px 14px; border-radius: 8px; background: var(--wash); text-decoration: none; }
+.sheet-header h2 { overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; margin: 0 0 .85em; border: 1px solid var(--edge); border-radius: 8px; }
 .table-scroll table { border-collapse: collapse; width: 100%; min-width: 315px; font-size: .85rem; }
 .table-scroll th, .table-scroll td { min-width: 92px; padding: 6px 9px; white-space: normal; overflow-wrap: anywhere; text-align: left; border-bottom: 1px solid var(--edge); vertical-align: top; }
