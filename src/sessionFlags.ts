@@ -117,6 +117,7 @@ function patch(sessionId: string, next: SessionFlags): void {
   if (!flags.notifyMode || flags.notifyMode === 'normal') delete flags.notifyMode;
   // A244：groupWorktree 的 false 不再清掉——false 现在是「明确关闭」，
   // 与「没动过」（undefined = 服务端自动策略）是两种语义，必须能存下 false。
+  if (flags.groupWorktree === undefined) delete flags.groupWorktree;
 
   if (Object.keys(flags).length === 0) delete merged[sessionId];
   else merged[sessionId] = flags;
@@ -245,7 +246,7 @@ export function groupWorktreeState(sessionId: string | null | undefined): boolea
 }
 
 /** A225：设置群并行隔离开关（A244 起为三态存储：true 开 / false 明确关） */
-export function setGroupWorktree(sessionId: string, on: boolean): void {
+export function setGroupWorktree(sessionId: string, on: boolean | undefined): void {
   patch(sessionId, { groupWorktree: on });
 }
 

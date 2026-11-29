@@ -279,12 +279,7 @@ function resolveChrome() {
 }
 
 /**
- * 描述输入框里那颗「发送 / 停止」按钮。
- *
- * TDesign 的 chat sender 是 open shadow DOM，按钮在里面，`page.locator(css)`
- * 虽然能穿，但类名带 `t-chat__input__button__stop` 这种「图标级」后缀 ——
- * 拿它当可点元素会在 30 秒后超时（实测踩过）。所以这里在**页面内**遍历
- * shadowRoot 找按钮，并且用「影子里有没有含 stop 的元素」判断流动态。
+ * 记录 TDesign 输入框 shadow DOM 里的按钮，便于诊断发送控件。
  */
 const SENDER_PROBE = `(() => {
   const host = document.querySelector('t-chat-sender');
@@ -297,7 +292,6 @@ const SENDER_PROBE = `(() => {
   return {
     hasShadow: !!sr,
     buttons: found,
-    hasStopEl: found.some(b => /stop/i.test(b.cls)) || (sr ? [...sr.querySelectorAll('*')].some(e => /stop/i.test(String(e.className && e.className.baseVal !== undefined ? e.className.baseVal : ''))) : false),
   };
 })()`;
 
@@ -520,18 +514,9 @@ async function main() {
       };
       await clickSenderButton();
 
-      // 等到「停止」态出现（TDesign 在流式时把那颗按钮换成停止图标）
-      let streaming = false;
-      const tSeen = Date.now();
-      while (Date.now() - tSeen < 20000) {
-        const st = await senderState();
-        if (st.hasStopEl) {
-          streaming = true;
-          break;
-        }
-        await page.waitForTimeout(200);
-      }
-      ok(streaming, '[3] 发送后输入框进入可停止态（找得到停止控件）', `${Date.now() - tSeen}ms`);
+      const pause = page.getByRole('button', { name: '暂停任务', exact: true });
+      await pause.waitFor({ timeout: 20000 });
+      ok(true, '[3] 发送后输入框显示暂停控件');
 
       // 等到界面**真的开始长字**再动手停 —— 这才叫用户看到的「还在进行」。
       // 固定 sleep 会误判：首字到达要先等 CLI 握手 + 会话池排队，实测 1~3 秒，
@@ -573,7 +558,8 @@ async function main() {
       }
 
       const interruptsBefore = stubInterrupts();
-      await clickSenderButton();
+      await pause.click();
+      await page.getByRole('button', { name: '继续任务', exact: true }).waitFor();
       await page.waitForTimeout(300);
       const justAfter = await msgTextLength(page);
 
@@ -584,8 +570,7 @@ async function main() {
       ok(later <= justAfter + 60, '[3] 点停止后正文不再增长（A121 的匀速揭示也停了）', `${shownLen}→${justAfter}→${later}`);
       ok(reattach.length === 0, '[3] 停止没有触发断线重连把流接回来', `重连请求 ${reattach.length} 次`);
 
-      const afterStop = await senderState();
-      ok(!afterStop.hasStopEl, '[3] 停止后输入框回到可发送态（不是永久转圈）');
+      ok(!(await pause.isVisible()), '[3] 已保存进度并退出运行状态');
 
       const bodyText = await page.evaluate(() => document.body.innerText);
       ok(!bodyText.includes('请求失败'), '[3] 用户主动停止没有被报成「请求失败」');
@@ -627,7 +612,8 @@ async function main() {
     ok(/isStopped: \(\) => stopped/.test(group), '[4] 群聊：区分「用户停的」与「断线的」');
 
     const page = read('src/pages/ChatPage.tsx');
-    ok(/isGroup \? group\.stopRun : onStop/.test(page), '[4] 群聊的停止接到群聊自己的把手（不再借用 1:1）');
+    ok(/const handleStop = isGroup \? [^;\n]*group\.stopRun[^;\n]*: onStop;/.test(page),
+      '[4] 群聊的停止接到群聊自己的把手（不再借用 1:1）');
 
     // F0-02③：停止路由与中止接线已随聊天区迁 routes/chat.ts，判据跟着搬。
     const api = read('server/routes/chat.ts');

@@ -271,7 +271,7 @@ const note = await page.evaluate(() => {
     borderLeftWidth: cs.borderLeftWidth,
     borderLeftStyle: cs.borderLeftStyle,
     secondary: probe('color', 'var(--td-text-color-secondary)'),
-    text: (el.textContent || '').slice(0, 80),
+    text: (el.querySelector('t-chat-md-content')?.shadowRoot?.querySelector('p')?.textContent || '').slice(0, 80),
   };
 });
 ok(note != null, '思考行点开后出现思考正文（左竖线形态）');

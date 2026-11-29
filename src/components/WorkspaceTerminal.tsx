@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Eraser, Power, TerminalSquare } from 'lucide-react';
+import { Eraser, Play, Square, TerminalSquare } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -14,8 +14,10 @@ import {
   startTerminal,
   subscribeTerminalData,
   subscribeTerminalState,
+  terminalTypography,
   type TerminalState,
 } from '../terminalPanel';
+import { DetailEmptyState } from './DetailEmptyState';
 
 /**
  * P4：工作区面板的「终端」标签。
@@ -138,22 +140,27 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
   // 进来自动起一个 shell。用户点「终端」标签就是要敲命令的，
   // 再让他点一次「启动」是多一下不必要的确认。
   //
-  // 但**只自动起一次**：用户敲 `exit` 或点电源键之后不该又被拉起来 ——
-  // 那会让电源键变成一个点了没反应的按钮（正是本项目一直在防的那类假控件）。
-  // 那种情况下给一个显式的「启动」按钮，让用户自己决定。
-  const [booted, setBooted] = useState(false);
+  // 同目录的 shell 在折叠和切标签后继续运行。只有显式启动才要求重开。
   useEffect(() => {
-    if (!available || !cwd || booted) return;
+    if (!available || !cwd) return;
     let cancelled = false;
-    void startTerminal(cwd).then(res => {
+    setOutput('');
+    setLine('');
+    setError(null);
+    void startTerminal(cwd, true).then(async res => {
       if (cancelled) return;
-      if (res.ok) setBooted(true);
-      else setError(res.error ?? '启动失败');
+      if (!res.ok) {
+        setError(res.error ?? '启动失败');
+        return;
+      }
+      if (!res.reused || (await getTerminalState())?.pty) return;
+      const history = await getTerminalOutput();
+      if (!cancelled && history) setOutput(current => history.endsWith(current) ? history : history + current);
     });
     return () => {
       cancelled = true;
     };
-  }, [available, cwd, booted]);
+  }, [available, cwd]);
 
   /**
    * PTY 通道：建 xterm、接键流、跟住容器尺寸。
@@ -167,8 +174,7 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
     if (!host) return;
 
     const term = new Terminal({
-      fontSize: 12,
-      fontFamily: 'var(--font-mono)',
+      ...terminalTypography(host),
       cursorBlink: true,
       scrollback: 5000,
       convertEol: false,
@@ -249,16 +255,10 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
 
   if (!cwd) {
     return (
-      <div
-        className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
-        style={{ color: 'var(--td-text-color-secondary)' }}
-      >
-        <TerminalSquare size={22} style={{ color: 'var(--td-text-color-placeholder)' }} />
-        <p className="text-body">这个会话还没绑工作目录</p>
-        <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          终端的 cwd 只能来自会话工作目录，不会退回应用自己的安装目录
-        </p>
-      </div>
+      <DetailEmptyState
+        message="这个会话还没绑工作目录"
+        description="终端的 cwd 只能来自会话工作目录，不会退回应用自己的安装目录"
+      />
     );
   }
 
@@ -291,8 +291,7 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
             onClick={() => {
               setError(null);
               void startTerminal(cwd).then(res => {
-                if (res.ok) setBooted(true);
-                else setError(res.error ?? '启动失败');
+                if (!res.ok) setError(res.error ?? '启动失败');
               });
             }}
             title="启动 shell"
@@ -300,7 +299,7 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
             className="flex h-6 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-[var(--tc-hover-chrome)]"
             style={{ color: 'var(--td-text-color-secondary)' }}
           >
-            <Power size={12} />
+            <Play size={12} />
             启动
           </button>
         )}
@@ -326,7 +325,7 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
             className="flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
             style={{ color: 'var(--td-text-color-secondary)' }}
           >
-            <Power size={12} />
+            <Square size={12} />
           </button>
         )}
       </div>

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { IdCard, Info } from 'lucide-react';
+import { IdCard, Info, KeyRound } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
 import { StatusDot } from './StatusDot';
 import { useAgentRemarks } from '../agentRemarks';
+import { useTranslation } from '../i18n';
 import {
   AVAILABILITY_META,
   CAPABILITY_META,
@@ -56,11 +57,13 @@ interface AgentHoverCardProps {
   agent: RegisteredAgent;
   /** 传入才显示「查看资料」按钮 */
   onViewDetail?: () => void;
+  loginAction?: { label: string; run: () => void };
   /** 触发区（通常是头像） */
   children: ReactNode;
 }
 
-export function AgentHoverCard({ agent, onViewDetail, children }: AgentHoverCardProps) {
+export function AgentHoverCard({ agent, onViewDetail, loginAction, children }: AgentHoverCardProps) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState({ left: 0, top: 0 });
   const anchorRef = useRef<HTMLSpanElement>(null);
@@ -195,8 +198,8 @@ export function AgentHoverCard({ agent, onViewDetail, children }: AgentHoverCard
                 icon={agent.icon}
                 src={agent.logoUrl}
                 color={agent.color}
-                size={56}
                 availability={agent.status.availability}
+                showTooltip={false}
               />
               <div className="min-w-0 flex-1 pt-0.5">
                 <div
@@ -275,19 +278,21 @@ export function AgentHoverCard({ agent, onViewDetail, children }: AgentHoverCard
             )}
 
             {/* 非在线状态才显示原因 —— 在线时再写一句「握手成功」是噪音 */}
-            {agent.status.availability !== 'ready' && agent.status.message && (
+            {agent.status.availability !== 'ready' && (loginAction || agent.status.message) && (
               <p className="mt-2 flex items-start gap-1 text-caption" style={{ color: meta.color }}>
                 <Info size={12} className="mt-[2px] shrink-0" />
-                <span className="min-w-0">{agent.status.message}</span>
+                <span className="min-w-0">{loginAction ? t('login.qoder.authorizeHint') : agent.status.message}</span>
               </p>
             )}
 
-            {onViewDetail && (
+            {(loginAction || onViewDetail) && (
               <button
                 type="button"
-                onClick={() => {
+                onClick={e => {
+                  e.stopPropagation();
                   setOpen(false);
-                  onViewDetail();
+                  if (loginAction) loginAction.run();
+                  else onViewDetail?.();
                 }}
                 className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-secondary font-medium transition-colors"
                 style={{
@@ -295,8 +300,8 @@ export function AgentHoverCard({ agent, onViewDetail, children }: AgentHoverCard
                   color: 'var(--td-brand-color)',
                 }}
               >
-                <IdCard size={13} />
-                查看资料
+                {loginAction ? <KeyRound size={13} /> : <IdCard size={13} />}
+                {loginAction?.label ?? t('contacts.viewDetail')}
               </button>
             )}
           </div>,

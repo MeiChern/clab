@@ -77,7 +77,7 @@ const EXPECTED_HOST: Record<string, string> = {
 };
 
 // ============= [1] 字段齐全 + method 合法 =============
-section('[1] 15 条都有 install，method 合法');
+section('[1] 每个内置条目都有 install，method 合法');
 for (const d of defs) {
   ok(Boolean(d.install), `${d.id}: 缺 install 字段`);
   if (!d.install) continue;
@@ -107,10 +107,6 @@ for (const d of defs) {
   }
   if (d.kind === 'cli' || d.kind === 'acp') {
     ok(m !== 'key', `${d.id}(kind=${d.kind}): 本机要起进程，不能标成「不用装」`, `实际 ${m}`);
-  }
-  if (d.kind === 'acp') {
-    // ACP 是"别人已经装好的进程"，我们没有可代跑的标准安装方式
-    ok(m !== 'npm', `${d.id}(kind=acp): 不该是 npm 全局包`, `实际 ${m}`);
   }
 }
 
@@ -162,7 +158,10 @@ for (const d of defs) {
   const i = d.install;
   if (i?.method !== 'key') continue;
   ok(!i.command, `${d.id}: 不需要安装却给了命令`, String(i.command));
-  ok(!i.url, `${d.id}: 不需要安装却给了下载页（会把用户引到错误的地方）`, String(i.url));
+  if (i.url) {
+    eq(d.kind, 'http', `${d.id}: Key 接入页只随模型直连显示`);
+    eq(i.url, i.checkedFrom, `${d.id}: 链接应指向已核对的 API 文档`);
+  }
   eq(i.requires, 'none', `${d.id}: key 类不该有前置条件`);
 }
 
@@ -235,12 +234,12 @@ for (const d of defs) {
 // ============= [10] 分布计数冻结 =============
 section('[10] 分布计数（改一条要有人知道）');
 const count = (m: InstallMethod) => defs.filter(d => d.install?.method === m).length;
-eq(count('npm'), 5, 'npm 类条数');
+eq(count('npm'), 7, 'npm 类条数');
 eq(count('script'), 4, 'script 类条数');
-eq(count('installer'), 2, 'installer 类条数');
-eq(count('key'), 3, 'key 类条数');
-eq(count('unknown'), 2, 'unknown 类条数（含 qoder-cn：官方没有独立 CLI 安装入口）');
-eq(defs.length, 16, 'Agent 总数（A76 加了 qoder-cn）');
+eq(count('installer'), 3, 'installer 类条数');
+eq(count('key'), 27, 'key 类条数');
+eq(count('unknown'), 2, 'unknown 类条数');
+eq(defs.length, 43, '内置定义总数');
 
 // ============= 结果 =============
 console.log('\n— 一览');

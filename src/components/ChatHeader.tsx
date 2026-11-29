@@ -1,18 +1,24 @@
 import { useEffect, useRef, useState } from 'react';
-import { MoreHorizontal, PanelRight, CalendarClock, ArrowLeftRight, IdCard, Trash2 } from 'lucide-react';
+import { FeatureDialog } from './FeatureDialog';
+import { MoreHorizontal, PanelRightOpen, CalendarClock, Forward, IdCard, PencilLine, Trash2 } from 'lucide-react';
 import { PanelHeader } from './PanelHeader';
+import { ClabAvatar } from './ClabAvatar';
 import { StatusDot } from './StatusDot';
 import { AgentDetailModal } from './AgentDetailModal';
 import { ConfirmDialog } from './ConfirmDialog';
+import { RemarkDialog } from './RemarkDialog';
 import { ScheduleDialog } from './ScheduleDialog';
-import { HandoffDialog } from './HandoffDialog';
+import { ImReplyBinding } from './ImReplyBinding';
+import { WechatBinding } from './WechatBinding';
+import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
 import { WorkspaceBadge } from './WorkspaceBadge';
+import { TurnRecordsButton } from './TurnRecords';
 import { KbScopeChip } from './kb/KbScopeChip';
 import { MENU_ITEM_CLASS } from './menuItem';
 import { agentStatusViewOf, type RegisteredAgent } from '../types';
-import type { ScenarioTemplate } from '../scenarios';
 import { useAgentRemarks } from '../agentRemarks';
 import { useTranslation, type MessageKey } from '../i18n';
+import { isAutoSessionTitle } from '../../shared/session-title';
 
 /** 状态词仍由 `agentStatusViewOf` 判定，这里只把它的 key 映射到文案表 */
 const STATUS_KEY: Record<string, MessageKey> = {
@@ -32,11 +38,9 @@ const STATUS_KEY: Record<string, MessageKey> = {
 
 interface ChatHeaderProps {
   agent: RegisteredAgent | undefined;
+  authRequired?: boolean;
   /** 会话已绑定但 Agent 未注册（例如后端已下线该 Agent）时的兜底标题 */
   fallbackTitle: string;
-  isLoading: boolean;
-  /** P4：会话绑定的场景（有则显示场景标签） */
-  scenario?: ScenarioTemplate;
   /** A63：会话的工作目录（undefined = 未指定，Agent 用后端进程目录） */
   cwd?: string;
   /** A63：换工作目录。'' = 清空回默认。不传则栏头不渲染工作区徽标 */
@@ -45,6 +49,7 @@ interface ChatHeaderProps {
   workspaceOpen?: boolean;
   /** A77：展开 / 收起工作区文件面板。不传则不渲染开关（窄屏单栏模式） */
   onToggleWorkspace?: () => void;
+  onRename?: (title: string) => void;
   onDelete: () => void;
   /**
    * N-1：这是不是一条「还没开始」的空壳会话（新建会话页）。
@@ -56,15 +61,9 @@ interface ChatHeaderProps {
   onBack?: () => void;
   /** 知识库面板按会话维度开关，必须知道当前会话 */
   sessionId?: string;
-  /** 会话标题，仅用于知识库面板头部 */
+  /** 会话标题 */
   sessionTitle?: string;
-  /**
-   * A226：跨 Agent 转交。由上层实现（POST + 本地状态更新）；
-   * 不传 = 菜单里不出现这个入口（本地空壳会话还没有归属，谈不上转交）。
-   */
-  onHandoff?: (
-    targetAgentId: string
-  ) => Promise<{ ok: boolean; error?: string; targetName?: string }>;
+  onForward?: () => void;
 }
 
 /**
@@ -94,36 +93,42 @@ interface ChatHeaderProps {
  */
 export function ChatHeader({
   agent,
+  authRequired = false,
   fallbackTitle,
-  // isLoading 仍留在 props 里（调用方与 UI 探针都用它表达「正在生成」），
-  // 但头部不再渲染任何「正在输入」的字样 —— 见上面 badge 里的注释。
   isNewChatShell = false,
-  scenario,
   cwd,
   onCwdChange,
   workspaceOpen,
   onToggleWorkspace,
+  onRename,
   onDelete,
   onBack,
   sessionId,
   sessionTitle,
-  onHandoff,
+  onForward,
 }: ChatHeaderProps) {
   const { t } = useTranslation();
   const [showDetail, setShowDetail] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   // A224：定时任务管理（⋯ 菜单入口）
   const [scheduleOpen, setScheduleOpen] = useState(false);
-  // A226：跨 Agent 转交（⋯ 菜单入口）
-  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [imOpen, setImOpen] = useState(false);
   const moreRef = useRef<HTMLDetailsElement>(null);
-  /** 备注优先：列表里显示什么名字，头部就显示什么名字，不能两处不一致 */
   const remarks = useAgentRemarks();
   const displayName = (agent && remarks[agent.id]) || agent?.name || fallbackTitle;
+  const taskTitle = sessionTitle && !isAutoSessionTitle(sessionTitle) && sessionTitle !== agent?.name
+    ? sessionTitle
+    : displayName;
+  const isAssistant = sessionId === ASSISTANT_SESSION_ID;
+  const title = isAssistant ? sessionTitle || ASSISTANT_SESSION_TITLE : isNewChatShell ? t('chat.newSession') : taskTitle;
 
-  const meta = agent ? agentStatusViewOf(agent) : null;
+  const meta = agent ? agentStatusViewOf(authRequired ? {
+    kind: agent.kind, apiKeyOnly: agent.apiKeyOnly,
+    status: { availability: 'needs-auth' },
+  } : agent) : null;
   /** 状态词由 `agentStatusViewOf` 的 key 决定展示语言，判定逻辑不变 */
-  const statusText = agent && meta ? t(STATUS_KEY[meta.key] ?? 'status.unknown') : t('chat.offline');
+  const statusText = agent && meta ? t((meta.labelKey as MessageKey | undefined) ?? STATUS_KEY[meta.key] ?? 'status.unknown') : t('chat.offline');
 
   const closeMore = () => {
     if (moreRef.current) moreRef.current.open = false;
@@ -155,30 +160,30 @@ export function ChatHeader({
       // 会话头部要按**这一行**的可用宽度降级：右侧工作区一展开，窗口宽度
       // 没变但这一行少了 300px，媒体查询量不出来。
       rowClassName="chat-row"
-      // A103（需求）：标题栏与左栏同色 —— 从 `content` 改回 `chrome`。
-      //
-      // 这里原来是 `content`（#ffffff），理由是「聊天区是一条连续的白色工作面，
-      // 头部压一块灰会像一条横条盖在消息上」。但实际观感是：
-      // 头部比左边列表栏浅一档，同一行里两种灰并排，反而像没对齐。
-      //
-      // 改成 chrome 之后，消息列表栏与会话头部同为 #f5f5f5，两栏标题落在
-      // 同一条色带上；消息区仍是白色，靠圆角（A103）和那道 6px 的缝分出层次。
-      // 窗口最顶上那条标题条仍是 rail（#ececec），与最左导航条同色 ——
-      // 三处框架面各自与相邻的栏一致，不要求全部相等。
-      surface="chrome"
+      surface="content"
       className="relative"
       onBack={onBack}
       backLabel={t('chat.back')}
+      leading={isAssistant ? <ClabAvatar name={title} /> : undefined}
       // 名字允许被截断，但截断后的完整名字要能读回来：
       // h1 自带 truncate，这里再套一层只为挂 title（原生悬停提示）。
       // N-1：空壳会话（新建页）显示「新会话」，不预选 Agent。
       title={
-        <span className="block truncate" title={isNewChatShell ? t('chat.newSession') : displayName}>
-          {isNewChatShell ? t('chat.newSession') : displayName}
+        <span className="block truncate" title={title}>
+          {title}
         </span>
       }
       badge={
         <>
+          {!isNewChatShell && agent && taskTitle !== displayName && (
+            <span
+              className="tc-chat-header-agent max-w-[8rem] shrink-0 truncate text-secondary"
+              style={{ color: 'var(--td-text-color-secondary)' }}
+              title={displayName}
+            >
+              {displayName}
+            </span>
+          )}
           {/* 在线状态紧贴名字：IM 里「在跟谁说话 / 他能不能回」是同一眼要读到的信息。
               N-1：新建页还没有「在跟谁说话」这个事实，状态一并隐藏 ——
               挂着某个 Agent 的「在线」等于把预选画在头上。 */}
@@ -189,7 +194,7 @@ export function ChatHeader({
               data-chat-status
               className="flex shrink-0 items-center gap-1 whitespace-nowrap text-secondary"
               style={{ color: meta.color }}
-              title={agent?.status.message || statusText}
+              title={authRequired ? statusText : agent?.status.message || statusText}
             >
               <StatusDot color={meta.dot} shape={meta.dotShape} size={6} statusLabel={statusText} />
               {statusText}
@@ -203,20 +208,6 @@ export function ChatHeader({
               {t('chat.offline')}
             </span>
           ) : null}
-          {scenario && (
-            <span
-              // 场景标签同样按「不换行、不压缩」处理：它是可选的第三块内容，
-              // 一旦允许它抢宽度，被挤掉的就是 Agent 名字。
-              className="shrink-0 whitespace-nowrap rounded px-1.5 py-[1px] text-caption"
-              style={{
-                backgroundColor: `color-mix(in srgb, ${scenario.color} 12%, transparent)`,
-                color: scenario.color,
-              }}
-              title={t('chat.scenarioTitle', { description: scenario.description })}
-            >
-              {scenario.label}
-            </span>
-          )}
           {/* A35（反馈）：这里原来还有一个「正在输入…」小徽标，删掉了。
               理由有二：
                 1. 它是**假的** —— 这个位置跟的是「对方正在敲键盘」这个 IM 语义，
@@ -228,6 +219,7 @@ export function ChatHeader({
       }
       actions={
         <>
+          {sessionId && !isNewChatShell && <TurnRecordsButton key={sessionId} sessionId={sessionId} />}
           {/* A63：工作区徽标。最左 —— 它表达的是「当前在哪儿干活」，
               是随时要看的状态；删除是低频操作，继续躲在 ⋯ 里。 */}
           {onCwdChange && <WorkspaceBadge cwd={cwd} onChange={onCwdChange} />}
@@ -252,15 +244,15 @@ export function ChatHeader({
               onClick={onToggleWorkspace}
               title={t('chat.expandWorkspace')}
               aria-label={t('chat.expandWorkspace')}
+              aria-expanded="false"
               data-workspace-toggle="expand"
               /* S1-1（审查报告）：这个开关原来只有一枚图标（含义全靠悬停
                   title），新用户不知道它是干什么的。改成图标 + 文字（与群聊
                   头部的「工作流」按钮同规格），一眼可读；窄宽下的退化交给
                   kb-ui.css 的容器查询（<900px 隐藏文字）。 */
-              className="flex h-8 items-center gap-1 rounded-lg bg-transparent px-2 text-xs transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{ color: 'var(--td-text-color-secondary)' }}
+              className="tc-pane-button tc-pane-button--label"
             >
-              <PanelRight size={14} />
+              <PanelRightOpen size={16} strokeWidth={1.75} aria-hidden="true" />
               <span data-workspace-toggle-label>{t('chat.workspaceLabel')}</span>
             </button>
           )}
@@ -282,6 +274,13 @@ export function ChatHeader({
                        「点了 ⋯ 没反应」。 */
             data-clab-overlay
           >
+            {onRename && <button type="button" className={MENU_ITEM_CLASS} onClick={() => {
+              closeMore();
+              setRenameOpen(true);
+            }}>
+              <PencilLine size={14} aria-hidden="true" />
+              {t('chat.rename')}
+            </button>}
             <button
               type="button"
               onClick={() => {
@@ -311,19 +310,22 @@ export function ChatHeader({
                 {t('chat.schedule')}
               </button>
             )}
-            {/* A226：转交给另一位 Agent。与定时任务同层 —— 都是会话级的低频操作 */}
-            {sessionId && onHandoff && (
+            {sessionId && <button type="button" className={MENU_ITEM_CLASS} onClick={() => {
+              closeMore();
+              setImOpen(true);
+            }}>IM 续办</button>}
+            {onForward && (
               <button
                 type="button"
                 onClick={() => {
                   closeMore();
-                  setHandoffOpen(true);
+                  onForward();
                 }}
                 className={MENU_ITEM_CLASS}
                 style={{ color: 'var(--td-text-color-primary)' }}
                 data-chat-handoff
               >
-                <ArrowLeftRight size={14} />
+                <Forward size={14} />
                 {t('chat.handoff')}
               </button>
             )}
@@ -346,6 +348,12 @@ export function ChatHeader({
     >
       {/* 详情改成浮层弹窗：不再往下顶消息区，点空白即关 */}
       <AgentDetailModal open={showDetail} agent={agent} onClose={() => setShowDetail(false)} />
+      {onRename && <RemarkDialog open={renameOpen} field="title" name={title} value={title}
+        onCancel={() => setRenameOpen(false)}
+        onSave={next => {
+          setRenameOpen(false);
+          if (next !== title) onRename(next);
+        }} />}
 
       {/* A224：定时任务管理。入口菜单已挡掉无 sessionId 的场景 */}
       {sessionId && (
@@ -355,16 +363,11 @@ export function ChatHeader({
           onClose={() => setScheduleOpen(false)}
         />
       )}
-
-      {/* A226：转交给另一位 Agent。成功后上层更新会话归属，头部随之换人 */}
-      {sessionId && onHandoff && (
-        <HandoffDialog
-          open={handoffOpen}
-          currentAgentId={agent?.id}
-          onClose={() => setHandoffOpen(false)}
-          onHandoff={onHandoff}
-        />
-      )}
+      {sessionId && imOpen && <FeatureDialog title="IM 续办" subtitle={sessionTitle} width={440} onClose={() => setImOpen(false)}>
+        <div className="clab-feature-body">
+          {sessionId === ASSISTANT_SESSION_ID ? <WechatBinding /> : <ImReplyBinding key={sessionId} owner="session" id={sessionId} expanded />}
+        </div>
+      </FeatureDialog>}
 
       {/* 删除确认：与会话列表同一个对话框（两步确认，不误删） */}
       <ConfirmDialog

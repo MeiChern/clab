@@ -5,7 +5,7 @@
  *       搜索框上移到栏头，新建按钮在它右侧，两者同高（h-9）
  *   [2] 最左侧导航条收窄到 56px，标题栏应用标记仍与导航图标同一竖轴
  *   [3] 群聊：点群名就地改名（回车保存 / Esc 取消），并 PATCH 到后端
- *   [4] 群聊成员栏：可折叠成 44px 竖条，再展开回 236px
+ *   [4] 群聊设置：从群聊头部展开或收起
  *   [5] 群聊：发送后输入框清空（在 verify-groupchat.mjs 的真 SSE 流程里断言）
  *   [6] 控制台无错误
  *
@@ -174,6 +174,7 @@ await go('/chat/s1');
     const f = box(firstRow);
     return {
       headerText: (header?.innerText ?? '').trim(),
+      searchFont: input ? getComputedStyle(input).fontSize : null,
       headerH: h ? Math.round(h.height) : 0,
       pillH: p ? Math.round(p.height) : 0,
       btnH: b ? Math.round(b.height) : 0,
@@ -192,7 +193,8 @@ await go('/chat/s1');
     };
   });
 
-  ok(bar.headerText === '', '栏头没有「消息」标题与「N 个会话」统计', JSON.stringify(bar.headerText));
+  ok(bar.headerText === '', '栏头以搜索和新建为主，历史会话留在聊天列表', JSON.stringify(bar.headerText));
+  ok(bar.searchFont === '14px', '搜索框字号为 14px', bar.searchFont);
   ok(bar.pillH === 36, '搜索框高 36px（h-9）', `${bar.pillH}px`);
   ok(bar.btnH === 36, '新建按钮同高 36px', `${bar.btnH}px`);
   ok(Math.abs(bar.pillMidY - bar.btnMidY) <= 1, '搜索框与新建按钮同一条中线', `${bar.pillMidY} / ${bar.btnMidY}`);
@@ -207,31 +209,18 @@ console.log('\n[2] 最左侧导航条：收窄、无角标');
 {
   const rail = await page.evaluate(() => {
     const nav = document.querySelector('nav');
-    const navBtn = nav?.querySelector('button');
-    const tile = document.querySelector('[data-titlebar] > span > span');
-    const mid = el => {
-      const r = el.getBoundingClientRect();
-      return Math.round(r.left + r.width / 2);
-    };
-    /* 2026-11-09：logo 格「合二为一」—— 整格是开关，格子内只许有一个图形。
-       旧版在 logo 旁边另挂一枚折叠箭头，用户反馈「两个元素各占位」。 */
-    const tileCell = tile?.parentElement ?? null;
+    const product = document.querySelector('[data-titlebar-product]');
     const btns = [...(nav?.querySelectorAll('button') ?? [])];
     return {
       navW: nav ? Math.round(nav.getBoundingClientRect().width) : 0,
-      navBtnCx: navBtn ? mid(navBtn) : 0,
-      tileCx: tile ? mid(tile) : 0,
-      tileChildren: tileCell ? tileCell.children.length : -1,
-      tileSvg: tileCell ? tileCell.querySelectorAll('svg').length : -1,
+      productName: product?.textContent.trim(),
+      hasProductMark: !!product?.querySelector('img'),
       // 角标是导航按钮里唯一的文本节点，去掉后按钮 innerText 应为空
       btnTexts: btns.map(b => b.innerText.trim()),
     };
   });
   ok(rail.navW === 56, '导航条宽 56px（原 64）', `${rail.navW}px`);
-  ok(Math.abs(rail.tileCx - rail.navBtnCx) <= 1, '标题栏应用标记与导航图标同一竖轴', `${rail.tileCx} / ${rail.navBtnCx}`);
-  ok(rail.tileChildren === 1 && rail.tileSvg === 0,
-    'logo 格内恰有 1 个图形（logo 即开关，没有第二枚图标）',
-    `children=${rail.tileChildren} svg=${rail.tileSvg}`);
+  ok(rail.productName === 'Clab' && rail.hasProductMark, '标题栏显示 Clab 标志和产品名');
   ok(
     rail.btnTexts.every(t => t === ''),
     '导航图标上没有任何数字角标',
@@ -284,54 +273,23 @@ await go('/chat/g1');
   );
 }
 
-// ============= [4] 成员栏折叠 / 展开 =============
-console.log('\n[4] 群聊成员栏：默认折叠，鼠标移到右缘才浮出按钮');
+// ============= [4] 群设置开关 =============
+console.log('\n[4] 群设置：打开、收起与重新打开');
 {
-  // A72 起默认折叠（用户要求）：这一栏是「谁在群里」的查阅面板，不是聊天主路径。
-  // 236px 常驻会把消息区挤掉四分之一，而用户九成时间不需要看它。
-  ok(
-    (await page.locator('aside[aria-label="群聊成员"]').count()) === 0,
-    '**默认折叠**（不再常驻占 236px）'
-  );
-
-  const edge = page.locator('[data-member-panel-collapsed]');
-  ok((await edge.count()) === 1, '右缘留了一条悬停热区');
-  const w1 = Math.round((await edge.boundingBox()).width);
-  ok(w1 === 10, '热区只有 10px（不占版面）', `${w1}px`);
-
-  const expandBtn = edge.locator('button');
-  const opacity = () => expandBtn.evaluate(el => getComputedStyle(el).opacity);
-  ok((await opacity()) === '0', '未悬停时展开按钮不可见', await opacity());
-
-  await edge.hover();
-  await page.waitForTimeout(350);
-  ok((await opacity()) === '1', '鼠标移到右缘后浮出展开按钮', await opacity());
-  await shot('im-refine-collapsed');
-
-  // 展开 → 量宽度 → 再折叠 → 再展开：三个状态都走一遍，
-  // 确认折叠不是"一次性开关"（展过一次就再也收不回去那种 bug）
-  await expandBtn.click();
-  await page.waitForTimeout(300);
-  const expanded = page.locator('aside[aria-label="群聊成员"]');
-  ok((await expanded.count()) === 1, '点一下就展开');
-  const w0 = Math.round((await expanded.boundingBox()).width);
-  ok(w0 === 236, '展开宽 236px', `${w0}px`);
-
-  await page.locator('button[aria-label="折叠成员栏"]').click();
-  await page.waitForTimeout(300);
-  ok(
-    (await page.locator('aside[aria-label="群聊成员"]').count()) === 0,
-    '再点一次折叠，成员栏整块消失（不再留一条占位的竖条）'
-  );
-
-  await edge.hover();
-  await page.waitForTimeout(200);
-  await expandBtn.click();
-  await page.waitForTimeout(300);
-  const back = page.locator('aside[aria-label="群聊成员"]');
-  ok((await back.count()) === 1, '再展开回来（折叠不是一次性的）');
-  const w2 = Math.round((await back.boundingBox()).width);
-  ok(w2 === 236, '宽度复原', `${w2}px`);
+  const panel = page.locator('[data-group-settings] aside');
+  const trigger = page.locator('[data-chat-more]');
+  ok(!(await panel.count()), '默认收起群设置');
+  await trigger.click();
+  await panel.locator('[data-settings-member]').first().waitFor();
+  ok(await panel.isVisible(), '点击右上角即可查看成员');
+  await trigger.click();
+  await panel.waitFor({ state: 'detached' });
+  ok(!(await panel.count()), '再次点击收起群设置');
+  await trigger.click();
+  await panel.waitFor();
+  ok(await panel.isVisible(), '群设置可再次打开');
+  await trigger.click();
+  await panel.waitFor({ state: 'detached' });
 }
 
 // ============= [5] 板块分割线（A25 起取消） =============

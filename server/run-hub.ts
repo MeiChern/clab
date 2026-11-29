@@ -22,6 +22,7 @@
 
 import { applyRunEvent } from '../shared/blocks.js';
 import type { Block, RunEvent } from '../shared/blocks.js';
+import type { Request, RequestHandler, Response } from 'express';
 
 /** 单个 run 保留的最大事件数 */
 const MAX_EVENTS = 4096;
@@ -49,6 +50,7 @@ interface RunRecord {
    * 必须有一条按 runId 走的即时中止路。
    */
   onAbort?: () => void;
+  onPause?: () => boolean;
 }
 
 /** 后台任务快照：只暴露「还在跑」的 run，不带事件与块 */
@@ -98,6 +100,7 @@ class RunHub {
       // 收尾之后已经没有可中止的东西；留着会把路由闭包（res / session / ac）
       // 一直吊到 sweep 才回收
       run.onAbort = undefined;
+      run.onPause = undefined;
     }
 
     for (const fn of run.subscribers) {
@@ -159,9 +162,12 @@ class RunHub {
   }
 
   /** 注册（或替换）这一 run 的中止动作。run 已不存在就不注册，交给调用方的 404 兜底 */
-  setAbortHandler(runId: string, fn: () => void): void {
+  setAbortHandler(runId: string, fn: () => void, pause?: () => boolean): void {
     const run = this.runs.get(runId);
-    if (run) run.onAbort = fn;
+    if (run) {
+      run.onAbort = fn;
+      run.onPause = pause;
+    }
   }
 
   /**
@@ -173,10 +179,11 @@ class RunHub {
    *
    * 返回 false = 没有这个 run、已经结束、或没注册中止动作，没什么可停。
    */
-  stop(runId: string): boolean {
+  stop(runId: string, pause = false): boolean {
     const run = this.runs.get(runId);
     if (!run || run.finishedAt != null || !run.onAbort) return false;
     try {
+      if (pause) return run.onPause?.() ?? false;
       run.onAbort();
     } catch (err) {
       console.warn(`[RunHub] 中止 ${runId} 失败:`, (err as Error)?.message);
@@ -214,6 +221,12 @@ class RunHub {
     return out.sort((a, b) => a.startedAt - b.startedAt);
   }
 
+  forgetFinishedSession(sessionId: string): void {
+    for (const [id, run] of this.runs) {
+      if (run.sessionId === sessionId && run.finishedAt != null) this.runs.delete(id);
+    }
+  }
+
   private sweep(): void {
     const now = Date.now();
     for (const [id, run] of this.runs) {
@@ -226,6 +239,31 @@ class RunHub {
 }
 
 export const runHub = new RunHub();
+const requestsBySession = new Map<string, number>();
+
+export function isSessionWorkActive(sessionId: string, ignoreCurrentRequest = false): boolean {
+  return (requestsBySession.get(sessionId) ?? 0) > (ignoreCurrentRequest ? 1 : 0)
+    || runHub.activeRuns().some(run => run.sessionId === sessionId);
+}
+
+// Track the request even before its first Agent run is registered (for example during group probing).
+export function withSessionWork(handler: (req: Request, res: Response) => Promise<unknown>): RequestHandler {
+  return async (req, res, next) => {
+    const id = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
+    if (id) requestsBySession.set(id, (requestsBySession.get(id) ?? 0) + 1);
+    try {
+      await handler(req, res);
+    } catch (error) {
+      next(error);
+    } finally {
+      if (id) {
+        const remaining = (requestsBySession.get(id) ?? 1) - 1;
+        if (remaining > 0) requestsBySession.set(id, remaining);
+        else requestsBySession.delete(id);
+      }
+    }
+  };
+}
 
 /** 写事件时的快捷入口（index.ts 里每写一条 SSE 就调一次） */
 export function publishRunEvent(event: RunEvent): void {

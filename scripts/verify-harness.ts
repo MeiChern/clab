@@ -15,10 +15,14 @@
  */
 import './lib/temp-data-dir.js';
 import { spawn, execFileSync } from 'node:child_process';
-import { writeFileSync, mkdtempSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { HarnessManager } from '../electron/harness-manager.js';
+import { HANDSHAKE_PREFIX } from '../shared/harness-protocol.js';
+import { recordStartup, startupErrorFields, type StartupLogFields } from '../electron/startup-log.js';
 
 const failures: string[] = [];
 let total = 0;
@@ -207,6 +211,93 @@ async function main() {
     ok(/MODE0600=true/.test(r9), 'token 文件权限 0600（POSIX 口径）', r9.slice(0, 300));
     ok(/REMOVED=true/.test(r9), 'token 文件可删除（优雅退出清理）', r9.slice(0, 300));
   }
+
+  // ── [10] 首次启动遇到后台超时，窗口等待第二次握手 ───────────────────────────
+  const fakeChild = (source: string) => ({ command: process.execPath, args: ['-e', source], env: {} });
+  let attempts = 0;
+  const readyScript = `console.log(${JSON.stringify(HANDSHAKE_PREFIX)} + JSON.stringify({ type: 'ready', port: ${PORT}, pid: process.pid }));
+    process.on('disconnect', () => process.exit(0));`;
+  const recovering = new HarnessManager(() => fakeChild(++attempts === 1
+    ? 'setInterval(() => {}, 1000)'
+    : readyScript), 2000);
+  let crashes = 0;
+  const failing = new HarnessManager(() => {
+    crashes++;
+    return fakeChild('process.exit(7)');
+  }, 2000);
+  const deadline = setTimeout(() => {
+    recovering.stop();
+    failing.stop();
+  }, 15_000);
+  let tokenForTest: string | null = null;
+  try {
+    const opening = recovering.start({ port: 0 });
+    tokenForTest = recovering.getToken();
+    ok(recovering.start({ port: 0 }) === opening, '后台预启动与首个窗口共用一次等待');
+    ok(await opening === PORT && attempts === 2 && recovering.getState() === 'running',
+      '首次握手超时，原窗口启动等待在重试成功后完成');
+    recovering.stop();
+
+    const error = await failing.start({ port: 0 }).then(() => '', (err: Error) => err.message);
+    ok(crashes === 4 && failing.getState() === 'gave-up' && error.includes('code=7'),
+      '连续失败时仅在重试耗尽后结束启动，并保留退出原因', error);
+  } finally {
+    clearTimeout(deadline);
+    recovering.stop();
+    failing.stop();
+  }
+
+  const privateMessage = 'private startup details fixture';
+  recordStartup('test_error', startupErrorFields(Object.assign(new Error(privateMessage), { code: 'EACCES' })));
+  const startupLog = readFileSync(join(process.env.CLAB_DATA_DIR!, 'logs', 'startup.log'), 'utf8');
+  const entries = startupLog.trim().split('\n').map(line => JSON.parse(line) as StartupLogFields);
+  const events = (name: string) => entries.filter(entry => entry.event === name);
+  ok(entries.every(entry => typeof entry.at === 'string' && Number.isFinite(Date.parse(entry.at)) && entry.pid === process.pid),
+    '启动日志写有时间与主进程 PID');
+  ok(events('harness_timeout').some(entry => entry.attempt === 1 && entry.timeoutMs === 2000), '日志保留首次握手超时');
+  ok(events('harness_retry').map(entry => entry.retry).join(',') === '1,1,2,3' && events('harness_ready')[0]?.retries === 1,
+    '日志保留重试序号及成功前的重试次数');
+  ok(events('harness_retries_exhausted').some(entry => entry.retries === 3 && entry.exitCode === 7 && entry.reason === 'process_exit'),
+    '日志保留重试耗尽、退出原因和退出码');
+  ok(!!tokenForTest && !startupLog.includes(tokenForTest) && !startupLog.includes(privateMessage)
+    && events('test_error')[0]?.errorCode === 'EACCES', '保留错误代码，省略令牌和原始错误内容');
+
+  // ── [11] 启动器关闭标准输出管道后，桌面进程仍可继续运行 ─────────────────────────
+  const consoleData = join(root, 'console');
+  const logModule = pathToFileURL(join(process.cwd(), 'electron', 'startup-log.ts')).href;
+  const pipeChild = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    const { guardConsoleOutput } = await import(${JSON.stringify(logModule)});
+    guardConsoleOutput();
+    process.once('message', () => {
+      console.log('theme changed');
+      process.stderr.write('forwarded backend log');
+      setTimeout(() => process.exit(0), 100);
+    });
+    process.send('ready');
+  `], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: { ...process.env, CLAB_DATA_DIR: consoleData } });
+  const pipeExit = await new Promise<number | null>(resolve => {
+    const deadline = setTimeout(() => { pipeChild.kill(); resolve(null); }, 10_000);
+    const finish = (code: number | null) => { clearTimeout(deadline); resolve(code); };
+    pipeChild.once('error', () => finish(null));
+    pipeChild.once('exit', finish);
+    pipeChild.once('message', () => {
+      let closed = 0;
+      for (const stream of [pipeChild.stdout!, pipeChild.stderr!]) {
+        stream.once('close', () => {
+          if (++closed === 2) pipeChild.send('write', () => {});
+        });
+        stream.destroy();
+      }
+    });
+  });
+  const consoleLog = join(consoleData, 'logs', 'startup.log');
+  const pipeEntries = existsSync(consoleLog)
+    ? readFileSync(consoleLog, 'utf8').trim().split('\n').map(line => JSON.parse(line) as StartupLogFields)
+    : [];
+  ok(pipeExit === 0, '上层进程关闭两个日志管道后，控制台写入不会中止子进程');
+  ok(['stdout', 'stderr'].every(stream => pipeEntries.some(entry =>
+    entry.event === 'console_output_error' && entry.stream === stream && entry.errorCode === 'EPIPE')),
+    '两个输出流的真实 EPIPE 均写入本机诊断日志');
 
   // ── 汇总 ────────────────────────────────────────────────────────────────
   console.log(`\n结果：${total - failures.length}/${total} 通过`);

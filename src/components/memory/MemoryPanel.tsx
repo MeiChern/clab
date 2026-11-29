@@ -1,45 +1,37 @@
-/**
- * 记忆治理台（Clab v1）。
- *
- * 左栏：治理入口（候选收件箱 / 冲突队列 / 已激活记忆）+ 本应用四层记忆 + 各项目 ChatMem 记忆。
- * 右栏：
- *   - 候选收件箱：逐条查看证据，批准 / 拒绝；
- *   - 冲突队列：两条断言二选一或都保留；
- *   - 已激活：只读清单（带证据）；
- *   - 本应用 MEMORY/USER/技能、ChatMem 项目记忆：只读阅读器。
- *
- * 设计原则（与后端一致）：对话是账本，记忆是断言；写入必须经审批，冲突绝不静默覆盖。
- */
-
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { EnumSelect } from '../EnumSelect';
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
-  AlertTriangle,
-  Archive,
-  Brain,
-  Check,
-  CheckCircle2,
-  FolderGit2,
-  Inbox,
-  Play,
-  Sparkles,
-  User,
-  X,
+  ArrowDownToLine, ArrowLeft, ArrowUpRight, BookmarkCheck, BookMarked, ChevronRight,
+  CircleAlert, ClipboardCheck, FileText, Folder, ListFilter, Lock, Search, User, X,
 } from 'lucide-react';
+import { ASSISTANT_MEMORY_LIMIT, ASSISTANT_SESSION_ID } from '../../../shared/assistant-session';
 import { api } from '../../api';
+import { EmptyState } from '../EmptyState';
+import { DetailEmptyState } from '../DetailEmptyState';
+import { FeatureDialog } from '../FeatureDialog';
+import './memory.css';
 
-interface Stats {
-  total: number;
-  projects: Array<{ project_dir: string; count: number }>;
-}
-
-interface MemSummary {
-  total: number;
-  byStatus: Record<string, number>;
-  byType: Record<string, number>;
-  byScope: Record<string, number>;
-  pendingEvidence: number;
-  lastReflect: string | null;
-}
+const REFRESH = 'clab:memstore-refreshed';
+const PROJECT_SHORTCUT_LIMIT = 3;
+export const DEFAULT_MEMORY_VIEW = 'govern:active';
+const COLLECTIONS = [
+  { key: DEFAULT_MEMORY_VIEW, label: '已保存的记忆', icon: BookmarkCheck },
+  { key: 'govern:assistant', label: '助理私有记忆', icon: Lock },
+  { key: 'govern:candidate', label: '待确认', icon: ClipboardCheck },
+  { key: 'govern:conflicts', label: '需要处理的冲突', icon: CircleAlert },
+] as const;
+const DOCUMENTS = [
+  { key: 'core', label: '全局记忆', icon: BookMarked },
+  { key: 'user', label: '用户档案', icon: User },
+  { key: 'local', label: '本机 Agent 记忆', icon: FileText },
+] as const;
+const TYPES: Record<string, string> = {
+  fact: '事实', preference: '偏好', decision: '决策',
+  gotcha: '注意事项', procedure: '流程', handoff: '交接',
+};
+const SCOPES: Record<string, string> = {
+  user: '个人', workspace: '工作区', project: '项目', session: '会话', org: '组织',
+};
 
 interface MemRow {
   id: string;
@@ -47,828 +39,700 @@ interface MemRow {
   scope: string;
   scope_key: string | null;
   claim: string;
-  confidence: number;
-  status: string;
   recorded_at: number;
-  author: string;
+}
+interface EvidenceRow {
+  conv_key: string;
+  msg_seq: number | null;
+  quote: string;
+  source_kind?: string | null;
+  paper_title?: string | null;
+  paper_id?: string | null;
+}
+interface ConflictRow { id: string; a?: MemRow; b?: MemRow }
+interface LocalDocument { source: string; name: string; text: string }
+interface ProjectPayload {
+  approved_memories: Array<{ title: string | null; text: string }>;
+  pending_count: number;
 }
 
-interface ConflictRow {
-  id: string;
-  memory_id_a: string;
-  memory_id_b: string;
-  status: string;
-  a?: MemRow;
-  b?: MemRow;
+function baseName(value: string) {
+  return value.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || value;
 }
 
-function baseName(p: string): string {
-  const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/);
-  return parts[parts.length - 1] || p;
+export function validMemoryView(value: string | null) {
+  return value && ((value.startsWith('proj:') && value.length > 5) ||
+    [...COLLECTIONS, ...DOCUMENTS].some(item => item.key === value)) ? value : null;
 }
 
-const TYPE_LABEL: Record<string, string> = {
-  fact: '事实',
-  preference: '偏好',
-  decision: '决策',
-  gotcha: '注意',
-  procedure: '流程',
-  handoff: '交接',
-};
-
-const CORE_SCOPES = [
-  { key: 'core', label: '全局记忆', desc: 'MEMORY.md · 跨项目稳定事实', icon: Brain },
-  { key: 'user', label: '用户档案', desc: 'USER.md · 偏好与身份', icon: User },
-  { key: 'skills', label: '技能', desc: 'skills/ · 可复用工作流', icon: Sparkles },
-] as const;
-
-const GOVERN_ITEMS = [
-  { key: 'govern:candidate', label: '候选收件箱', desc: '反思器产出的待批断言', icon: Inbox, status: 'candidate' },
-  { key: 'govern:conflicts', label: '冲突队列', desc: '新旧断言互相矛盾', icon: AlertTriangle, status: 'conflicted' },
-  { key: 'govern:active', label: '已激活记忆', desc: '正在被注入使用的断言', icon: CheckCircle2, status: 'active' },
-] as const;
-
-export interface MemoryListProps {
-  selectedKey: string | null;
-  onSelect: (key: string) => void;
-  compact?: boolean;
+async function readJson<T>(request: Promise<Response>, fallback: string): Promise<T> {
+  const response = await request;
+  const data = await response.json().catch(() => null);
+  if (!response.ok || data === null) throw new Error(data?.error || fallback);
+  return data as T;
 }
 
-export function MemoryListPanel({ selectedKey, onSelect, compact = false }: MemoryListProps) {
-  const [projects, setProjects] = useState<Array<{ project_dir: string; count: number }>>([]);
-  const [summary, setSummary] = useState<MemSummary | null>(null);
+function jsonBody(data: object) {
+  return { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
+}
 
-  const load = useCallback(async () => {
-    try {
-      const [r1, r2] = await Promise.all([api.get('/api/library/stats'), api.get('/api/memstore/summary')]);
-      const j1 = await r1.json();
-      const j2 = await r2.json();
-      if (r1.ok) setProjects((j1.projects as Array<{ project_dir: string; count: number }>) ?? []);
-      if (r2.ok) setSummary(j2 as MemSummary);
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
+function useMemoryData<T>(url: string, watch = false, identity = url) {
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState<{ url: string; identity: string; revision: number; data?: T; error?: string }>();
   useEffect(() => {
-    void load();
-    const onRefresh = () => void load();
-    window.addEventListener('clab:memstore-refreshed', onRefresh);
-    return () => window.removeEventListener('clab:memstore-refreshed', onRefresh);
-  }, [load]);
-
-  const countOf = (status: string): number => summary?.byStatus?.[status] ?? 0;
-
-  return (
-    <div
-      className={`flex h-full min-h-0 flex-col ${compact ? 'w-full' : 'shrink-0'}`}
-      style={{
-        backgroundColor: 'var(--tc-surface-chrome)',
-        borderRadius: 'var(--tc-column-radius)',
-        width: compact ? undefined : 'var(--tc-sidebar-width)',
-      }}
-      data-memory-panel
-    >
-      <div className="flex items-center gap-2 px-3 pt-3">
-        <Brain className="h-4 w-4" style={{ color: 'var(--td-text-color-secondary)' }} />
-        <span className="text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-          记忆
-        </span>
-        {summary?.lastReflect && (
-          <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            已反思
-          </span>
-        )}
-      </div>
-
-      <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-        <div className="px-2 pb-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          治理
-        </div>
-        {GOVERN_ITEMS.map(({ key, label, desc, icon: Icon, status }) => {
-          const n = countOf(status);
-          return (
-            <button
-              key={key}
-              type="button"
-              onClick={() => onSelect(key)}
-              className="mb-1 w-full rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{ backgroundColor: selectedKey === key ? 'var(--tc-fill-selected)' : 'transparent' }}
-            >
-              <div className="flex items-center gap-2">
-                <Icon className="h-4 w-4 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
-                <span className="min-w-0 flex-1 truncate text-sm" style={{ color: 'var(--td-text-color-primary)' }}>
-                  {label}
-                </span>
-                {n > 0 && (
-                  <span
-                    className="shrink-0 rounded-full px-1.5 text-[10px]"
-                    style={{ backgroundColor: 'var(--tc-surface-content)', color: 'var(--td-text-color-secondary)' }}
-                  >
-                    {n}
-                  </span>
-                )}
-              </div>
-              <div className="mt-0.5 pl-6 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                {desc}
-              </div>
-            </button>
-          );
-        })}
-
-        <div className="mt-3 px-2 pb-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          本应用记忆
-        </div>
-        {CORE_SCOPES.map(({ key, label, desc, icon: Icon }) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => onSelect(key)}
-            className="mb-1 w-full rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-            style={{ backgroundColor: selectedKey === key ? 'var(--tc-fill-selected)' : 'transparent' }}
-          >
-            <div className="flex items-center gap-2">
-              <Icon className="h-4 w-4" style={{ color: 'var(--td-text-color-secondary)' }} />
-              <span className="text-sm" style={{ color: 'var(--td-text-color-primary)' }}>
-                {label}
-              </span>
-            </div>
-            <div className="mt-0.5 pl-6 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {desc}
-            </div>
-          </button>
-        ))}
-
-        <div className="mt-3 px-2 pb-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          项目长期记忆（ChatMem）
-        </div>
-        {projects.length === 0 ? (
-          <div className="px-2 py-2 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            暂无项目 —— 先去会话库导入历史
-          </div>
-        ) : (
-          projects.map(p => {
-            const key = `proj:${p.project_dir}`;
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => onSelect(key)}
-                className="mb-1 w-full rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                style={{ backgroundColor: selectedKey === key ? 'var(--tc-fill-selected)' : 'transparent' }}
-              >
-                <div className="flex items-center gap-2">
-                  <FolderGit2 className="h-4 w-4 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
-                  <span className="min-w-0 flex-1 truncate text-sm" style={{ color: 'var(--td-text-color-primary)' }}>
-                    {baseName(p.project_dir)}
-                  </span>
-                  <span className="shrink-0 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                    {p.count}
-                  </span>
-                </div>
-                <div className="mt-0.5 truncate pl-6 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                  {p.project_dir}
-                </div>
-              </button>
-            );
-          })
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ───────────────────────────── 详情 ─────────────────────────────
-
-interface OwnMemory {
-  core?: string;
-  user?: string;
-  skills?: Array<{ name: string; title?: string; tokens?: number }>;
-  stats?: unknown;
-}
-
-interface ChatmemPayload {
-  repo_summary?: string;
-  approved_memories?: Array<{ title?: string; text?: string; memory?: string }>;
-  priority_gotchas?: Array<string | { text?: string; title?: string }>;
-  recent_handoff?: { summary?: string; created_at?: string } | null;
-  relevant_history?: Array<{ title?: string; summary?: string; snippet?: string; updated_at?: string; source_agent?: string }>;
-  pending_candidates?: unknown[];
-  repo_diagnostics?: { conversation_counts_by_agent?: Array<{ source_agent: string; conversation_count: number }> };
-}
-
-export interface MemoryDetailProps {
-  selection: string | null;
-  onBack?: () => void;
-}
-
-export function MemoryDetail({ selection, onBack }: MemoryDetailProps) {
-  const [own, setOwn] = useState<OwnMemory | null>(null);
-  const [chatmem, setChatmem] = useState<{ available: boolean; payload: ChatmemPayload | null } | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const isProject = !!selection && selection.startsWith('proj:');
-  const projectPath = isProject ? selection!.slice('proj:'.length) : '';
-  const govern = !!selection && selection.startsWith('govern:');
-  const governKind = govern ? selection!.slice('govern:'.length) : '';
-
+    if (!watch) return;
+    const refresh = () => setRevision(value => value + 1);
+    window.addEventListener(REFRESH, refresh);
+    return () => window.removeEventListener(REFRESH, refresh);
+  }, [watch]);
   useEffect(() => {
-    if (!selection || govern) {
-      setOwn(null);
-      setChatmem(null);
-      return;
-    }
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    (async () => {
-      try {
-        if (isProject) {
-          const r = await api.get(`/api/memory/chatmem?cwd=${encodeURIComponent(projectPath)}&q=${encodeURIComponent('项目记忆')}`);
-          const j = await r.json();
-          if (!r.ok) throw new Error(j?.error || `读取失败（${r.status}）`);
-          if (!cancelled) setChatmem({ available: !!j.available, payload: j.payload ?? null });
-        } else {
-          const r = await api.get('/api/memory');
-          const j = await r.json();
-          if (!r.ok) throw new Error(j?.error || `读取失败（${r.status}）`);
-          if (!cancelled) setOwn(j as OwnMemory);
-        }
-      } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [selection, isProject, projectPath, govern]);
-
-  if (!selection) {
-    return (
-      <div className="flex flex-1 items-center justify-center">
-        <div className="flex flex-col items-center gap-2 text-center">
-          <Brain className="h-10 w-10" style={{ color: 'var(--td-text-color-placeholder)' }} />
-          <p className="text-body-lg" style={{ color: 'var(--td-text-color-secondary)' }}>
-            记忆治理台
-          </p>
-          <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            候选待批准 · 冲突待裁决 · 每条断言可回溯证据
-          </p>
-        </div>
-      </div>
+    const controller = new AbortController();
+    void readJson<T>(api.get(url, { signal: controller.signal }), '读取失败，请重试。').then(
+      data => { if (!controller.signal.aborted) setResult({ url, identity, revision, data }); },
+      (error: Error) => {
+        if (!controller.signal.aborted) setResult(previous => ({
+          url, identity, revision, error: error.message,
+          data: previous?.identity === identity ? previous.data : undefined,
+        }));
+      },
     );
-  }
-
-  const governMeta = GOVERN_ITEMS.find(g => governKind === g.status);
-  const title = govern
-    ? governMeta?.label ?? '治理'
-    : isProject
-      ? `项目记忆 · ${baseName(projectPath)}`
-      : CORE_SCOPES.find(s => s.key === selection)?.label ?? '记忆';
-
-  return (
-    <div
-      className="flex h-full min-h-0 flex-col overflow-hidden"
-      style={{ backgroundColor: 'var(--tc-surface-content)', borderRadius: 'var(--tc-column-radius)' }}
-      data-memory-detail
-    >
-      <div className="flex items-center gap-2 border-b px-4 py-3" style={{ borderColor: 'var(--tc-divider)' }}>
-        {onBack && (
-          <button type="button" onClick={onBack} className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            ← 返回
-          </button>
-        )}
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-            {title}
-          </div>
-          {isProject && (
-            <div className="mt-0.5 truncate text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-              {projectPath}
-            </div>
-          )}
-        </div>
-        {govern && (
-          <>
-            <ConsolidateButton />
-            <ReflectButton />
-          </>
-        )}
-      </div>
-
-      {error && (
-        <div className="px-4 py-2 text-caption" style={{ color: 'var(--td-color-error)' }}>
-          {error}
-        </div>
-      )}
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
-        {govern ? (
-          governKind === 'conflicts' ? (
-            <ConflictList />
-          ) : (
-            <MemoryList status={governKind} />
-          )
-        ) : loading ? (
-          <div className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            载入中…
-          </div>
-        ) : isProject ? (
-          chatmem?.available ? (
-            <ChatmemView payload={chatmem.payload} />
-          ) : (
-            <div className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              这个项目还没有 ChatMem 记忆 —— 先让任意 Agent 在会话库里跑一轮,或检查 ChatMem 是否在运行
-            </div>
-          )
-        ) : (
-          <OwnView selection={selection} own={own} />
-        )}
-      </div>
-    </div>
-  );
-}
-
-function ReflectButton() {
-  const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<string | null>(null);
-  return (
-    <div className="flex items-center gap-2">
-      {result && (
-        <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          {result}
-        </span>
-      )}
-      <button
-        type="button"
-        disabled={running}
-        onClick={async () => {
-          setRunning(true);
-          setResult(null);
-          try {
-            const r = await api.post('/api/memstore/reflect');
-            const j = await r.json();
-            if (r.ok) {
-              const s = j.summary ?? {};
-              setResult(`新候选 ${s.candidates ?? 0} · 冲突 ${s.conflicts ?? 0} · ${s.elapsedMs ?? 0}ms`);
-              window.dispatchEvent(new CustomEvent('clab:memstore-refreshed'));
-            } else {
-              setResult(j?.error || '反思失败');
-            }
-          } catch (e) {
-            setResult(e instanceof Error ? e.message : '反思失败');
-          } finally {
-            setRunning(false);
-          }
-        }}
-        className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-caption"
-        style={{ backgroundColor: 'var(--tc-surface-chrome)', color: 'var(--td-text-color-primary)' }}
-      >
-        <Play className={`h-3 w-3 ${running ? 'animate-pulse' : ''}`} />
-        {running ? '反思中…' : '运行反思'}
-      </button>
-    </div>
-  );
-}
-
-function ConsolidateButton() {
-  const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<string | null>(null);
-  return (
-    <div className="flex items-center gap-2">
-      {result && (
-        <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          {result}
-        </span>
-      )}
-      <button
-        type="button"
-        disabled={running}
-        onClick={async () => {
-          setRunning(true);
-          setResult(null);
-          try {
-            const r = await api.post('/api/memstore/consolidate');
-            const j = await r.json();
-            if (r.ok) {
-              const s = j.summary ?? {};
-              setResult(`过期交接 ${s.expiredHandoffs ?? 0} · 清理候选 ${s.dedupedCandidates ?? 0}`);
-              window.dispatchEvent(new CustomEvent('clab:memstore-refreshed'));
-            } else {
-              setResult(j?.error || '整理失败');
-            }
-          } catch (e) {
-            setResult(e instanceof Error ? e.message : '整理失败');
-          } finally {
-            setRunning(false);
-          }
-        }}
-        className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-caption"
-        style={{ backgroundColor: 'var(--tc-surface-chrome)', color: 'var(--td-text-color-primary)' }}
-        title="过期交接失效 + 同文候选清理（夜间也会自动跑）"
-      >
-        <Archive className="h-3 w-3" />
-        {running ? '整理中…' : '整理'}
-      </button>
-    </div>
-  );
-}
-
-function MemoryList({ status }: { status: string }) {
-  const [rows, setRows] = useState<MemRow[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [evidence, setEvidence] = useState<
-    Array<{
-      conv_key: string;
-      msg_seq: number | null;
-      quote: string;
-      paper_id?: string | null;
-      span_id?: string | null;
-      source_kind?: string | null;
-      paper_title?: string | null;
-    }>
-  >([]);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const r = await api.get(`/api/memstore?status=${encodeURIComponent(status)}&limit=200`);
-      const j = await r.json();
-      if (r.ok) setRows((j.memories as MemRow[]) ?? []);
-    } catch {
-      /* ignore */
-    } finally {
-      setLoading(false);
-    }
-  }, [status]);
-
-  useEffect(() => {
-    void load();
-    const onRefresh = () => void load();
-    window.addEventListener('clab:memstore-refreshed', onRefresh);
-    return () => window.removeEventListener('clab:memstore-refreshed', onRefresh);
-  }, [load]);
-
-  const act = async (id: string, action: 'approve' | 'reject' | 'invalidate') => {
-    await api.post(`/api/memstore/${encodeURIComponent(id)}/${action}`, {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ by: 'user' }),
-    });
-    void load();
-    window.dispatchEvent(new CustomEvent('clab:memstore-refreshed'));
+    return () => controller.abort();
+  }, [url, identity, revision]);
+  const current = result?.identity === identity ? result : undefined;
+  const loading = current?.url !== url || current.revision !== revision;
+  return {
+    data: current?.data,
+    error: loading ? undefined : current.error,
+    loading,
+    retry: () => setRevision(value => value + 1),
   };
+}
 
-  const showEvidence = async (id: string) => {
-    if (expanded === id) {
-      setExpanded(null);
-      return;
-    }
-    setExpanded(id);
-    setEvidence([]);
-    try {
-      const r = await api.get(`/api/memstore/${encodeURIComponent(id)}/evidence`);
-      const j = await r.json();
-      if (r.ok) setEvidence(j.evidence ?? []);
-    } catch {
-      /* ignore */
-    }
-  };
+function refreshMemory() {
+  window.dispatchEvent(new Event(REFRESH));
+}
 
-  if (loading) {
-    return <div className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>载入中…</div>;
-  }
-  if (rows.length === 0) {
-    return (
-      <div className="flex flex-col items-center gap-2 py-10 text-center">
-        <p className="text-body-lg" style={{ color: 'var(--td-text-color-secondary)' }}>
-          {status === 'candidate' ? '候选收件箱是空的' : status === 'active' ? '还没有已激活的记忆' : '没有记录'}
-        </p>
-        <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          点右上角「运行反思」，从会话账本提炼候选断言
-        </p>
-      </div>
-    );
-  }
-
+function SearchField({ value, onChange, label, inputRef }: {
+  value: string; onChange: (next: string) => void; label: string; inputRef?: RefObject<HTMLInputElement>;
+}) {
+  const fallbackRef = useRef<HTMLInputElement>(null);
+  const input = inputRef ?? fallbackRef;
   return (
-    <div className="flex flex-col gap-2">
-      {rows.map(m => (
-        <div key={m.id} className="rounded-lg px-3 py-2" style={{ backgroundColor: 'var(--tc-surface-chrome)' }}>
-          <div className="flex items-center gap-1.5">
-            <span
-              className="rounded px-1.5 py-0.5 text-[10px]"
-              style={{ backgroundColor: 'var(--tc-surface-content)', color: 'var(--td-text-color-secondary)' }}
-            >
-              {TYPE_LABEL[m.type] ?? m.type}
-            </span>
-            <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {m.scope}
-              {m.scope_key ? ` · ${baseName(m.scope_key) || m.scope_key}` : ''} · 置信 {m.confidence.toFixed(2)}
-            </span>
-            <span className="ml-auto text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {new Date(m.recorded_at).toLocaleDateString()}
-            </span>
-          </div>
-          <div className="mt-1 text-sm leading-relaxed" style={{ color: 'var(--td-text-color-primary)' }}>
-            {m.claim}
-          </div>
-          <div className="mt-1.5 flex items-center gap-2">
-            {status === 'candidate' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => void act(m.id, 'approve')}
-                  className="flex items-center gap-1 rounded px-2 py-0.5 text-caption"
-                  style={{ backgroundColor: 'var(--td-brand-color)', color: '#fff' }}
-                >
-                  <Check className="h-3 w-3" /> 批准
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void act(m.id, 'reject')}
-                  className="flex items-center gap-1 rounded px-2 py-0.5 text-caption"
-                  style={{ backgroundColor: 'var(--tc-surface-content)', color: 'var(--td-text-color-secondary)' }}
-                >
-                  <X className="h-3 w-3" /> 拒绝
-                </button>
-              </>
-            )}
-            {status === 'active' && (
-              <button
-                type="button"
-                onClick={() => void act(m.id, 'invalidate')}
-                className="flex items-center gap-1 rounded px-2 py-0.5 text-caption"
-                style={{ backgroundColor: 'var(--tc-surface-content)', color: 'var(--td-text-color-secondary)' }}
-                title="这条断言不再成立（保留历史，valid_to=now）"
-              >
-                <X className="h-3 w-3" /> 失效
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void showEvidence(m.id)}
-              className="text-caption"
-              style={{ color: 'var(--td-text-color-secondary)' }}
-            >
-              {expanded === m.id ? '收起证据' : '查看证据'}
-            </button>
-          </div>
-          {expanded === m.id && (
-            <div className="mt-1.5 flex flex-col gap-1">
-              {evidence.length === 0 ? (
-                <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>（无证据）</span>
-              ) : (
-                evidence.map((e, i) => (
-                  <div
-                    key={i}
-                    className="rounded px-2 py-1 text-caption"
-                    style={{ backgroundColor: 'var(--tc-surface-content)', color: 'var(--td-text-color-secondary)' }}
-                  >
-                    <span style={{ color: 'var(--td-text-color-placeholder)' }}>
-                      {e.paper_title
-                        ? `论文《${e.paper_title}》`
-                        : e.source_kind === 'paper'
-                          ? `论文 ${e.paper_id ?? ''}`
-                          : e.conv_key}
-                      {e.msg_seq != null ? ` #${e.msg_seq}` : ''}：
-                    </span>
-                    {e.quote}
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-        </div>
-      ))}
+    <div className="mem-search">
+      <Search size={16} aria-hidden="true" />
+      <input ref={input} aria-label={label} placeholder={label} value={value} onChange={e => onChange(e.target.value)} />
+      {value && <button type="button" className="mem-icon-button" aria-label={'清空' + label} onClick={() => {
+        onChange(''); input.current?.focus();
+      }}><X size={15} aria-hidden="true" /></button>}
     </div>
   );
 }
 
-function ConflictList() {
-  const [rows, setRows] = useState<ConflictRow[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const r = await api.get('/api/memstore/conflicts');
-      const j = await r.json();
-      if (r.ok) setRows((j.conflicts as ConflictRow[]) ?? []);
-    } catch {
-      /* ignore */
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const resolve = async (id: string, keep: 'a' | 'b' | 'both') => {
-    await api.post(`/api/memstore/conflicts/${encodeURIComponent(id)}/resolve`, {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ keep }),
-    });
-    void load();
-    window.dispatchEvent(new CustomEvent('clab:memstore-refreshed'));
-  };
-
-  if (loading) {
-    return <div className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>载入中…</div>;
-  }
-  if (rows.length === 0) {
-    return (
-      <div className="flex flex-col items-center gap-2 py-10 text-center">
-        <CheckCircle2 className="h-8 w-8" style={{ color: 'var(--td-text-color-placeholder)' }} />
-        <p className="text-body-lg" style={{ color: 'var(--td-text-color-secondary)' }}>
-          没有待裁决的冲突
-        </p>
-        <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          新断言与旧记忆矛盾时会出现在这里
-        </p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex flex-col gap-3">
-      {rows.map(c => (
-        <div key={c.id} className="rounded-lg p-3" style={{ backgroundColor: 'var(--tc-surface-chrome)' }}>
-          <div className="mb-2 flex items-center gap-1.5">
-            <AlertTriangle className="h-3.5 w-3.5" style={{ color: 'var(--td-color-warning, #e6a23c)' }} />
-            <span className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-              两条断言互相矛盾 —— 选择保留哪一条
-            </span>
-          </div>
-          <div className="flex flex-col gap-2">
-            <button
-              type="button"
-              onClick={() => void resolve(c.id, 'a')}
-              className="rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{ backgroundColor: 'var(--tc-surface-content)' }}
-            >
-              <div className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>A（较早）</div>
-              <div className="text-sm" style={{ color: 'var(--td-text-color-primary)' }}>{c.a?.claim ?? '（缺失）'}</div>
-            </button>
-            <button
-              type="button"
-              onClick={() => void resolve(c.id, 'b')}
-              className="rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{ backgroundColor: 'var(--tc-surface-content)' }}
-            >
-              <div className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>B（较新）</div>
-              <div className="text-sm" style={{ color: 'var(--td-text-color-primary)' }}>{c.b?.claim ?? '（缺失）'}</div>
-            </button>
-          </div>
-          <div className="mt-2">
-            <button
-              type="button"
-              onClick={() => void resolve(c.id, 'both')}
-              className="text-caption"
-              style={{ color: 'var(--td-text-color-secondary)' }}
-            >
-              两者都成立（作用域不同）→ 都保留
-            </button>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
+function Loading({ label = '正在读取记忆' }: { label?: string }) {
+  return <div className="mem-skeleton" role="status" aria-label={label}><span /><span /><span /></div>;
 }
 
-function ChatmemView({ payload }: { payload: ChatmemPayload | null }) {
-  if (!payload) {
-    return <div className="py-6 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>（空）</div>;
-  }
-  const memories = (payload.approved_memories ?? []).map(m => m.title || m.text || m.memory || '').filter(Boolean);
-  const gotchas = (payload.priority_gotchas ?? [])
-    .map(g => (typeof g === 'string' ? g : g.text || g.title || ''))
-    .filter(Boolean);
-  const history = payload.relevant_history ?? [];
-  const counts = payload.repo_diagnostics?.conversation_counts_by_agent ?? [];
+function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return <div className="mem-error" role="alert"><CircleAlert size={16} aria-hidden="true" />
+    <span>{message}</span><button className="mem-link" type="button" onClick={onRetry}>重试</button></div>;
+}
+
+function ProjectLink({ directory, active, showPath, onSelect }: {
+  directory: string; active: boolean; showPath?: boolean; onSelect: (key: string) => void;
+}) {
+  return <button type="button" aria-current={active ? 'page' : undefined} className="mem-nav-row mem-project-link"
+    onClick={() => onSelect('proj:' + directory)} title={directory}>
+    <Folder size={17} aria-hidden="true" />
+    <span><strong>{baseName(directory)}</strong>{showPath && <small>{directory}</small>}</span>
+  </button>;
+}
+
+function ProjectPicker({ directories, activeProject, onSelect, onClose }: {
+  directories: string[]; activeProject: string | undefined; onSelect: (key: string) => void; onClose: () => void;
+}) {
+  const [search, setSearch] = useState('');
+  const searchInput = useRef<HTMLInputElement>(null);
+  const query = search.trim().toLowerCase().replace(/\\/g, '/');
+  const matching = directories.filter(directory => directory.toLowerCase().replace(/\\/g, '/').includes(query));
+  return <FeatureDialog title="查找项目" width={480} onClose={onClose} onOpened={() => searchInput.current?.focus()}>
+    <div className="mem-project-picker">
+      <SearchField value={search} onChange={setSearch} label="搜索项目名或路径" inputRef={searchInput} />
+      <div className="mem-project-results">
+        {matching.length ? matching.map(directory => <ProjectLink key={directory} directory={directory}
+          active={directory === activeProject} onSelect={onSelect} showPath />)
+          : <p className="mem-nav-empty" role="status">没有匹配的项目</p>}
+      </div>
+    </div>
+  </FeatureDialog>;
+}
+
+export function MemoryListPanel({
+  selectedKey, onSelect, compact = false,
+}: { selectedKey: string | null; onSelect: (key: string) => void; compact?: boolean }) {
+  const summary = useMemoryData<{ byStatus?: Record<string, number> }>('/api/memstore/summary', true);
+  const projects = useMemoryData<{ projects?: Array<{ project_dir: string }> }>('/api/library/stats', true);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const directories = (projects.data?.projects ?? []).map(project => project.project_dir);
+  const activeProject = selectedKey?.startsWith('proj:') ? selectedKey.slice(5) : undefined;
+  const firstProjects = directories.slice(0, PROJECT_SHORTCUT_LIMIT);
+  const shortcuts = activeProject && !firstProjects.includes(activeProject)
+    ? [activeProject, ...firstProjects.slice(0, PROJECT_SHORTCUT_LIMIT - 1)]
+    : firstProjects;
+  const hasMoreProjects = directories.some(directory => !shortcuts.includes(directory));
+  const pending = summary.data?.byStatus?.candidate ?? 0;
+
   return (
-    <div className="flex flex-col gap-4">
-      {counts.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {counts.map(c => (
-            <span
-              key={c.source_agent}
-              className="rounded-full px-2 py-0.5 text-caption"
-              style={{ backgroundColor: 'var(--tc-surface-chrome)', color: 'var(--td-text-color-secondary)' }}
-            >
-              {c.source_agent} · {c.conversation_count}
-            </span>
+    <nav className={'mem-nav' + (compact ? ' mem-nav--compact' : '')} aria-label="记忆导航" data-memory-panel>
+      <div className="mem-nav-scroll">
+        <div className="mem-nav-group">
+          {COLLECTIONS.map(({ key, label, icon: Icon }) => (
+            <button key={key} type="button" aria-current={selectedKey === key ? 'page' : undefined}
+              className="mem-nav-row" onClick={() => onSelect(key)}>
+              <Icon size={17} aria-hidden="true" /><span>{label}</span>
+              {key === 'govern:candidate' && pending > 0 && <small className="mem-count">{pending}</small>}
+            </button>
+          ))}
+          {summary.error && <ErrorState message="待确认数量读取失败" onRetry={summary.retry} />}
+        </div>
+        <div className="mem-nav-group">
+          <h3>记忆来源</h3>
+          {DOCUMENTS.map(({ key, label, icon: Icon }) => (
+            <button key={key} type="button" aria-current={selectedKey === key ? 'page' : undefined}
+              className="mem-nav-row" onClick={() => onSelect(key)}>
+              <Icon size={17} aria-hidden="true" /><span>{label}</span>
+            </button>
           ))}
         </div>
-      )}
-      {memories.length > 0 && (
-        <Section title="已确认记忆">
-          <ul className="list-disc pl-5">
-            {memories.map((m, i) => (
-              <li key={i} className="text-sm leading-relaxed" style={{ color: 'var(--td-text-color-primary)' }}>
-                {m}
-              </li>
-            ))}
-          </ul>
-        </Section>
-      )}
-      {gotchas.length > 0 && (
-        <Section title="注意事项">
-          <ul className="list-disc pl-5">
-            {gotchas.map((g, i) => (
-              <li key={i} className="text-sm leading-relaxed" style={{ color: 'var(--td-text-color-primary)' }}>
-                {g}
-              </li>
-            ))}
-          </ul>
-        </Section>
-      )}
-      {payload.recent_handoff?.summary && (
-        <Section title="最近交接">
-          <pre className="whitespace-pre-wrap break-words text-sm leading-relaxed" style={{ color: 'var(--td-text-color-primary)' }}>
-            {payload.recent_handoff.summary}
-          </pre>
-        </Section>
-      )}
-      <Section title={`相关历史会话（${history.length}）`}>
-        {history.length === 0 ? (
-          <div className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            暂无
-          </div>
+        <div className="mem-nav-group" data-memory-projects>
+          <h3>项目</h3>
+          {projects.error ? <ErrorState message="项目列表读取失败" onRetry={projects.retry} />
+            : projects.loading && !projects.data ? <Loading label="正在读取项目" />
+            : !shortcuts.length ? <p className="mem-nav-empty">暂无项目记忆</p>
+            : shortcuts.map(directory => <ProjectLink key={directory} directory={directory}
+              active={directory === activeProject} onSelect={onSelect} />)}
+          {hasMoreProjects && <button type="button" className="mem-nav-row mem-more-projects" aria-haspopup="dialog"
+            onClick={() => setPickerOpen(true)}><Search size={17} aria-hidden="true" />查找项目</button>}
+        </div>
+      </div>
+      {pickerOpen && <ProjectPicker directories={directories} activeProject={activeProject} onClose={() => setPickerOpen(false)}
+        onSelect={key => { setPickerOpen(false); onSelect(key); }} />}
+    </nav>
+  );
+}
+
+interface MemoryDetailProps {
+  selection: string;
+  onBack?: () => void;
+  onSelect: (key: string) => void;
+  onOpenConversation: (key: string) => void;
+  onOpenProjectHistory: (project: string) => void;
+}
+
+export function MemoryDetail({ selection, onBack, onSelect, onOpenConversation, onOpenProjectHistory }: MemoryDetailProps) {
+  const project = selection.startsWith('proj:') ? selection.slice(5) : null;
+  const assistantOnly = selection === 'govern:assistant';
+  const item = [...COLLECTIONS, ...DOCUMENTS].find(entry => entry.key === selection);
+  const title = project ? baseName(project) : item?.label ?? '记忆';
+  const desc = project || ({
+    [DEFAULT_MEMORY_VIEW]: '查找已保存的偏好、事实和项目决定。',
+    'govern:assistant': '在桌面或微信对私人助理说「记住…」，保存的内容会出现在这里。',
+    'govern:candidate': '查看对话来源，再决定哪些内容值得记住。',
+    'govern:conflicts': '比较不一致的记忆，确认以后保留哪一条。',
+    core: '跨会话使用的事实与工作约定。',
+    user: '你希望 Clab 了解的背景和偏好。',
+    local: '查看各 Agent 已保存在本机的记忆文件。',
+  } as Record<string, string>)[selection];
+  const [drafts, setDrafts] = useState<Partial<Record<'core' | 'user', string>>>({});
+  const setDraft = (type: 'core' | 'user', text?: string) => setDrafts(current => ({ ...current, [type]: text }));
+
+  return (
+    <div className="mem-detail" data-memory-detail key={selection}>
+      <div className="mem-page">
+        {onBack && <button className="mem-back" type="button" onClick={onBack}><ArrowLeft size={16} aria-hidden="true" />记忆</button>}
+        <header className="mem-page-header">
+          <div className="mem-page-heading"><h1>{title}</h1><p title={project || undefined}>{desc}</p></div>
+          {!assistantOnly && (selection.startsWith('govern:') || project) && <CollectionActions project={project ?? undefined} />}
+        </header>
+        {selection === 'govern:conflicts' ? <ConflictList onOpenConversation={onOpenConversation} />
+          : assistantOnly || selection === 'govern:active' || selection === 'govern:candidate' ? (
+            <MemoryList status={selection === 'govern:candidate' ? 'candidate' : 'active'} assistantOnly={assistantOnly}
+              onOpenConversation={onOpenConversation} onOpenReview={assistantOnly ? undefined : () => onSelect('govern:candidate')} />
+          ) : project ? (
+            <ProjectMemory project={project} onOpenConversation={onOpenConversation} onOpenProjectHistory={onOpenProjectHistory} />
+          ) : selection === 'local' ? <LocalMemory />
+          : selection === 'core' || selection === 'user' ? (
+            <OwnMemory kind={selection} draft={drafts[selection]} onDraft={text => setDraft(selection, text)} />
+          ) : null}
+      </div>
+    </div>
+  );
+}
+
+
+type Feedback = { text: string; error?: boolean };
+
+function Status({ feedback }: { feedback?: Feedback }) {
+  return feedback && <p className={'mem-feedback' + (feedback.error ? ' mem-feedback--error' : '')}
+    role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>;
+}
+
+function CollectionActions({ project }: { project?: string }) {
+  const [running, setRunning] = useState<'reflect' | 'consolidate'>();
+  const [feedback, setFeedback] = useState<Feedback>();
+  const [confirm, setConfirm] = useState(false);
+  const run = async (action: 'reflect' | 'consolidate') => {
+    if (running) return;
+    setRunning(action);
+    setFeedback(undefined);
+    try {
+      const { summary = {} } = await readJson<{ summary?: Record<string, number> }>(
+        api.post('/api/memstore/' + action, project && action === 'reflect' ? jsonBody({ project }) : undefined),
+        action === 'reflect' ? '提取失败，请重试。' : '整理失败，请重试。',
+      );
+      setFeedback({ text: action === 'reflect'
+        ? '新增 ' + (summary.candidates ?? 0) + ' 条待确认记忆，发现 ' + (summary.conflicts ?? 0) + ' 项冲突'
+        : '处理了 ' + (summary.expiredHandoffs ?? 0) + ' 条过期交接和 ' + (summary.dedupedCandidates ?? 0) + ' 条重复候选' });
+      setConfirm(false);
+      refreshMemory();
+    } catch (error) {
+      setFeedback({ text: (error as Error).message, error: true });
+    } finally { setRunning(undefined); }
+  };
+  return (
+    <div className="mem-page-tools">
+      <div className="mem-actions">
+        <button className="tc-btn-secondary" type="button" disabled={Boolean(running)} onClick={() => void run('reflect')}>
+          <ArrowDownToLine size={16} aria-hidden="true" />{running === 'reflect' ? '正在提取…' : '从对话提取'}
+        </button>
+        {!project && <button className="mem-text-button" type="button" aria-expanded={confirm}
+          disabled={Boolean(running)} onClick={() => setConfirm(value => !value)}>整理</button>}
+      </div>
+      {confirm && <div className="mem-inline-panel">
+        <p>整理会处理过期的交接和重复的待确认记忆。</p>
+        <button className="tc-btn-secondary" type="button" disabled={Boolean(running)}
+          onClick={() => void run('consolidate')}>{running === 'consolidate' ? '正在整理…' : '确认整理'}</button>
+      </div>}
+      <Status feedback={feedback} />
+    </div>
+  );
+}
+
+function useReviewActions() {
+  const lock = useRef(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<Feedback>();
+  const commit = async (id: string, url: string, body: object, done: string, onSuccess: () => void) => {
+    if (lock.current) return;
+    lock.current = true;
+    setBusy(id);
+    setFeedback(undefined);
+    try {
+      await readJson(api.post(url, jsonBody(body)), '操作失败，请重试。');
+      onSuccess();
+      setFeedback({ text: done });
+      refreshMemory();
+    } catch (error) {
+      setFeedback({ text: (error as Error).message, error: true });
+    } finally {
+      lock.current = false;
+      setBusy(null);
+    }
+  };
+  return { busy, feedback, commit };
+}
+
+function Meta({ memory }: { memory: MemRow }) {
+  const date = new Date(memory.recorded_at);
+  return (
+    <span className="mem-meta">
+      <span>{TYPES[memory.type] ?? memory.type}</span>
+      <span title={memory.scope_key ?? undefined}>
+        {memory.scope === 'session' && memory.scope_key === ASSISTANT_SESSION_ID ? '助理私有' : SCOPES[memory.scope] ?? memory.scope}
+        {memory.scope_key && memory.scope === 'project' ? ' · ' + baseName(memory.scope_key) : ''}
+      </span>
+      {Number.isFinite(date.getTime()) && <time dateTime={date.toISOString()}>{date.toLocaleDateString()}</time>}
+    </span>
+  );
+}
+
+function MemoryList({ status, project, assistantOnly = false, onOpenConversation, onOpenReview }: {
+  status: 'candidate' | 'active'; project?: string; assistantOnly?: boolean;
+  onOpenConversation: (key: string) => void; onOpenReview?: () => void;
+}) {
+  const [query, setQuery] = useState('');
+  const [submitted, setSubmitted] = useState('');
+  const [type, setType] = useState('');
+  const [visible, setVisible] = useState(40);
+  const [expanded, setExpanded] = useState<string>();
+  const [confirm, setConfirm] = useState<string>();
+  const [edit, setEdit] = useState<{ id: string; claim: string }>();
+  const [removed, setRemoved] = useState<string[]>([]);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const detailId = useId();
+  const review = useReviewActions();
+  useEffect(() => {
+    const timeout = setTimeout(() => setSubmitted(query.trim()), 220);
+    return () => clearTimeout(timeout);
+  }, [query]);
+
+  const params = new URLSearchParams({ status });
+  if (assistantOnly) { params.set('scope', 'session'); params.set('scopeKey', ASSISTANT_SESSION_ID); }
+  else if (project) { params.set('scope', 'project'); params.set('scopeKey', project); }
+  if (type) params.set('type', type);
+  if (submitted) params.set('q', submitted);
+  const filterIdentity = params.toString();
+  params.set('limit', String(visible + 1));
+  const result = useMemoryData<{ memories?: MemRow[] }>('/api/memstore?' + params, true, filterIdentity);
+  const allRows = (result.data?.memories ?? []).filter(row => !removed.includes(row.id));
+  const rows = allRows.slice(0, visible);
+  const pendingQuery = submitted !== query.trim();
+  const filtered = Boolean(submitted || type);
+  const candidate = status === 'candidate';
+  const clearSelection = () => { setVisible(40); setExpanded(undefined); setConfirm(undefined); setEdit(undefined); };
+  const reset = () => { setQuery(''); setSubmitted(''); setType(''); clearSelection(); };
+
+  const act = (id: string, action: 'approve' | 'reject' | 'invalidate') => void review.commit(
+    id, '/api/memstore/' + encodeURIComponent(id) + '/' + action, { by: 'user' },
+    action === 'approve' ? '已保存到记忆' : action === 'reject' ? '已忽略这条建议' : '已停止使用这条记忆',
+    () => {
+      setRemoved(ids => [...ids, id]);
+      setExpanded(undefined);
+      setConfirm(undefined);
+      heading.current?.focus({ preventScroll: true });
+    },
+  );
+  const saveEdit = (id: string, claim: string) => void review.commit(
+    id, '/api/memstore/' + encodeURIComponent(id) + '/supersede', { claim }, '已更新记忆',
+    () => {
+      setEdit(undefined);
+      setExpanded(undefined);
+    },
+  );
+
+  return (
+    <section aria-label={candidate ? '待确认记忆' : '已保存记忆'} className="mem-collection">
+      <div className="mem-toolbar">
+        <SearchField value={query} label="搜索记忆内容" onChange={value => { setQuery(value); clearSelection(); }} />
+        <EnumSelect label="记忆类型" size="compact" value={type} onChange={value => { setType(value); clearSelection(); }}
+          options={[{ value: '', label: '全部类型', Icon: ListFilter },
+            ...Object.entries(TYPES).map(([value, label]) => ({ value, label, Icon: ListFilter }))]} />
+      </div>
+      <h2 ref={heading} className="sr-only" tabIndex={-1}>{candidate ? '待确认列表' : '已保存列表'}</h2>
+      <Status feedback={review.feedback} />
+      {!pendingQuery && result.error && <ErrorState message={result.error} onRetry={result.retry} />}
+      {pendingQuery || (!result.data && !result.error) ? <Loading /> : !result.data ? null
+        : !rows.length ? (
+          <EmptyState compact icon={filtered ? Search : candidate ? ClipboardCheck : BookmarkCheck}
+            title={filtered ? '没有找到匹配的记忆' : candidate ? '没有待确认的记忆' : '还没有已保存的记忆'}
+            description={filtered ? '试试简短的关键词，或取消类型筛选。'
+              : assistantOnly ? '请在助理会话里说「记住」和要保存的内容。'
+                : candidate ? '从对话提取的建议会出现在这里。' : '在待确认列表保存一条建议，它就会出现在这里。'}
+            action={filtered ? '清除筛选' : !candidate && onOpenReview ? '查看待确认' : undefined}
+            onAction={filtered ? reset : onOpenReview} />
         ) : (
-          <div className="flex flex-col gap-2">
-            {history.map((h, i) => (
-              <div key={i} className="rounded-lg px-3 py-2" style={{ backgroundColor: 'var(--tc-surface-chrome)' }}>
-                <div className="flex items-center gap-2 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                  <span>{h.source_agent ?? 'agent'}</span>
-                  {h.updated_at && <span>{String(h.updated_at).slice(0, 10)}</span>}
-                </div>
-                <div className="mt-0.5 text-sm font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-                  {h.title || '（无标题）'}
-                </div>
-                {(h.summary || h.snippet) && (
-                  <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                    {h.summary || h.snippet}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
+          <>
+            <div className="mem-rows" aria-busy={result.loading}>
+              {rows.map(memory => {
+                const opened = expanded === memory.id;
+                const canEdit = !candidate && memory.scope === 'session' && memory.scope_key === ASSISTANT_SESSION_ID;
+                const pendingEdit = edit?.id === memory.id ? edit : undefined;
+                return (
+                  <article className="mem-record" key={memory.id} data-open={opened}>
+                    <button type="button" className="mem-record-toggle" aria-expanded={opened}
+                      aria-controls={opened ? detailId : undefined}
+                      onClick={() => { setExpanded(opened ? undefined : memory.id); setConfirm(undefined); setEdit(undefined); }}>
+                      <span className="mem-record-main"><span className="mem-claim">{memory.claim}</span><Meta memory={memory} /></span>
+                      <span className="mem-record-affordance">{opened ? '收起' : candidate ? '查看并确认' : '查看来源'}
+                        <ChevronRight size={16} aria-hidden="true" /></span>
+                    </button>
+                    {opened && (
+                      <div className="mem-record-detail" id={detailId}>
+                        <Evidence key={memory.id} id={memory.id} onOpenConversation={onOpenConversation} />
+                        {pendingEdit ? <form className="mem-record-edit" onSubmit={event => {
+                          event.preventDefault();
+                          if (pendingEdit.claim.trim() && pendingEdit.claim.trim() !== memory.claim) saveEdit(memory.id, pendingEdit.claim.trim());
+                        }}>
+                          <textarea autoFocus rows={3} maxLength={ASSISTANT_MEMORY_LIMIT}
+                            aria-label="记忆内容" className="tc-input w-full px-3 py-2 text-body"
+                            value={pendingEdit.claim} disabled={Boolean(review.busy)}
+                            onChange={event => setEdit({ id: memory.id, claim: event.target.value })} />
+                          <div className="mem-actions">
+                            <button className="tc-btn-brand" type="submit" disabled={Boolean(review.busy) || !pendingEdit.claim.trim() || pendingEdit.claim.trim() === memory.claim}>保存修改</button>
+                            <button className="mem-text-button" type="button" disabled={Boolean(review.busy)} onClick={() => setEdit(undefined)}>取消</button>
+                          </div>
+                        </form> : <div className="mem-actions">
+                          {candidate ? (
+                            <>
+                              <button className="tc-btn-brand" type="button" disabled={Boolean(review.busy)}
+                                onClick={() => act(memory.id, 'approve')}>保存到记忆</button>
+                              <button className="mem-text-button" type="button" disabled={Boolean(review.busy)}
+                                onClick={() => act(memory.id, 'reject')}>忽略这条</button>
+                            </>
+                          ) : confirm === memory.id ? (
+                            <>
+                              <span className="mem-note">这条记忆将停止用于后续会话。</span>
+                              <button className="tc-btn-secondary" type="button" disabled={Boolean(review.busy)}
+                                onClick={() => act(memory.id, 'invalidate')}>确认停止使用</button>
+                              <button className="mem-text-button" type="button" disabled={Boolean(review.busy)} onClick={() => setConfirm(undefined)}>取消</button>
+                            </>
+                          ) : <>
+                            {canEdit && <button className="mem-text-button" type="button" disabled={Boolean(review.busy)}
+                              onClick={() => setEdit({ id: memory.id, claim: memory.claim })}>修改</button>}
+                            <button className="mem-text-button" type="button" disabled={Boolean(review.busy)} onClick={() => setConfirm(memory.id)}>停止使用</button>
+                          </>}
+                          {review.busy === memory.id && <span className="mem-note" role="status">正在保存…</span>}
+                        </div>}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+            {allRows.length > visible && visible < 500 &&
+              <button type="button" className="tc-btn-secondary mem-more" disabled={result.loading}
+                onClick={() => setVisible(count => Math.min(count + 40, 500))}>加载更多</button>}
+          </>
         )}
+    </section>
+  );
+}
+
+function Evidence({ id, onOpenConversation }: { id: string; onOpenConversation: (key: string) => void }) {
+  const result = useMemoryData<{ evidence?: EvidenceRow[] }>('/api/memstore/' + encodeURIComponent(id) + '/evidence');
+  const rows = result.data?.evidence ?? [];
+  return (
+    <div className="mem-evidence">
+      <h3>来源</h3>
+      {result.error ? <ErrorState message={result.error} onRetry={result.retry} /> : !result.data ? <Loading label="正在读取来源" />
+        : !rows.length ? <p className="mem-note">这条记忆没有可查看的来源。</p>
+        : rows.map((e, index) => {
+          const canOpen = Boolean(e.conv_key && !e.conv_key.startsWith('manual:') &&
+            (!e.source_kind || e.source_kind === 'conversation'));
+          const label = e.conv_key.startsWith('manual:assistant-memory-edit') ? '手动修改' : e.source_kind === 'import' ? '导入记录' : e.paper_title
+            || (e.source_kind === 'paper' ? '论文' + (e.paper_id ? ' · ' + e.paper_id : '') : '会话摘录');
+          return (
+            <figure key={index}>
+              <figcaption>{label}{e.msg_seq != null ? ' · 第 ' + e.msg_seq + ' 条消息' : ''}</figcaption>
+              {e.quote && <blockquote>{e.quote}</blockquote>}
+              {canOpen && <button className="mem-link" type="button" onClick={() => onOpenConversation(e.conv_key)}>
+                打开原会话 <ArrowUpRight size={14} aria-hidden="true" />
+              </button>}
+            </figure>
+          );
+        })}
+    </div>
+  );
+}
+
+
+function ConflictList({ onOpenConversation }: { onOpenConversation: (key: string) => void }) {
+  const result = useMemoryData<{ conflicts?: ConflictRow[] }>('/api/memstore/conflicts', true);
+  const [removed, setRemoved] = useState<string[]>([]);
+  const review = useReviewActions();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const rows = (result.data?.conflicts ?? []).filter(row => !removed.includes(row.id));
+  return (
+    <section className="mem-collection flex flex-1 flex-col" aria-label="冲突列表">
+      <h2 ref={heading} className="sr-only" tabIndex={-1}>冲突列表</h2>
+      <Status feedback={review.feedback} />
+      {result.error ? <ErrorState message={result.error} onRetry={result.retry} /> : !result.data ? <Loading />
+        : !rows.length ? <DetailEmptyState message="没有待处理的冲突" description="发现相互矛盾的记忆时，可以在这里比较和处理。" />
+        : rows.map(row => <ConflictCard key={row.id} row={row} busy={review.busy !== null} onOpenConversation={onOpenConversation}
+          onResolve={choice => void review.commit(
+            row.id, '/api/memstore/conflicts/' + encodeURIComponent(row.id) + '/resolve', { keep: choice }, '已处理这项冲突',
+            () => { setRemoved(ids => [...ids, row.id]); heading.current?.focus({ preventScroll: true }); },
+          )} />)}
+    </section>
+  );
+}
+
+function ConflictCard({ row, busy, onResolve, onOpenConversation }: {
+  row: ConflictRow; busy: boolean; onResolve: (choice: 'a' | 'b' | 'both') => void; onOpenConversation: (key: string) => void;
+}) {
+  const [choice, setChoice] = useState<'a' | 'b' | 'both'>();
+  const [source, setSource] = useState<string>();
+  const group = useId();
+  const earlier = row.a && row.b && row.b.recorded_at < row.a.recorded_at ? 'b' : 'a';
+  const newer = earlier === 'a' ? 'b' : 'a';
+  return (
+    <form className="mem-conflict" onSubmit={e => { e.preventDefault(); if (choice && !busy) onResolve(choice); }}>
+      <fieldset disabled={busy}>
+        <legend className="sr-only">选择要保留的记忆</legend>
+        <div className="mem-compare">
+          {([earlier, newer] as const).map(side => {
+            const memory = row[side];
+            return (
+              <div className="mem-compare-option" key={side}>
+                <label>
+                  <span className="mem-compare-caption"><input type="radio" name={group} checked={choice === side} disabled={!memory}
+                    onChange={() => setChoice(side)} />{side === earlier ? '保留较早的记忆' : '保留较新的记忆'}</span>
+                  <span className="mem-claim">{memory?.claim || '记忆内容不可用'}</span>
+                  {memory && <Meta memory={memory} />}
+                </label>
+                {memory && <button type="button" className="mem-link" aria-expanded={source === memory.id}
+                  onClick={() => setSource(source === memory.id ? undefined : memory.id)}>
+                  {source === memory.id ? '收起来源' : '查看来源'}</button>}
+                {memory && source === memory.id && <Evidence id={memory.id} onOpenConversation={onOpenConversation} />}
+              </div>
+            );
+          })}
+        </div>
+        <div className="mem-conflict-footer">
+          <label><input type="radio" name={group} checked={choice === 'both'} disabled={!row.a || !row.b}
+            onChange={() => setChoice('both')} />两条都保留</label>
+          <button className="tc-btn-brand" type="submit" disabled={!choice || busy}>{busy ? '正在保存…' : '确认处理'}</button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}
+
+function OwnMemory({ kind, draft, onDraft }: { kind: 'core' | 'user'; draft?: string; onDraft: (text?: string) => void }) {
+  const source = useMemoryData<Partial<Record<'core' | 'user', string>>>('/api/memory', true);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState<string>();
+  const [feedback, setFeedback] = useState<Feedback>();
+  const editing = draft !== undefined;
+  const text = (source.loading ? saved ?? source.data?.[kind] : source.data?.[kind] ?? saved) ?? '';
+  const name = kind === 'core' ? '全局记忆' : '用户档案';
+
+  const save = async () => {
+    if (!editing || saving) return;
+    setSaving(true);
+    setFeedback(undefined);
+    try {
+      const result = await readJson<{ core?: { overBudget?: boolean }; user?: { overBudget?: boolean } }>(
+        api.put('/api/memory', jsonBody({ [kind]: draft })), '保存失败，请重试。',
+      );
+      setSaved(draft);
+      onDraft(undefined);
+      setFeedback({ text: result[kind]?.overBudget ? '已保存。内容较长，使用时可能只读取前面的部分。' : '已保存' });
+      refreshMemory();
+    } catch (error) {
+      setFeedback({ text: (error as Error).message, error: true });
+    } finally { setSaving(false); }
+  };
+
+  if (source.error && !editing && saved === undefined) return <ErrorState message={source.error} onRetry={source.retry} />;
+  if (!source.data && !editing && saved === undefined) return <Loading />;
+
+  return (
+    <section className="mem-document">
+      {editing ? (
+        <form onSubmit={e => { e.preventDefault(); void save(); }}>
+          <textarea autoFocus aria-label={name} value={draft} disabled={saving} onChange={e => onDraft(e.target.value)} />
+          <div className="mem-actions">
+            <button className="tc-btn-brand" type="submit" disabled={saving || draft === text}>{saving ? '正在保存…' : '保存'}</button>
+            <button className="mem-text-button" type="button" disabled={saving} onClick={() => { onDraft(undefined); setFeedback(undefined); }}>取消</button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <button className="tc-btn-secondary" type="button" onClick={() => { onDraft(text); setFeedback(undefined); }}>
+            {text.trim() ? '编辑' : '添加内容'}
+          </button>
+          {text.trim() ? <pre>{text}</pre> : <p className="mem-note">这里还没有内容。</p>}
+        </>
+      )}
+      <Status feedback={feedback} />
+    </section>
+  );
+}
+
+function LocalMemory() {
+  const result = useMemoryData<{ documents?: LocalDocument[] }>('/api/memory/local-agents');
+  const [query, setQuery] = useState('');
+  if (result.error) return <ErrorState message={result.error} onRetry={result.retry} />;
+  if (!result.data) return <Loading />;
+  const documents = result.data.documents ?? [];
+  const matching = documents.filter(doc => (doc.source + ' ' + doc.name).toLowerCase().includes(query.trim().toLowerCase()));
+  if (!documents.length) return <DetailEmptyState message="暂无本机记忆" description="Agent 在本机保存的记忆文件会出现在这里。" />;
+  return (
+    <section>
+      {documents.length > 3 && <div className="mem-toolbar"><SearchField value={query} onChange={setQuery} label="查找 Agent 或文件" /></div>}
+      {matching.length ? <LocalMemoryDocuments documents={matching} />
+        : <EmptyState compact icon={Search} title="没有匹配的文件" action="清除搜索" onAction={() => setQuery('')} />}
+    </section>
+  );
+}
+
+function LocalMemoryDocuments({ documents, openSingle = true }: { documents: LocalDocument[]; openSingle?: boolean }) {
+  return (
+    <div className="mem-files">
+      {documents.map((doc, index) => (
+        <details key={doc.source + ':' + doc.name + ':' + index} open={openSingle && documents.length === 1 ? true : undefined}>
+          <summary><FileText size={17} aria-hidden="true" /><span>{doc.name}<small>{doc.source}</small></span><ChevronRight size={16} aria-hidden="true" /></summary>
+          <pre>{doc.text}</pre>
+        </details>
+      ))}
+    </div>
+  );
+}
+
+function ProjectReferences({ project }: { project: string }) {
+  const result = useMemoryData<{ documents: LocalDocument[]; recent_handoff: { summary: string } | null }>(
+    '/api/memory/project/references?cwd=' + encodeURIComponent(project), true,
+  );
+  if (result.error) return <ErrorState message={result.error} onRetry={result.retry} />;
+  if (!result.data) return <Loading />;
+  const { documents, recent_handoff } = result.data;
+  if (!documents.length && !recent_handoff) return <p className="mem-note">暂无项目资料或交接。</p>;
+  return <>
+    {recent_handoff && <div className="mem-files"><details>
+      <summary><FileText size={17} aria-hidden="true" /><span>最近交接</span><ChevronRight size={16} aria-hidden="true" /></summary>
+      <pre>{recent_handoff.summary}</pre>
+    </details></div>}
+    {!!documents.length && <LocalMemoryDocuments documents={documents} openSingle={false} />}
+  </>;
+}
+
+function ProjectMemory({ project, onOpenConversation, onOpenProjectHistory }: {
+  project: string; onOpenConversation: (key: string) => void; onOpenProjectHistory: (project: string) => void;
+}) {
+  const result = useMemoryData<{ payload: ProjectPayload | null }>(
+    '/api/memory/project?cwd=' + encodeURIComponent(project), true,
+  );
+  const [review, setReview] = useState(false);
+  const [showReferences, setShowReferences] = useState(false);
+  if (result.error) return <ErrorState message={result.error} onRetry={result.retry} />;
+  if (!result.data) return <Loading />;
+  const payload = result.data.payload;
+  const memories = payload?.approved_memories ?? [];
+  const pendingCount = payload?.pending_count ?? 0;
+  return (
+    <div className="mem-project">
+      <Section title="已确认记忆">
+        {memories.length ? <ul>{memories.map(({ title, text }, index) => (
+          <li key={index}>{title && title !== text ? `${title} · ${text}` : text}</li>
+        ))}</ul> : <p className="mem-note">这个项目还没有已确认的记忆。</p>}
+      </Section>
+      {(pendingCount > 0 || review) && (
+        <Section title="待确认的项目记忆" action={
+          <button className="mem-link" type="button" aria-expanded={review} onClick={() => setReview(value => !value)}>
+            {review ? '收起' : '查看 ' + pendingCount + ' 条'}</button>
+        }>
+          {review && <MemoryList status="candidate" project={project} onOpenConversation={onOpenConversation} />}
+        </Section>
+      )}
+      <Section title="项目资料" action={<div className="flex items-center gap-3">
+        <button className="mem-link" type="button" onClick={() => onOpenProjectHistory(project)}>
+          全部会话 <ArrowUpRight size={15} aria-hidden="true" />
+        </button>
+        <button className="mem-link" type="button" aria-expanded={showReferences} onClick={() => setShowReferences(value => !value)}>
+          {showReferences ? '收起资料' : '展开资料'}
+        </button>
+      </div>}>
+        {showReferences && <ProjectReferences project={project} />}
       </Section>
     </div>
   );
 }
 
-function OwnView({ selection, own }: { selection: string; own: OwnMemory | null }) {
-  if (!own) return null;
-  if (selection === 'skills') {
-    const skills = own.skills ?? [];
-    if (skills.length === 0) {
-      return <div className="py-6 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>还没有技能</div>;
-    }
-    return (
-      <div className="flex flex-col gap-2">
-        {skills.map(s => (
-          <div key={s.name} className="rounded-lg px-3 py-2" style={{ backgroundColor: 'var(--tc-surface-chrome)' }}>
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-                {s.title || s.name}
-              </span>
-              {s.tokens ? (
-                <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                  ~{s.tokens} tokens
-                </span>
-              ) : null}
-            </div>
-            <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-              {s.name}
-            </div>
-          </div>
-        ))}
-      </div>
-    );
-  }
-  const text = selection === 'core' ? own.core : own.user;
+function Section({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
   return (
-    <pre className="whitespace-pre-wrap break-words text-sm leading-relaxed" style={{ color: 'var(--td-text-color-primary)' }}>
-      {text && text.trim() ? text : '（空）'}
-    </pre>
-  );
-}
-
-function Section({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <div>
-      <div className="mb-1.5 text-caption font-medium uppercase tracking-wide" style={{ color: 'var(--td-text-color-placeholder)' }}>
-        {title}
-      </div>
+    <section className="mem-section">
+      <div className="mem-section-heading"><h2>{title}</h2>{action}</div>
       {children}
-    </div>
+    </section>
   );
 }

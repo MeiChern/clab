@@ -1,7 +1,6 @@
-/* ── 设置页：行文法 + 枚举型选项的自绘下拉 ─────────────────────────────
+/* ── 设置面板：行布局、展开项与枚举菜单 ─────────────────────────────
  *
- * 只服务设置页（不含导航栏 / index.css 的公共样式），独立成文件，避免和
- * 并行改动抢同一段样式。
+ * 设置页、群聊和工具面板共用交互样式，聊天正文和导航单独布局。
  *
  * ## 行文法来自参考图实测
  *
@@ -111,6 +110,7 @@
   flex: 0 1 auto;
   width: auto;
   min-width: 168px;
+  max-width: 100%;
   height: 36px;
   margin-left: auto;
   /* 填充式（参考图亮/暗两张都是浅灰底、看不到描边，圆角 6px）：
@@ -126,6 +126,26 @@
     box-shadow var(--duration-fast) var(--ease-tencent);
 }
 
+.clab-select[data-size='compact'] {
+  min-width: 0;
+  margin: 0;
+  height: 32px;
+}
+
+.clab-select[data-size='field'] {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+
+.clab-select[data-disabled] {
+  background-color: var(--td-bg-color-component-disabled);
+}
+
+.clab-select__trigger[aria-disabled='true'] {
+  color: var(--td-text-color-disabled);
+  cursor: default;
+}
 /* 悬停只压深填充，不加描边 —— 与填充式形态一致 */
 .clab-select:hover {
   background-color: var(--td-bg-color-component-hover);
@@ -146,6 +166,7 @@
   gap: 8px;
   flex: 1 1 auto;
   width: auto;
+  min-width: 0;
   height: 100%;
   /* 参考图控件文字左沿距控件左边 ≈12 */
   padding: 0 12px;
@@ -158,6 +179,11 @@
   line-height: 1;
   cursor: pointer;
   user-select: none;
+}
+
+.clab-select[data-size='compact'] .clab-select__trigger {
+  padding-inline: 9px;
+  font-size: var(--text-body);
 }
 
 .clab-select__value {
@@ -193,10 +219,13 @@
      看不出边界，故这里用 --tc-edge-strong（7%/8.5%）。 */
   border: 1px solid var(--tc-edge-strong);
   border-radius: var(--td-radius-medium);
-  background-color: var(--td-bg-color-container);
+  background-color: var(--tc-surface-raised);
+  background-color: rgb(from var(--tc-surface-raised) r g b / 1);
   box-shadow: var(--shadow-popup);
+  outline: none;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 /* 与触发器视觉连续：间距 4px（参考图实测 6 原始像素 = 4 CSS），
@@ -207,6 +236,21 @@
 
 .clab-select__panel--above {
   bottom: calc(100% + 4px);
+}
+
+/* 顶层菜单使用组件算好的视口位置，旧浏览器继续使用上面的局部定位。 */
+.clab-select__panel:popover-open {
+  position: fixed;
+  right: auto;
+  margin: 0;
+}
+
+.clab-select__panel--above:popover-open { top: auto; }
+.clab-select__panel--below:popover-open { bottom: auto; }
+
+.clab-select__panel--detailed .clab-select__option {
+  min-height: 52px;
+  padding-block: 6px;
 }
 
 /* 选项：高 34（参考图弹层 77 高 = 4×2 内边距 + 1×2 边框 + 2×34），
@@ -232,7 +276,15 @@
 }
 
 .clab-select__option[aria-selected='true'] {
-  background-color: var(--td-bg-color-component-hover);
+  background-color: var(--tc-fill-selected);
+}
+
+.clab-select__option[aria-selected='true'][data-active='true'] {
+  background-color: var(--tc-fill-pressed);
+}
+
+.clab-select__panel:focus-visible .clab-select__option[data-active='true'] {
+  box-shadow: inset 0 0 0 1px var(--tc-edge-strong);
 }
 
 .clab-select__option[aria-disabled='true'] {
@@ -246,12 +298,29 @@
   color: var(--td-text-color-secondary);
 }
 
-.clab-select__option-label {
+.clab-select__option-copy {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.clab-select__option-label {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.clab-select__option-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--td-text-color-secondary);
+  font-size: var(--text-caption);
+  overflow-wrap: anywhere;
+}
+
+.clab-select__option[data-tone='danger']:not([aria-disabled='true']),
+.clab-select__option[data-tone='danger']:not([aria-disabled='true']) .clab-select__option-hint {
+  color: var(--tc-status-danger);
 }
 
 /* 窄窗规则：容器可用宽度 ≤ 360px 时，一行放不下「标题（约 106px）+ 168px
@@ -268,12 +337,89 @@
     flex: 1 1 100%;
   }
 
-  .clab-select {
+  .clab-enum-setting__row > .clab-select {
     flex: 1 1 100%;
     width: 100%;
     margin-left: 0;
     margin-top: 8px;
   }
+}
+
+.clab-setting-surface {
+  border: 1px solid var(--tc-edge-strong);
+  border-radius: var(--td-radius-medium);
+  background: var(--tc-surface-content);
+}
+
+.clab-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 10px 16px;
+  padding: 11px 14px;
+}
+
+.clab-setting-row__text { flex: 1 1 180px; min-width: 0; }
+.clab-setting-row__heading { margin: 0; font-size: var(--text-body); font-weight: 600; }
+.clab-setting-row__hint { margin: 3px 0 0; font-size: var(--text-caption); color: var(--td-text-color-secondary); }
+.clab-setting-row__control { flex: none; max-width: 100%; }
+.clab-setting-row + .clab-setting-row,
+.clab-setting-row + .clab-setting-disclosure { border-top: 1px solid var(--tc-edge); }
+
+.clab-settings-dialog {
+  border: 1px solid var(--tc-edge-strong);
+  border-radius: var(--td-radius-large);
+  background: var(--tc-surface-raised);
+  background: rgb(from var(--tc-surface-raised) r g b / 1);
+  color: var(--td-text-color-primary);
+  box-shadow: var(--shadow-popup);
+}
+
+.clab-settings-dialog::backdrop { background: var(--tc-mask-soft); }
+.clab-settings-dialog__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--tc-edge);
+}
+.clab-settings-dialog__icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  place-items: center;
+  border-radius: var(--td-radius-default);
+  background: var(--tc-fill-hover);
+  color: var(--td-text-color-secondary);
+}
+
+.clab-setting-disclosure > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 9px;
+  border-radius: var(--td-radius-default);
+  color: var(--td-text-color-primary);
+  font-size: var(--text-body);
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+
+.clab-setting-disclosure > summary::-webkit-details-marker { display: none; }
+.clab-setting-disclosure > summary:hover { background: var(--tc-fill-hover); }
+.clab-setting-disclosure > summary:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: -2px; }
+.clab-setting-disclosure__label { flex: 1; min-width: 0; }
+.clab-setting-disclosure__chevron { color: var(--td-text-color-secondary); flex: none; }
+.clab-setting-disclosure[open] > summary > .clab-setting-disclosure__chevron:last-child { transform: rotate(90deg); }
+.clab-setting-disclosure__body { padding: 6px 9px 9px; min-width: 0; }
+
+@media (max-width: 520px) {
+  .clab-setting-row { flex-wrap: wrap; }
 }
 
 /* 登录配置右上「刷新」：次级描边按钮。

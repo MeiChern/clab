@@ -20,18 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  CogViewProvider,
-  ImageGenerationError,
-  getImageProvider,
-  listImageProviders,
-  imageProvidersStatus,
-  resolveCogViewApiKey,
-  IMAGE_SIZES as SERVER_SIZES,
-  IMAGE_SIZE_LABELS as SERVER_SIZE_LABELS,
-  DEFAULT_IMAGE_SIZE,
-  type ImageSize,
-} from '../server/agents/adapters/image.js';
+import type { ImageGenerationError as ImageError, ImageSize } from '../server/agents/adapters/image.js';
 import { cacheImage, imageFilePath, isSafeImageFile } from '../server/image-store.js';
 import {
   IMAGE_SIZES as CLIENT_SIZES,
@@ -40,6 +29,22 @@ import {
   DEFAULT_IMAGE_SIZE as CLIENT_DEFAULT_SIZE,
   DEFAULT_IMAGE_MODEL as CLIENT_DEFAULT_MODEL,
 } from '../src/imageOptions.js';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-verify-image-db-'));
+process.env.CLAB_DATA_DIR = tmpDir;
+
+const {
+  CogViewProvider,
+  ImageGenerationError,
+  getImageProvider,
+  listImageProviders,
+  imageProvidersStatus,
+  resolveCogViewApiKey,
+  IMAGE_SIZES: SERVER_SIZES,
+  IMAGE_SIZE_LABELS: SERVER_SIZE_LABELS,
+  DEFAULT_IMAGE_SIZE,
+} = await import('../server/agents/adapters/image.js');
+const { updateImageSettings } = await import('../server/image-settings.js');
 
 const failures: string[] = [];
 const checks = { total: 0 };
@@ -59,7 +64,7 @@ function eq(actual: unknown, expected: unknown, label: string) {
 /** 断言一个 async 调用抛出 ImageGenerationError 且 kind 符合预期 */
 async function expectImageError(
   fn: () => Promise<unknown>,
-  kind: ImageGenerationError['kind'],
+  kind: ImageError['kind'],
   label: string,
   messageIncludes?: string
 ) {
@@ -69,7 +74,7 @@ async function expectImageError(
     failures.push(`${label} —— 期望抛出 ImageGenerationError(${kind})，但没有抛`);
   } catch (err) {
     checks.total++;
-    const e = err as ImageGenerationError;
+    const e = err as ImageError;
     if (!(e instanceof ImageGenerationError)) {
       failures.push(`${label} —— 抛出的不是 ImageGenerationError：${(e as Error)?.name} ${(e as Error)?.message}`);
       return;
@@ -184,14 +189,18 @@ async function main() {
     const st = provider.status();
     eq(st.availability, 'needs-auth', '无密钥 → needs-auth');
     ok(
-      !!st.message && st.message.includes('ZHIPU_API_KEY'),
-      '修复指引里点名了 ZHIPU_API_KEY',
+      !!st.message && st.message.includes('设置 → 生图'),
+      '缺密钥时指向生图设置',
       st.message
     );
   });
   withEnv(['ZHIPU_API_KEY', 'GLM_API_KEY'], { ZHIPU_API_KEY: 'k-zhipu', GLM_API_KEY: undefined }, () => {
     eq(resolveCogViewApiKey(), 'k-zhipu', 'ZHIPU_API_KEY 优先');
     eq(provider.status().availability, 'ready', '有 ZHIPU 密钥 → ready');
+    updateImageSettings({ apiKey: 'fixture-local-key' });
+    eq(resolveCogViewApiKey(), 'fixture-local-key', '设置中保存的密钥优先');
+    updateImageSettings({ apiKey: null });
+    eq(resolveCogViewApiKey(), 'k-zhipu', '移除本机密钥后回落到环境变量');
   });
   withEnv(['ZHIPU_API_KEY', 'GLM_API_KEY'], { ZHIPU_API_KEY: undefined, GLM_API_KEY: 'k-glm' }, () => {
     eq(resolveCogViewApiKey(), 'k-glm', '回落到 GLM_API_KEY');
@@ -349,7 +358,7 @@ async function main() {
           () => provider.generate({ prompt: 'cat' }, makeFakeFetch({ json: {} }).impl),
           'auth',
           '无密钥 → auth 错误',
-          'ZHIPU_API_KEY'
+          '设置 → 生图'
         );
       }
     );
@@ -460,7 +469,6 @@ async function main() {
 
   // ============= [E] DB：messages.images =============
   console.log('\n[E] messages.images 落库 / 读回 / 迁移');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-verify-image-db-'));
 
   // 造一个「老结构」的库：messages 表没有 images 列
   {
@@ -508,8 +516,6 @@ async function main() {
     seed.close();
   }
 
-  // 必须在 import 之前设好，db.ts 在模块加载时就打开库并跑迁移
-  process.env.CLAB_DATA_DIR = tmpDir;
   const db = await import('../server/db.js');
 
   // E1 迁移：老行读出的 images 为 null，不炸

@@ -44,6 +44,8 @@ import { dataDirPath } from './paths.js';
 interface ProfileEntry {
   key?: string;
   baseUrl?: string;
+  model?: string;
+  authType?: 'bearer';
 }
 
 interface ProfileStore {
@@ -56,19 +58,25 @@ type Store = Record<string, StoredCredential>;
 
 const DEFAULT_PROFILE = 'default';
 
+function profileEntry(entry: ProfileEntry): ProfileEntry {
+  return {
+    key: typeof entry.key === 'string' ? entry.key.trim() : '',
+    baseUrl: typeof entry.baseUrl === 'string' ? entry.baseUrl.trim() : '',
+    ...(typeof entry.model === 'string' && entry.model.trim() ? { model: entry.model.trim() } : {}),
+    ...(entry.authType === 'bearer' ? { authType: 'bearer' as const } : {}),
+  };
+}
+
 /** 任意落盘形状 → 统一的内存视图。坏的 active 回落到第一个账号，绝不丢 Key。 */
 function normalizeEntry(raw: StoredCredential | undefined): ProfileStore {
-  const fallback = { active: DEFAULT_PROFILE, profiles: {} as Record<string, ProfileEntry> };
+  const fallback: ProfileStore = { active: DEFAULT_PROFILE, profiles: Object.create(null) };
   if (!raw || typeof raw !== 'object') return fallback;
   const maybe = raw as Partial<ProfileStore> & ProfileEntry;
   if (maybe.profiles && typeof maybe.profiles === 'object' && !Array.isArray(maybe.profiles)) {
-    const profiles: Record<string, ProfileEntry> = {};
+    const profiles: Record<string, ProfileEntry> = Object.create(null);
     for (const [name, entry] of Object.entries(maybe.profiles)) {
       if (!entry || typeof entry !== 'object') continue;
-      profiles[name] = {
-        key: typeof entry.key === 'string' ? entry.key : '',
-        baseUrl: typeof entry.baseUrl === 'string' ? entry.baseUrl : '',
-      };
+      profiles[name] = profileEntry(entry);
     }
     const names = Object.keys(profiles);
     const active = typeof maybe.active === 'string' && names.includes(maybe.active)
@@ -79,12 +87,7 @@ function normalizeEntry(raw: StoredCredential | undefined): ProfileStore {
   // 旧形状：整条当作名为 default 的唯一账号
   return {
     active: DEFAULT_PROFILE,
-    profiles: {
-      [DEFAULT_PROFILE]: {
-        key: typeof maybe.key === 'string' ? maybe.key : '',
-        baseUrl: typeof maybe.baseUrl === 'string' ? maybe.baseUrl : '',
-      },
-    },
+    profiles: Object.assign(Object.create(null), { [DEFAULT_PROFILE]: profileEntry(maybe) }),
   };
 }
 
@@ -92,8 +95,7 @@ function normalizeEntry(raw: StoredCredential | undefined): ProfileStore {
 function denormalizeEntry(store: ProfileStore): StoredCredential {
   const names = Object.keys(store.profiles);
   if (names.length === 1 && names[0] === DEFAULT_PROFILE) {
-    const only = store.profiles[DEFAULT_PROFILE];
-    return { key: (only.key ?? '').trim(), baseUrl: (only.baseUrl ?? '').trim() };
+    return profileEntry(store.profiles[DEFAULT_PROFILE]);
   }
   return { active: store.active, profiles: store.profiles };
 }
@@ -153,7 +155,7 @@ export function credentialSpecOf(agentId: string) {
  */
 function applyToEnv(agentId: string, entry: ProfileEntry): void {
   const spec = credentialSpecOf(agentId);
-  if (!spec) return;
+  if (!spec || spec.injectEnv === false) return;
 
   const key = (entry.key ?? '').trim();
   if (key) {
@@ -187,7 +189,7 @@ export function loadAgentCredentials(): void {
 /** 切换 / 删除账号前先把这组变量清干净，避免上个账号的网关地址残留。 */
 function resetEnvFor(agentId: string): void {
   const spec = credentialSpecOf(agentId);
-  if (!spec) return;
+  if (!spec || spec.injectEnv === false) return;
   for (const n of spec.keyEnv) delete process.env[n];
   if (spec.baseUrlEnv) delete process.env[spec.baseUrlEnv];
 }
@@ -223,6 +225,8 @@ export interface CredentialView {
   activeProfile: string;
   /** #15：已保存的账号数 */
   profileCount: number;
+  gatewayHost?: string;
+  defaultModel?: string;
 }
 
 function viewOf(agentId: string): CredentialView | null {
@@ -234,6 +238,9 @@ function viewOf(agentId: string): CredentialView | null {
   const entry = norm.profiles[norm.active] ?? {};
   const envHit = spec.keyEnv.find(n => (process.env[n] ?? '').trim().length > 0);
   const key = (entry.key ?? '').trim();
+  const envBase = agentId === 'claude' && !norm.profiles[norm.active]?.key ? process.env.ANTHROPIC_BASE_URL : undefined;
+  let gatewayHost: string | undefined;
+  try { gatewayHost = new URL(entry.baseUrl || envBase || '').host; } catch { /* A gateway may be unset. */ }
 
   return {
     agentId,
@@ -245,9 +252,10 @@ function viewOf(agentId: string): CredentialView | null {
     configured: key.length > 0,
     masked: mask(key),
     baseUrl: (entry.baseUrl ?? '').trim(),
-    fromEnv: !key && !!envHit,
+    fromEnv: !key && (!!envHit || (agentId === 'claude' && !!process.env.ANTHROPIC_AUTH_TOKEN?.trim())),
     activeProfile: norm.active,
     profileCount: Object.keys(norm.profiles).length,
+    ...(agentId === 'claude' ? { gatewayHost, defaultModel: entry.model || (!key ? process.env.ANTHROPIC_MODEL : undefined) } : {}),
   };
 }
 
@@ -284,14 +292,18 @@ export function getRawCredentialKey(agentId: string): string {
  * 单独留一个「成对」的出口，是因为校验既要 Key 也要网关地址，分两次读会
  * 在「刚保存完」的窗口里读到不一致的两半。
  */
-export function getRawCredential(agentId: string): { key: string; baseUrl: string } {
+export function getRawCredential(agentId: string): Required<Pick<ProfileEntry, 'key' | 'baseUrl'>> & ProfileEntry {
   // #15：只读当前激活的账号。多账号时若还按旧形状的 `entry.key` 取，
   // 校验 / 连通性测试会拿着一个根本不存在的字段永远拿到空串。
   const entry = activeEntryOf(readStore(), agentId);
-  return {
-    key: (entry.key ?? '').trim(),
-    baseUrl: (entry.baseUrl ?? '').trim(),
-  };
+  return { ...profileEntry(entry), key: (entry.key ?? '').trim(), baseUrl: (entry.baseUrl ?? '').trim() };
+}
+
+/** Server-only copy of an explicitly selected saved profile. */
+export function readSavedClaudeProfile(name: string) {
+  const entry = entryOf(readStore(), 'claude').profiles[name];
+  if (!entry?.key || !entry.baseUrl) throw new Error('该账号缺少第三方密钥或接入地址。');
+  return { ...entry, key: entry.key, baseUrl: entry.baseUrl };
 }
 
 /** 账号名只做最小校验：能显示、不超长、不含控制字符。 */
@@ -314,7 +326,7 @@ function normalizeProfileName(raw: string | undefined): string | undefined {
  */
 export function saveCredential(
   agentId: string,
-  input: { key?: string; baseUrl?: string; name?: string }
+  input: ProfileEntry & { name?: string; keepExisting?: boolean }
 ): CredentialView {
   const spec = credentialSpecOf(agentId);
   if (!spec) throw new Error(`该 Agent 不支持在应用内配置凭据：${agentId}`);
@@ -323,9 +335,17 @@ export function saveCredential(
   const norm = entryOf(store, agentId);
   const target = normalizeProfileName(input.name) ?? norm.active;
   const prev = norm.profiles[target] ?? {};
+  if (input.keepExisting && (prev.key || prev.baseUrl)) {
+    if (prev.key === input.key && prev.baseUrl === input.baseUrl && prev.model === input.model && prev.authType === input.authType) {
+      return switchProfile(agentId, target);
+    }
+    throw new Error(`Clab 已有名为「${target}」的账号。请为导入的账号选择另一个名称。`);
+  }
   const entry: ProfileEntry = {
     key: (input.key ?? prev.key ?? '').trim(),
     baseUrl: (input.baseUrl ?? prev.baseUrl ?? '').trim(),
+    model: input.model ?? prev.model,
+    authType: input.authType ?? (input.key === undefined ? prev.authType : undefined),
   };
 
   if (!entry.key && !entry.baseUrl) {
@@ -358,6 +378,7 @@ export interface ProfileView {
   /** 掩码，不回传明文 */
   masked: string;
   baseUrl: string;
+  defaultModel?: string;
 }
 
 export interface ProfileListView {
@@ -379,6 +400,7 @@ export function listProfiles(agentId: string): ProfileListView {
         configured: key.length > 0,
         masked: mask(key),
         baseUrl: (e.baseUrl ?? '').trim(),
+        ...(e.model ? { defaultModel: e.model } : {}),
       };
     }),
   };

@@ -25,6 +25,9 @@ import './index.css';
 import { applyUiPrefs } from './uiPrefs';
 import { initI18n } from './i18n';
 
+const RemoteChatPage = React.lazy(() => import('./pages/RemoteChatPage'));
+const remoteChat = (window as Window & { __CLAB_REMOTE_CHAT__?: boolean }).__CLAB_REMOTE_CHAT__ === true;
+
 // 设置页面标题
 document.title = APP_CONFIG.name;
 
@@ -85,7 +88,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         本地状态的一面镜子，没有需要被 transition 降优先级的大页面切换。
       */}
       <BrowserRouter useTransitions={false}>
-        <App />
+        {remoteChat ? <React.Suspense fallback={null}><RemoteChatPage /></React.Suspense> : <App />}
       </BrowserRouter>
     </ErrorBoundary>
   </React.StrictMode>,

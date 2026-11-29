@@ -451,7 +451,7 @@ await page.getByRole('button', { name: /登录配置/ }).first().click();
 await page.waitForTimeout(500);
 
 ok((await page.locator('[data-agent-credentials-section]').count()) === 1, '登录配置里有「Agent API Key」分区');
-const rows = page.locator('[data-credential-row]');
+const rows = page.locator('[data-credential-row][data-credential-key-configurable]');
 ok((await rows.count()) === 2, '按后端返回渲染凭据行', `n=${await rows.count()}`);
 ok(
   (await page.locator('[data-credential-row="gemini"]').innerText()).includes('AIzaSy'),

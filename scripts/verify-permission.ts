@@ -311,27 +311,14 @@ for (const id of ['opencode', 'hermes']) {
 ok(!!permissionSupportFor('claude').toolWhitelist?.limitation, 'claude 的工具白名单有 limitation 说明');
 eq(permissionSupportFor('__nope__').enforced, [], '未知 Agent 安全兜底为不支持');
 
-// ---- A65：三个新 CLI 的「声称 = 实现」 ----
-// agy 声称四档全强制 → buildArgs 必须真的产出对应开关
+// Antigravity 的 ACP 模式通过 session/set_config_option 下发。
 {
-  eq(
-    permissionSupportFor('antigravity').enforced,
-    ['default', 'acceptEdits', 'plan', 'bypassPermissions'],
-    'antigravity 声称四档全强制'
-  );
-  const plan = argsOf('antigravity', 'plan');
-  eq(plan[plan.indexOf('--mode') + 1], 'plan', 'antigravity plan → --mode plan');
-  const edit = argsOf('antigravity', 'acceptEdits');
-  eq(edit[edit.indexOf('--mode') + 1], 'accept-edits', 'antigravity acceptEdits → --mode accept-edits');
-  ok(argsOf('antigravity', 'bypassPermissions').includes('--dangerously-skip-permissions'), 'antigravity bypass → 跳过审批');
-  const dflt = argsOf('antigravity', 'default');
-  ok(
-    !dflt.includes('--mode') && !dflt.includes('--dangerously-skip-permissions'),
-    'antigravity default 不传任何权限开关（用它的 request-review 默认）'
-  );
-  // 正确性前提：不带 --add-dir 时 agy 会跑到 scratch 目录，工作区就形同虚设
-  const withCwd = argsOf('antigravity', undefined, { cwd: 'E:\\work\\proj' });
-  eq(withCwd[withCwd.indexOf('--add-dir') + 1], 'E:\\work\\proj', 'antigravity 把会话工作目录传成 --add-dir');
+  const support = permissionSupportFor('antigravity');
+  eq(support.enforced, ['default', 'acceptEdits'], 'Antigravity 暴露实际支持的权限档');
+  eq(support.deviates, ['plan'], 'Antigravity 披露只读和原生计划模式的差异');
+  const modes = AGENT_DEFS.find(d => d.descriptor.id === 'antigravity')?.acp?.sessionOptions?.modes;
+  eq(modes, { default: 'default', acceptEdits: 'accept-edits', plan: 'plan' }, 'Antigravity 使用原生会话权限映射');
+  ok(support.toolWhitelist?.enforced === true, 'Antigravity 复用 ACP 请求的工具白名单');
 }
 
 // pi 与 kimicli 明确「不声称」任何权限档位（pi 没有只读沙箱；kimi -p 与 --plan/--yolo 冲突）
@@ -356,6 +343,15 @@ for (const id of ['pi', 'kimicli']) {
 section('E. canEnforce');
 
 ok(canEnforce('codex', 'plan'), 'canEnforce(codex, plan)');
+{
+  eq(permissionSupportFor('zcode').enforced, ['plan'], 'ZCode 声明已验证的计划模式');
+  const plan = argsOf('zcode', 'plan');
+  eq(plan[plan.indexOf('--mode') + 1], 'plan', 'ZCode 使用原生计划模式');
+  eq(plan[plan.indexOf('--disallowed-tools') + 1], 'ExitPlanMode', '只读轮次禁止自行退出计划模式');
+  const limited = argsOf('zcode', 'plan', { allowedTools: [] });
+  eq(limited[limited.indexOf('--disallowed-tools') + 1], 'Agent Read Bash Execute WebSearch WebFetch ExitPlanMode', '空工具场景与计划模式的限制同时生效');
+  ok(!argsOf('zcode', 'default').includes('--disallowed-tools'), '普通 ZCode 会话保留原先的模式切换');
+}
 ok(!canEnforce('opencode', 'plan'), 'canEnforce(opencode, plan) 为 false');
 ok(!canEnforce('hermes', 'plan'), 'canEnforce(hermes, plan) 为 false');
 ok(!canEnforce('__nope__', 'plan'), '未知 Agent 一律 false');
@@ -526,7 +522,7 @@ for (const id of ['codex', 'opencode', 'gemini']) {
   ok(KB_IDS.length > 0, 'KB MCP 放行常量非空（读自 server/kb/tool.ts 的权威定义）');
   const ALL_CATEGORIES = ['file', 'shell', 'search'] as const;
 
-  const dev = argsOf('claude', 'acceptEdits', { allowedTools: ['file', 'shell', 'search'] });
+  const dev = argsOf('claude', 'acceptEdits', { allowedTools: ['file', 'shell', 'search'], historySearchTool: true });
   const i = dev.indexOf('--allowedTools');
   ok(i >= 0, 'claude 开发场景真的产出 --allowedTools', dev.join(' '));
   const names = i >= 0 ? dev.slice(i + 1) : [];
@@ -562,7 +558,7 @@ for (const id of ['codex', 'opencode', 'gemini']) {
     ok(!claudeWhitelistContract(broken, KB_IDS, ALL_CATEGORIES), `反向探针：${label} → 白名单契约必须变红`);
   }
 
-  const codeOnly = argsOf('claude', 'acceptEdits', { allowedTools: ['file'] });
+  const codeOnly = argsOf('claude', 'acceptEdits', { allowedTools: ['file'], historySearchTool: true });
   const j = codeOnly.indexOf('--allowedTools');
   const codeNames = j >= 0 ? codeOnly.slice(j + 1) : [];
   ok(

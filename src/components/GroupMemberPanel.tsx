@@ -284,7 +284,6 @@ export function GroupMemberPanel({ members, allAgents, onMembersChange }: GroupM
                     icon={agent.icon}
                     src={agent.logoUrl}
                     color={agent.color}
-                    size={22}
                     availability={agent.status.availability}
                   />
                   <span
@@ -337,7 +336,6 @@ export function GroupMemberPanel({ members, allAgents, onMembersChange }: GroupM
                     icon={member.icon}
                     src={member.logoUrl}
                     color={member.color}
-                    size={28}
                     availability={member.status.availability}
                   />
                 </AgentHoverCard>

@@ -17,10 +17,9 @@
  *       （CLAB_DATA_DIR 指向临时目录 + 自建厂商夹具），POST /api/chat 的 SSE
  *       error 事件必须带 errorKind + 话术，且服务端自动 re-probe 真的跑了；
  *       反向输入（500，非 auth）不触发。
- *   [U] UI 层 —— Playwright（channel:'chrome'）：错误卡出现「重新探测」、
- *       无 authUrl 时不出现「去登录」；点「重新探测」真的打 probe 接口并提示
- *       状态已刷新；注入 authUrl 后刷新页面按钮仍在（errorKind 随块落库）、
- *       点「去登录」真的开登录页；非 auth 错误两个按钮都不画。
+ *   [U] UI 层 —— Playwright（channel:'chrome'）：错误卡可以打开登录配置，
+ *       注入 authUrl 后刷新页面仍有「去登录」，点击打开登录页。
+ *       非 auth 错误不显示登录动作。
  *   [R] 反向探针 —— 把三处实现逐个改坏（源码串内变异，仓库惯例同
  *       verify-model-catalog / verify-a167），判据必须变红；变异必须真的
  *       改动了字符串（不许空转）。
@@ -202,26 +201,23 @@ function blocksContract(src: string): boolean {
 }
 
 /**
- * 前端契约：动作行只由 errorKind==='auth' 守卫渲染；「去登录」必须被
- * authUrl 守着（A141：不许画永远无效的按钮）；「重新探测」必须被 agentId 守着。
+ * 前端契约：只有鉴权错误显示登录动作，行为取决于 Agent 的登录方式。
  * 用 data-* 测试钩子做锚点做邻近检查，不钉整段 JSX 字面量。
  */
 function uiContract(src: string): boolean {
   const s = stripComments(src);
-  const idxAuth = s.indexOf("errorKind === 'auth' && (");
+  const idxAuth = s.indexOf("const auth = failure?.kind === 'auth';");
   const idxActions = s.indexOf('<AuthErrorActions');
-  if (!(idxAuth >= 0 && idxActions > idxAuth && idxActions - idxAuth < 240)) return false;
+  if (!(idxAuth >= 0 && idxActions > idxAuth && s.slice(idxActions - 30, idxActions).includes('{auth &&'))) return false;
   const idxLogin = s.indexOf('data-auth-login-btn');
-  const idxReprobe = s.indexOf('data-auth-reprobe-btn');
-  const idxHint = s.indexOf('data-auth-reprobe-hint');
-  if (idxLogin < 0 || idxReprobe < 0 || idxHint < 0) return false;
-  if (!/agentId && authUrl && \(/.test(s.slice(Math.max(0, idxLogin - 480), idxLogin))) return false;
-  if (!/\{agentId && \(/.test(s.slice(Math.max(0, idxReprobe - 480), idxReprobe))) return false;
+  if (idxLogin < 0 || /data-auth-reprobe/.test(s)) return false;
+  if (!/canStartLogin \|\| authUrl/.test(s) || !/agentId && hasLogin && \(/.test(s.slice(Math.max(0, idxLogin - 480), idxLogin))) return false;
+  if (!/terminalOpen && terminalAgent && \(/.test(s)) return false;
   return true;
 }
 
 function i18nContract(zh: string, en: string): boolean {
-  for (const key of ['chat.error.goLogin', 'chat.error.reprobe', 'chat.error.reprobing', 'chat.error.statusRefreshed']) {
+  for (const key of ['chat.error.goLogin', 'chat.error.openCredentials', 'chat.error.loginTitle', 'chat.error.details']) {
     if (!zh.includes(`'${key}'`) || !en.includes(`'${key}'`)) return false;
   }
   return true;
@@ -279,15 +275,15 @@ function reverseProbes() {
   );
 
   // R3：删掉前端按钮的条件渲染
-  const r3a = chatMsgSrc.replace("errorKind === 'auth' && (", 'true && (');
-  const r3b = chatMsgSrc.replace('agentId && authUrl && (', 'authUrl && (');
+  const r3a = chatMsgSrc.replace('{auth && <AuthErrorActions', '{true && <AuthErrorActions');
+  const r3b = chatMsgSrc.replace('agentId && hasLogin && (', 'agentId && (');
   ok(
     r3a !== chatMsgSrc && !uiContract(r3a),
     '★ R3a 删掉 errorKind 条件（所有错误都画按钮）→ 前端契约判红'
   );
   ok(
     r3b !== chatMsgSrc && !uiContract(r3b),
-    '★ R3b 删掉 authUrl 条件（无登录入口也画「去登录」）→ 前端契约判红'
+    '★ R3b 删掉登录能力条件（无登录入口也画「去登录」）→ 前端契约判红'
   );
   ok(uiContract(chatMsgSrc), '[S] 前端契约：动作行/authUrl/agentId 三处守卫齐全');
   ok(blocksContract(readSrc('shared/blocks.ts')), '[S] errorKind 同时挂在 ErrorBlock 与 error 事件上（刷新后仍在）');
@@ -582,7 +578,7 @@ async function endToEnd(upstreamPort: number) {
 // ════════════════════════ [U] UI 层 ════════════════════════
 
 async function uiLayer(base: string) {
-  console.log('\n[U] UI 层：错误卡的「去登录 / 重新探测」（channel:chrome）');
+  console.log('\n[U] UI 层：错误卡的登录入口（channel:chrome）');
 
   if (!fs.existsSync(path.join(ROOT, 'dist', 'index.html'))) {
     ok(false, '[U] 需要 dist/（先 npm run build），本层跳过');
@@ -633,7 +629,14 @@ async function uiLayer(base: string) {
       route.fulfill({ status: 200, contentType: 'text/html', body: 'fixture login' })
     );
 
-    await page.goto(`${base}/chat/${sessionId}`, { waitUntil: 'domcontentloaded' });
+    const openConversation = async (target: typeof page, id: string) => {
+      await target.goto(base, { waitUntil: 'domcontentloaded' });
+      const row = target.locator(`[data-conversation-item="${id}"] [role="button"]`).first();
+      await row.waitFor({ timeout: 30000 });
+      await target.waitForLoadState('networkidle');
+      await row.click();
+    };
+    await openConversation(page, sessionId);
     await page.locator('t-chat-sender textarea').first().waitFor({ timeout: 30000 });
     await page.locator('t-chat-sender textarea').first().fill('帮我看看这条会话');
 
@@ -657,28 +660,18 @@ async function uiLayer(base: string) {
     // 真实 401 流回来 → 错误卡 + 恢复动作行
     await page.waitForSelector('[data-auth-error-actions]', { timeout: 45000 });
     ok(true, '[U1] 真实 401 流结束后错误卡出现恢复动作行（useChat 实时路径）');
-    const errCardText = await page.evaluate(() => {
-      const el = document.querySelector('[data-auth-error-actions]');
-      return el?.parentElement?.textContent ?? '';
-    });
-    ok(errCardText.includes('调用失败') && errCardText.includes('怎么恢复'),
-      '[U1] 错误卡显示失败原因 + 恢复话术（文本腿，旧客户端也能看到的那份）');
-    ok((await page.locator('[data-auth-reprobe-btn]').count()) === 1, '[U1] 「重新探测」按钮在');
+    const errorCard = page.locator('[data-chat-failure="auth"]');
+    const errCardText = await errorCard.innerText();
+    ok(errCardText.includes('需要检查凭据') && !errCardText.includes('怎么恢复'),
+      '[U1] 默认只显示简短原因与处理入口');
+    await errorCard.getByText('错误详情', { exact: true }).click();
+    ok((await errorCard.locator('pre').innerText()).includes('怎么恢复'), '[U1] 展开后仍显示服务方返回的诊断');
     ok((await page.locator('[data-auth-login-btn]').count()) === 0,
-      '[U1] 反向断言：没有 authUrl 时「去登录」不渲染（A141：不给永远无效的按钮）');
-
-    // U2：点「重新探测」→ 真的打 POST /api/agents/:id/probe + 提示状态已刷新
-    const probeCalls: string[] = [];
-    await page.route(new RegExp(`/api/agents/${CUSTOM_ID}/probe$`), async route => {
-      probeCalls.push(route.request().method());
-      await route.continue();
-    });
-    await page.locator('[data-auth-reprobe-btn]').click();
-    await page.waitForSelector('[data-auth-reprobe-hint]', { timeout: 45000 });
-    const hint = (await page.locator('[data-auth-reprobe-hint]').innerText().catch(() => '')).trim();
-    ok(probeCalls.length === 1 && probeCalls[0] === 'POST',
-      '[U2] 点击真的调了探测接口（恰好一次 POST）', probeCalls.join(','));
-    ok(hint.includes('状态已刷新'), '[U2] 错误卡下方提示「状态已刷新：…」', hint.slice(0, 50));
+      '[U1] 无浏览器登录入口的自定义厂商展示登录配置');
+    await errorCard.getByRole('button', { name: '打开登录配置' }).click();
+    await page.waitForURL('**/settings?section=login');
+    ok(true, '[U2] 从错误卡能打开登录配置');
+    await page.goBack();
 
     // U3：注入 authUrl 后刷新 → errorKind 随块落库，按钮仍在；点「去登录」真的开登录页
     const agentsPayload = await json(await fetch(`${base}/api/agents`));
@@ -687,7 +680,7 @@ async function uiLayer(base: string) {
     await page.route('**/api/agents', route =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(agentsPayload) })
     );
-    await page.reload({ waitUntil: 'domcontentloaded' });
+    await openConversation(page, sessionId);
     await page.waitForSelector('[data-auth-login-btn]', { timeout: 30000 });
     ok(true, '[U3] 刷新后错误卡仍在且「去登录」出现（errorKind 随块落库回来了）');
     await page.locator('[data-auth-login-btn]').click();
@@ -720,18 +713,16 @@ async function uiLayer(base: string) {
           'data: {"type":"run_end","status":"error"}\n\n',
       })
     );
-    await page4.goto(`${base}/chat/${created4.session?.id}`, { waitUntil: 'domcontentloaded' });
+    await openConversation(page4, created4.session?.id);
     await page4.locator('t-chat-sender textarea').first().waitFor({ timeout: 30000 });
     await page4.locator('t-chat-sender textarea').first().fill('再试一次');
     await clickSenderButton(page4);
-    await page4
-      .locator('div')
-      .filter({ hasText: 'ECONNREFUSED 127.0.0.1:9' })
-      .first()
-      .waitFor({ timeout: 30000 });
+    const networkCard = page4.locator('[data-chat-failure="network"]');
+    await networkCard.waitFor({ timeout: 30000 });
+    ok((await networkCard.innerText()).includes('检查网络连接'), '[U4] 网络错误有明确的下一步');
     ok(true, '[U4] 非 auth 错误照常显示错误卡');
     ok((await page4.locator('[data-auth-error-actions]').count()) === 0,
-      '[U4] 反向断言：非 auth 错误不画「去登录 / 重新探测」动作行');
+      '[U4] 反向断言：非 auth 错误不显示登录动作行');
     ok(page4Errors.length === 0, '[U4] 没有未捕获异常', page4Errors.slice(0, 2).join(' | '));
     ok(pageErrors.length === 0, '[U] 页面无未捕获异常', pageErrors.slice(0, 2).join(' | '));
   } finally {

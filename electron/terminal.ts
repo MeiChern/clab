@@ -44,6 +44,7 @@
 
 import { statSync } from 'node:fs';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createRequire } from 'node:module';
 
 /** 输出历史尾巴上限。再老的内容对「回来看看刚才输了什么」没有意义。 */
 const OUTPUT_TAIL_BYTES = 64 * 1024;
@@ -109,6 +110,7 @@ export function pickShell(): { command: string; args: string[] } {
 type NodePty = typeof import('node-pty');
 
 let ptyModule: NodePty | null | undefined;
+const requirePty = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
 
 /**
  * 强制走管道版的开关：`CLAB_TERMINAL_NO_PTY=1`。
@@ -137,7 +139,7 @@ function loadPty(): NodePty | null {
     // app.asar.unpacked/node_modules/node-pty 解析（见 electron-builder.yml
     // 的 asarUnpack —— 原生 .node 与它要 spawn 的 exe 都不能留在 asar 里）。
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    ptyModule = require('node-pty') as NodePty;
+    ptyModule = requirePty('node-pty') as NodePty;
   } catch (e) {
     console.warn(`[Terminal] node-pty 加载失败，降级为管道版：${(e as Error).message}`);
     ptyModule = null;
@@ -146,6 +148,7 @@ function loadPty(): NodePty | null {
 }
 
 export class TerminalSession {
+  constructor(private readonly environment: NodeJS.ProcessEnv = process.env) {}
   private child: ChildProcessWithoutNullStreams | null = null;
   private pty: import('node-pty').IPty | null = null;
   private state: TerminalState = { ...IDLE };
@@ -177,7 +180,7 @@ export class TerminalSession {
    * @returns 失败时返回一句人话 —— 调用方（前端）要能显示「为什么没起来」，
    *          而不是看到一个点了没反应的按钮。
    */
-  start(cwd: string): { ok: true } | { ok: false; error: string } {
+  start(cwd: string, reuseRunning = false): { ok: true; reused?: true } | { ok: false; error: string } {
     if (typeof cwd !== 'string' || !cwd) {
       return { ok: false, error: '没有指定工作目录' };
     }
@@ -193,6 +196,8 @@ export class TerminalSession {
     } catch {
       return { ok: false, error: `工作目录不存在或不是目录：${cwd}` };
     }
+
+    if (reuseRunning && this.state.running && this.state.cwd === cwd) return { ok: true, reused: true };
 
     // 先杀旧的：两个 shell 交错输出，用户分不清哪行是谁打的
     this.kill();
@@ -219,7 +224,7 @@ export class TerminalSession {
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
         cwd,
-        env: { ...process.env, PROMPT: '$S' },
+        env: { ...this.environment, PROMPT: '$S' },
         // Windows 10+ 上 ConPTY 是默认；显式写出来，换平台时不靠隐式判断
         useConpty: process.platform === 'win32' ? true : undefined,
       });
@@ -280,7 +285,7 @@ export class TerminalSession {
         // 看着像 shell 串行了。提示符由渲染进程的自回显负责显示，cmd 这边压成
         // 一个空格即可（实测 PROMPT='' 会回退默认值，$S 才有效）。
         // 只影响这个子进程的环境，不动用户自己终端的 PROMPT。
-        env: { ...process.env, PROMPT: '$S' },
+        env: { ...this.environment, PROMPT: '$S' },
       });
     } catch (e) {
       return { ok: false, error: `启动 ${command} 失败：${e instanceof Error ? e.message : String(e)}` };

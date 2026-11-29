@@ -28,7 +28,9 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import { findDef } from './definitions.js';
-import { runCanary } from './canary.js';
+import { JsonRpcStdio, resolveAcpBin } from './adapters/acp.js';
+import { expandPath, findExecutable, findOpenCodeCli, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget, userAgentBinDirs } from './probe.js';
+import { registry } from './registry.js';
 
 const OUTPUT_TAIL_BYTES = 64 * 1024;
 
@@ -39,6 +41,11 @@ export interface LoginRunnerState {
   pty: boolean;
   startedAt: string | null;
   exitCode: number | null;
+  rechecking: boolean;
+  browserAuthUrl?: string;
+  connectionVerified?: boolean;
+  checkingExisting?: boolean;
+  browserFailure?: 'launchFailed' | 'networkFailed' | 'expired';
   /** 输出尾巴（64KB），晚来的订阅者/轮询者读它 */
   output: string;
 }
@@ -53,12 +60,15 @@ let current: {
 
 const listeners = new Set<(chunk: string) => void>();
 let outputTail = '';
+let loginGeneration = 0;
+let activeAttemptId: string | undefined;
 let state: LoginRunnerState = {
   agentId: null,
   running: false,
   pty: false,
   startedAt: null,
   exitCode: null,
+  rechecking: false,
   output: '',
 };
 
@@ -73,7 +83,8 @@ function setState(patch: Partial<LoginRunnerState>): void {
 }
 
 export function getLoginState(): LoginRunnerState {
-  return state;
+  // Qoder 只需要浏览器交互，进程输出包含一次性授权地址。
+  return state.agentId === 'qoder' ? { ...state, output: '' } : state;
 }
 
 export function subscribeLoginOutput(cb: (chunk: string) => void): () => void {
@@ -85,106 +96,249 @@ export function writeLogin(data: string): void {
   current?.write(data);
 }
 
-export function stopLogin(): void {
-  current?.kill();
+export function stopLogin(agentId?: string, attemptId?: string): void {
+  if (attemptId && attemptId !== activeAttemptId) return;
+  if (current && (!agentId || current.agentId === agentId)) {
+    setState({ running: false, browserAuthUrl: undefined });
+    current.kill();
+  }
 }
 
 /**
  * 拉起某 Agent 的登录命令。def.login 不存在 = 没有已核实的命令，拒绝。
  * 返回 false = 已有会话在跑且就是同一个 Agent（幂等）。
  */
-export function startLogin(agentId: string): { started: boolean; pty: boolean } | { error: string } {
+export function startLogin(agentId: string, attemptId?: string): { started: boolean; pty: boolean } | { error: string } {
   const def = findDef(agentId);
   if (!def?.login) {
     return { error: '该 Agent 没有已核实的登录命令（login 表未收录）' };
   }
+  const command = def.acp?.managedComponent ? resolveAcpBin(def) : def.login.command;
+  if (!command) return { error: '请先下载或安装 Agent 运行组件' };
   if (current && state.agentId === agentId && state.running) {
+    activeAttemptId = attemptId;
     return { started: false, pty: state.pty };
   }
+  const acpMethodId = def.login.acpMethodId;
+  const qoderCli = agentId === 'qoder';
+  const probedPath = acpMethodId || qoderCli || agentId === 'claude' ? registry.get(agentId)?.status.binaryPath : undefined;
+  const binPath = probedPath ?? (agentId === 'opencode' ? findOpenCodeCli() :
+    findExecutable(command, [...(def.extraPaths ?? []).map(expandPath), ...userAgentBinDirs()]));
+  const target = binPath ? resolveAnyLaunchTarget(binPath) : null;
+  if (acpMethodId && (!target || !binPath || target.problem || isUnresolvedShim(target, binPath))) {
+    return { error: '请先安装或更新 Gemini CLI，再尝试登录' };
+  }
+  if (qoderCli && (!target || !binPath || target.problem || isUnresolvedShim(target, binPath) || isIdeLauncher(target))) {
+    return { error: '未找到可运行的 Qoder CLI，请检查安装后再试。' };
+  }
+  const generation = ++loginGeneration;
   if (current) stopLogin();
+  activeAttemptId = attemptId;
 
-  const { command, args = [] } = def.login;
+  const { args = [] } = def.login;
   outputTail = '';
   setState({
     agentId,
     running: true,
+    rechecking: false,
     startedAt: new Date().toISOString(),
     exitCode: null,
+    pty: false,
+    browserAuthUrl: undefined,
+    browserFailure: undefined,
+    connectionVerified: undefined,
+    checkingExisting: qoderCli,
     output: '',
   });
 
+  const isCurrent = () => generation === loginGeneration;
+  const append = (text: string) => {
+    if (!isCurrent()) return;
+    pushOutput(text);
+    if (qoderCli && state.running && !state.browserAuthUrl) {
+      // 等完整一行，避免 stdout 分块时打开缺了一段参数的授权地址。
+      const match = outputTail.match(/^[ \t]*(https:\/\/qoder\.com\/device\/selectAccounts\?[^\s<>"']+)[ \t]*\r?\n/m);
+      if (match) setState({ browserAuthUrl: match[1] });
+    }
+  };
+  let finished = false;
   const onExit = (code: number | null) => {
-    setState({ running: false, exitCode: code });
-    pushOutput(`\r\n[进程已退出（退出码 ${code ?? '未知'}），正在自动复检…]\r\n`);
-    // 复检闭环：登录完成（无论成败）立刻跑 canary，名册自己更新
-    void runCanary(agentId)
-      .then(d => pushOutput(`[复检结论：${d.class}${d.detail ? `（${d.detail.slice(0, 80)}）` : ''}]\r\n`))
-      .catch(() => pushOutput('[复检失败：请手动点「真实检测」]\r\n'));
+    if (!isCurrent() || finished) return;
+    finished = true;
+    const recheck = code === 0 || (!qoderCli && !acpMethodId && !def.acp?.probeSession);
+    if (qoderCli && code !== 0 && !state.browserFailure) {
+      if (/\b(expired|timed out)\b/i.test(outputTail)) setState({ browserFailure: 'expired' });
+      else if (/\b(ENOTFOUND|ECONNREFUSED|ECONNRESET|network error|failed to fetch|certificate)\b/i.test(outputTail)) {
+        setState({ browserFailure: 'networkFailed' });
+      }
+    }
+    setState({ running: false, exitCode: code, rechecking: recheck, checkingExisting: false, browserAuthUrl: undefined });
     current = null;
+    if (!acpMethodId) {
+      append(`\r\n[进程已退出（退出码 ${code ?? '未知'}）${recheck ? '，正在自动复检…' : ''}]\r\n`);
+    }
+    if (!recheck) return;
+    void registry.probeOne(agentId, true)
+      .then(info => {
+        if (!isCurrent()) return;
+        const status = info?.status.availability;
+        if (qoderCli || acpMethodId) setState({ connectionVerified: status === 'ready' });
+        if (status === 'ready') {
+          if (!acpMethodId) append('[可以回到 Clab 发消息]\r\n');
+        } else if (status === 'needs-auth') {
+          append('此 CLI 仍要求登录，请完成上面的登录步骤。\r\n');
+        } else {
+          append('暂未确认连接，可以回到 Clab 发消息重试。\r\n');
+        }
+      })
+      .catch(() => append('暂未确认连接，可以回到 Clab 发消息重试。\r\n'))
+      .finally(() => {
+        if (isCurrent()) setState({ rechecking: false });
+      });
   };
 
-  // PTY 优先
-  try {
-    // 动态 require：node-pty 是原生模块，加载失败走管道兜底（terminal.ts 同款取舍）。
-    // 用 createRequire 而不是静态 import：node-pty 无 ESM 入口；它是 N-API 模块，
-    // Node/Electron 双 ABI 可用（terminal.ts 顶部已实测论证）。
-    const require2 = createRequire(import.meta.url);
-    const pty = require2('node-pty') as {
-      spawn(file: string, args: string[], opts: Record<string, unknown>): {
-        onData(cb: (chunk: string) => void): void;
-        onExit(cb: (e: { exitCode: number }) => void): void;
-        write(data: string): void;
-        kill(): void;
-      };
-    };
-    const proc = pty.spawn(command, args, {
-      name: 'xterm',
-      cols: 100,
-      rows: 30,
+  if (acpMethodId && target) {
+    const env: NodeJS.ProcessEnv = { ...process.env, ...target.env };
+    // 登录由 CLI 打开浏览器，并将 OAuth 回调限制在本机。
+    delete env.NO_BROWSER;
+    env.OAUTH_CALLBACK_HOST = '127.0.0.1';
+    env.GEMINI_CLI_NO_RELAUNCH = '1'; // 让取消登录只终止本次实际处理授权的进程
+    const child = spawn(target.command, [...target.prefixArgs, ...args], {
       cwd: os.tmpdir(),
-      env: process.env as Record<string, string>,
-    });
-    proc.onData(chunk => pushOutput(typeof chunk === 'string' ? chunk : String(chunk)));
-    proc.onExit(e => onExit(e.exitCode));
-    current = {
-      agentId,
-      kind: 'pty',
-      write: d => proc.write(d),
-      kill: () => proc.kill(),
-    };
-    setState({ pty: true });
-    return { started: true, pty: true };
-  } catch {
-    /* 落到管道版 */
-  }
-
-  // 管道兜底：交互式菜单不可用（如实标注），但「打印 URL → 回车」类流程可用
-  try {
-    const child: ChildProcess = spawn(command, args, {
-      cwd: os.tmpdir(),
+      env,
       shell: false,
-      windowsHide: false, // 登录要看输出，允许弹独立控制台（PTY 失败时的可见性兜底）
+      windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    child.stdout?.on('data', (d: Buffer) => pushOutput(d.toString('utf8')));
-    child.stderr?.on('data', (d: Buffer) => pushOutput(d.toString('utf8')));
-    child.on('error', (err: Error) => {
-      pushOutput(`\r\n[拉起失败：${err.message}]\r\n`);
+    const rpc = new JsonRpcStdio(child);
+    child.stderr.resume();
+    child.stdin.on('error', () => undefined);
+    child.on('error', () => {
+      append('无法启动 Gemini CLI，请检查安装后重试。');
       onExit(-1);
     });
-    child.on('close', code => onExit(code ?? -1));
-    current = {
-      agentId,
-      kind: 'pipe',
-      write: d => child.stdin?.write(d),
-      kill: () => child.kill(),
-    };
+    current = { agentId, kind: 'pipe', write: () => undefined, kill: () => child.kill() };
     setState({ pty: false });
+
+    void (async () => {
+      try {
+        const info = await rpc.request('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: 'clab', title: 'Clab', version: '1.0.0' },
+        }, 30_000) as { authMethods?: Array<{ id?: string }> } | null;
+        if (!info?.authMethods?.some(method => method.id === acpMethodId)) {
+          throw new Error('此版本的 Gemini CLI 不支持浏览器授权，请更新 Gemini CLI。');
+        }
+        await rpc.request('authenticate', { methodId: acpMethodId }, 330_000);
+        onExit(0);
+      } catch (err) {
+        if (!finished) {
+          // 协议报错可能带有登录地址，界面不记录 OAuth URL。
+          append(String((err as Error).message).replace(/https?:\/\/\S+/g, '').slice(0, 240));
+          onExit(-1);
+        }
+      } finally {
+        child.kill();
+      }
+    })();
     return { started: true, pty: false };
-  } catch (err) {
-    setState({ running: false, exitCode: -1 });
-    pushOutput(`[拉起失败：${(err as Error).message}]\r\n`);
-    current = null;
-    return { started: false, pty: false };
   }
+
+  const launchCommand = target?.command ?? command;
+  const launchArgs = target ? [...target.prefixArgs, ...args] : args;
+  const launchEnv = { ...process.env, ...target?.env };
+  if (qoderCli) {
+    // 让 Qoder 输出官方授权地址，由 Clab 打开浏览器。
+    launchEnv.BROWSER = 'www-browser';
+    launchEnv.FORCE_COLOR = '0';
+  }
+
+  if (!qoderCli) {
+    try {
+      // 动态 require：node-pty 是原生模块，加载失败走管道兜底（terminal.ts 同款取舍）。
+      // 用 createRequire 而不是静态 import：node-pty 无 ESM 入口；它是 N-API 模块，
+      // Node/Electron 双 ABI 可用（terminal.ts 顶部已实测论证）。
+      const require2 = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
+      const pty = require2('node-pty') as {
+        spawn(file: string, args: string[], opts: Record<string, unknown>): {
+          onData(cb: (chunk: string) => void): void;
+          onExit(cb: (e: { exitCode: number }) => void): void;
+          write(data: string): void;
+          kill(): void;
+        };
+      };
+      const proc = pty.spawn(launchCommand, launchArgs, {
+        name: 'xterm',
+        cols: 100,
+        rows: 30,
+        cwd: os.tmpdir(),
+        env: launchEnv as Record<string, string>,
+      });
+      proc.onData(chunk => append(typeof chunk === 'string' ? chunk : String(chunk)));
+      proc.onExit(e => onExit(e.exitCode));
+      current = {
+        agentId,
+        kind: 'pty',
+        write: d => proc.write(d),
+        kill: () => proc.kill(),
+      };
+      setState({ pty: true });
+      return { started: true, pty: true };
+    } catch {
+      /* 落到管道版 */
+    }
+  }
+
+  // Qoder 只通过浏览器交互。其他 Agent 的管道模式保留输入输出。
+  const onLaunchError = (err: Error) => {
+    if (!isCurrent() || finished) return;
+    if (qoderCli) setState({ browserFailure: 'launchFailed' });
+    append(`\r\n[拉起失败：${err.message}]\r\n`);
+    onExit(-1);
+  };
+  const startPipe = (): boolean => {
+    try {
+      const child: ChildProcess = spawn(launchCommand, launchArgs, {
+        cwd: os.tmpdir(),
+        env: launchEnv,
+        shell: false,
+        windowsHide: qoderCli,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      child.stdout?.on('data', (d: Buffer) => append(d.toString('utf8')));
+      child.stderr?.on('data', (d: Buffer) => append(d.toString('utf8')));
+      child.stdin?.on('error', () => undefined);
+      child.on('error', onLaunchError);
+      child.on('close', code => onExit(code ?? -1));
+      current = {
+        agentId,
+        kind: 'pipe',
+        write: d => child.stdin?.write(d),
+        kill: () => child.kill(),
+      };
+      return true;
+    } catch (err) {
+      onLaunchError(err as Error);
+      return false;
+    }
+  };
+
+  if (qoderCli) {
+    current = { agentId, kind: 'pipe', write: () => undefined, kill: () => onExit(-1) };
+    void (async () => {
+      const info = await registry.probeOne(agentId, true).catch(() => undefined);
+      if (!isCurrent() || finished) return;
+      if (info?.status.availability === 'ready') {
+        finished = true;
+        current = null;
+        setState({ running: false, checkingExisting: false, exitCode: 0, connectionVerified: true });
+        return;
+      }
+      setState({ checkingExisting: false });
+      startPipe();
+    })();
+    return { started: true, pty: false };
+  }
+  return { started: startPipe(), pty: false };
 }

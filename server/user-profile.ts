@@ -34,7 +34,7 @@ export type UserAvatarId = string;
 export interface UserProfile {
   /** 昵称。空串 = 不注入（不编一个默认名塞给 Agent） */
   nickname: string;
-  /** 头像预设 id。空串 = 用昵称首字兜底 */
+  /** 头像预设 id。空串表示使用默认的螃蟹头像。 */
   avatar: UserAvatarId;
   /**
    * 用户自己上传的图片头像（`/api/avatars/<file>`）。空串 = 没上传。

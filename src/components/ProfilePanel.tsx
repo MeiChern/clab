@@ -114,7 +114,6 @@ export function ProfilePanel() {
             nickname={profile.nickname}
             avatar={profile.avatar}
             image={profile.avatarImage}
-            size={72}
           />
         </div>
 
@@ -185,7 +184,8 @@ export function ProfilePanel() {
               />
             </div>
             <AvatarPickerGrid
-              value={profile.avatar}
+              forProfile
+              value={profile.avatarImage ? undefined : profile.avatar}
               onChange={id =>
                 void saveUserProfile({ avatar: id, avatarImage: '' }).catch(err =>
                   MessagePlugin.error(

@@ -184,17 +184,21 @@ export function isAcpSessionTimeout(message: string): boolean {
  * 出来：探测说 ready 却收到 401 = 登录态失效；本来就 needs-auth = 压根没登。
  * `wasReady` 由调用方从上一份状态取，这里不做任何猜测。
  */
-export function authDiagnosticFor(wasReady: boolean): 'auth_missing' | 'auth_expired' {
-  return wasReady ? 'auth_expired' : 'auth_missing';
+export function isMissingApiKey(message: string): boolean {
+  return /\b(?:no|missing)\s+(?:an?\s+)?api[ _-]?key\b|\bapi[ _-]?key\b.{0,12}\b(?:not set|not configured)\b|(?:未配置|缺少)\s*API\s*Key|API\s*Key\s*未配置/i.test(message);
+}
+
+export function authDiagnosticFor(wasReady: boolean, message = ''): 'auth_missing' | 'auth_expired' {
+  return wasReady && !isMissingApiKey(message) ? 'auth_expired' : 'auth_missing';
 }
 
 // ═══════════════ 真实健康度（canary，P1）═════════════════
 
-/** 一次真实检测的状态。checking → ok | failed；状态本身也会随探测被覆盖（诚实降级） */
+/** 一次真实检测的状态。checking → ok | failed。 */
 export interface CanaryState {
   state: 'checking' | 'ok' | 'failed';
   /** 本次检测的时刻（ISO）。频控与「上次检测时间」都读它 */
   at: string;
-  /** state === 'failed' 时携带归类结论；ok 时不带（ok 就是结论） */
+  /** 失败时是本次诊断，复检期间保留上一次真实诊断。 */
   diagnostic?: Diagnostic;
 }

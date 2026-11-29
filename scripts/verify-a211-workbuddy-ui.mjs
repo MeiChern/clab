@@ -271,6 +271,12 @@ try {
   // 整条 UI 闸门全红时先证明页面开了（ErrorBoundary 会让 20 条一起假红）
   ok(await page.locator('[data-settings-panel="login"]').count() === 1,
     '★ 设置页的登录分区真的渲染了（不是 ErrorBoundary 空白）');
+  const workbuddyToggle = page.locator('[data-credential-toggle="workbuddy"]');
+  const settingsSectionCount = await page.locator('[data-settings-section]').count();
+  eq(await workbuddyToggle.count(), 1, 'WorkBuddy 只有一条凭据行');
+  eq(await workbuddyToggle.getAttribute('aria-expanded'), 'false', 'WorkBuddy 默认折叠');
+  eq(await page.locator('[data-wb-state]').count(), 0, '折叠时不渲染版本列表');
+  await workbuddyToggle.click();
   await page.waitForSelector('[data-wb-state]', { timeout: 30000 });
   eq(await page.locator('[data-wb-state]').getAttribute('data-active-id'), '.workbuddy-ai',
     '页面上的生效版本与服务端一致');
@@ -320,10 +326,11 @@ try {
   await page.route('**/api/workbuddy-profiles', route => route.fulfill({
     status: 200, contentType: 'application/json', body: '{}',
   }));
-  await page.goto(`${base}/settings?section=login`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${base}/settings?section=login&agent=workbuddy`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-wb-error]', { timeout: 30000 });
-  eq(await page.locator('[data-settings-section]').count(), 8,
-    '★ 八个分区导航仍在（整页没被 ErrorBoundary 接管）');
+  eq(await workbuddyToggle.getAttribute('aria-expanded'), 'true', '深链接会展开 WorkBuddy 凭据');
+  eq(await page.locator('[data-settings-section]').count(), settingsSectionCount,
+    '★ 分区导航仍完整（整页没被 ErrorBoundary 接管）');
   ok(await page.locator('[data-settings-panel="login"]').count() > 0,
     '★ 登录分区仍渲染（肯定式，不只钉「没有 X」）');
   ok(await page.locator('[data-wb-state]').count() === 0,

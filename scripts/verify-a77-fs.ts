@@ -262,7 +262,7 @@ async function main() {
     );
     ok(app.includes('<WorkspacePanel'), '契约：App.tsx 挂载 WorkspacePanel');
     ok(
-      app.includes('onToggleWorkspace={toggleWorkspace}'),
+      app.includes('onToggleWorkspace={openWorkspace}'),
       '契约：开关常传（展开/收起入口由头部与面板栏头按状态分工，C2 抽屉）'
     );
 

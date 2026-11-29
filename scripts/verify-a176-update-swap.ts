@@ -38,9 +38,10 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import path, { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 
 import { SWAP_HELPER_SOURCE } from '../electron/updater/swap-helper-source';
 import { clearApplyArtifacts } from '../electron/updater/apply-artifacts';
@@ -84,6 +85,53 @@ interface Sandbox {
 
 const OLD = 'OLD-ASAR-1.0.5';
 const NEW = 'NEW-ASAR-1.0.9';
+
+function packagedDataPath(appData: string, packageName: string, override?: string): string {
+  const env: Record<string, string> = override ? { CLAB_USER_DATA_DIR: override } : {};
+  let userData = join(appData, packageName);
+  const stop = Symbol('bootstrap paths ready');
+  const bootstrap = readFileSync(join(process.cwd(), 'electron', 'bootstrap.cjs'), 'utf8');
+  try {
+    runInNewContext(`(function () {\n${bootstrap}\n})()`, {
+      require(id: string) {
+        if (id === './startup-log.cjs') throw stop;
+        if (id === 'node:path') return path;
+        if (id === 'node:fs') return fs;
+        if (id === 'electron') return {
+          app: {
+            isPackaged: true,
+            getPath: (name: string) => name === 'appData' ? appData : userData,
+            setPath: (_name: string, value: string) => { userData = value; },
+          },
+        };
+        throw new Error(id);
+      },
+      process: { argv: [], env },
+    });
+  } catch (error) {
+    if (error !== stop) throw error;
+  }
+  return env.CLAB_DATA_DIR;
+}
+
+function checkUserDataAcrossVersions(sb: Sandbox) {
+  const appData = join(sb.base, 'appData');
+  const profile = packagedDataPath(appData, 'Clab');
+  const fixtures = {
+    'preferences.json': '{"theme":"dark"}',
+    'ssh-hosts.json': '[{"id":"saved-host","name":"Lab","destination":"dev@lab"}]',
+    'remote-chat.json': '{"enabled":true,"devices":[]}',
+  };
+  for (const [name, content] of Object.entries(fixtures)) writeFileSync(join(profile, name), content);
+  return () => {
+    const upgraded = packagedDataPath(appData, 'Clab Renamed 2');
+    ok(upgraded === profile, '应用名称变化时仍打开原用户数据目录');
+    ok(Object.entries(fixtures).every(([name, content]) => readText(join(upgraded, name)) === content),
+      '版本交换后偏好、SSH 主机和远程连接文件逐字节保留');
+    const custom = join(sb.base, 'isolated-profile');
+    ok(packagedDataPath(appData, 'Clab Renamed 2', custom) === custom, '明确指定的数据目录仍然隔离');
+  };
+}
 
 function makeSandbox(label: string, healthTimeoutMs: number, lockTimeoutMs: number): Sandbox {
   const base = mkdtempSync(join(tmpdir(), `clab a176 ${label} 空格 `));
@@ -236,6 +284,7 @@ function cleanup(sb: Sandbox): void {
 async function scenarioA(): Promise<void> {
   console.log('\n[A] 目标文件被短时占用 → 重试后必须换成功');
   const sb = makeSandbox('A', 8_000, 6_000);
+  const checkUserData = checkUserDataAcrossVersions(sb);
   const sentinel = join(sb.base, 'locker.ready');
   const locker = startLocker(sb.target, 2_500, sentinel);
   await waitFor(() => existsSync(sentinel), 8_000);
@@ -258,12 +307,14 @@ async function scenarioA(): Promise<void> {
   ok(!existsSync(sb.backup), '确认后删除 .bak 备份');
   ok(!existsSync(sb.staged), '确认后清掉暂存包');
   ok(!existsSync(sb.helper) && !existsSync(sb.jobPath), '确认后清理 helper 与 job 临时文件');
+  checkUserData();
   cleanup(sb);
 }
 
 async function scenarioB(): Promise<void> {
   console.log('\n[B] 新版本不写健康文件 → 必须自动回滚');
   const sb = makeSandbox('B', 2_500, 6_000);
+  const checkUserData = checkUserDataAcrossVersions(sb);
   const { child } = startHelper(sb);
   await waitFor(() => readText(sb.target) === NEW, 8_000);
   ok(readText(sb.target) === NEW, '先完成交换再等健康文件');
@@ -271,6 +322,7 @@ async function scenarioB(): Promise<void> {
 
   const marker = readMarker(sb);
   ok(readText(sb.target) === OLD, '健康超时后恢复旧 asar', readText(sb.target));
+  checkUserData();
   ok(marker.state === 'rolled-back', '标记为 rolled-back', JSON.stringify(marker));
   ok(marker.version === '1.0.9', '回滚标记里带版本号（界面要用它解释）', marker.version);
   ok(!existsSync(sb.backup), '回滚后 .bak 已被消费');

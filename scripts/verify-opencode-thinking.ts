@@ -24,7 +24,11 @@
 
 // 必须先于所有 server/** import：把 CLAB_DATA_DIR 指向临时目录，绝不触碰真实 data/
 import './lib/temp-data-dir.js';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { CliAdapter } from '../server/agents/adapters/cli.js';
 import { findDef } from '../server/agents/definitions.js';
+import { isOpenCodeQuotaQuestion, openCodeFreeLimitReader, readOpenCodeFreeLimit } from '../server/agents/opencode-free-limit.js';
 import type { AgentEvent } from '../server/agents/types.js';
 
 const failures: string[] = [];
@@ -85,6 +89,70 @@ console.log('\n[3] 清单自洽');
 const caps = def.descriptor.eventCapabilities ?? [];
 ok(caps.includes('thinking'), 'descriptor 声明 thinking', caps.join(','));
 ok(def.descriptor.kind === 'cli' && !!def.cli, 'kind=cli 且真的挂了 cli 规范');
+
+console.log('\n[5] OpenCode 免费额度耗尽');
+const freeModel = 'opencode/deepseek-v4.1-flash-free';
+const freeArgs = def.cli.buildArgs('你好', { model: freeModel });
+ok(freeArgs.includes('--print-logs') && freeArgs[freeArgs.indexOf('--log-level') + 1] === 'ERROR',
+  '免费模型启用原生错误诊断，带版本点的模型名可识别');
+ok(!args2.includes('--print-logs'), '其他模型保留原有 CLI 参数');
+const stamp = '2026-11-29T10:30:16';
+const logPrefix = `ERROR ${stamp} +843ms service=llm providerID=opencode modelID=deepseek-v4.1-flash-free `;
+const request = { messages: [{ content: 'PRIVATE_PROMPT' }] };
+const record = (errorType: string, statusCode = 429) => logPrefix + JSON.stringify({
+  statusCode,
+  responseHeaders: { date: 'Sun, 29 Nov 2026 10:30:11 GMT', 'retry-after': '48589' },
+  responseBody: JSON.stringify({ error: { type: errorType } }),
+  requestBodyValues: request,
+}) + '\n';
+const freeLimitLog = record('FreeUsageLimitError');
+const limitReader = openCodeFreeLimitReader(freeModel);
+const expectedRetry = Date.parse('2026-11-30T00:00:00Z');
+ok(!limitReader(record('RateLimitError')) && !limitReader(record('FreeUsageLimitError', 503)),
+  '普通 429 和服务故障不会被当作免费额度耗尽');
+ok(!openCodeFreeLimitReader('opencode/other-free')(freeLimitLog), '诊断只用于本次模型');
+ok(!limitReader(freeLimitLog.slice(0, 101)) && limitReader(freeLimitLog.slice(101))?.retryAt === expectedRetry,
+  '跨块日志可读，Retry-After 以服务端 Date 为基准');
+ok(isOpenCodeQuotaQuestion('你的额度有多少') && !isOpenCodeQuotaQuestion('写一段关于你的额度有多少的文案'),
+  '只匹配单独的额度查询');
+
+const cli = new CliAdapter({
+  ...def,
+  backendHosts: undefined,
+  cli: {
+    ...def.cli,
+    bin: process.execPath,
+    buildArgs: prompt => ['--eval', prompt === 'limit'
+      ? `process.stderr.write(${JSON.stringify(freeLimitLog)}); setInterval(() => {}, 60_000);`
+      : `process.stdout.write(${JSON.stringify(JSON.stringify({ type: 'text', part: { text: '正常回复' } }) + '\n')});`],
+  },
+});
+const started = Date.now();
+const events: AgentEvent[] = [];
+for await (const event of cli.send({
+  sessionId: 'free-limit', prompt: 'limit', model: freeModel, signal: AbortSignal.timeout(10_000),
+})) events.push(event);
+const errors = events.filter(event => event.type === 'error');
+ok(errors.length === 1 && /免费额度已用完/.test(errors[0].message) &&
+  !JSON.stringify(events).includes('PRIVATE_PROMPT') && Date.now() - started < 10_000,
+  '额度耗尽会终止 CLI 重试，且错误消息不包含原生请求内容');
+
+process.env.XDG_DATA_HOME = process.env.CLAB_DATA_DIR;
+const logDir = join(process.env.XDG_DATA_HOME!, 'opencode', 'log');
+mkdirSync(logDir, { recursive: true });
+writeFileSync(join(logDir, '2026-11-29T103004.log'), freeLimitLog.replaceAll('v4.1-flash-free', 'v4.1-test-free'));
+const storedModel = 'opencode/deepseek-v4.1-test-free';
+ok(readOpenCodeFreeLimit(storedModel, expectedRetry - 1)?.retryAt === expectedRetry,
+  '重启后仍能从本机日志读取同一模型的有效记录');
+ok(!readOpenCodeFreeLimit(storedModel, expectedRetry) && !readOpenCodeFreeLimit('opencode/other-free', expectedRetry - 1),
+  '到达最早重试时间或切换模型后不再使用原记录');
+
+const recovered: AgentEvent[] = [];
+for await (const event of cli.send({
+  sessionId: 'free-recovery', prompt: 'recovery', model: freeModel, signal: AbortSignal.timeout(10_000),
+})) recovered.push(event);
+ok(recovered.some(event => event.type === 'text' && event.content === '正常回复') &&
+  recovered.every(event => event.type !== 'error'), '免费模型有正常响应时继续走原有结构化输出');
 
 console.log(`\n${total - failures.length}/${total} 通过`);
 if (failures.length > 0) {

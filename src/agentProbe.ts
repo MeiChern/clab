@@ -1,4 +1,4 @@
-import type { AgentStatus } from './types';
+import type { AgentStatus, RegisteredAgent } from './types';
 import { api } from './api';
 
 /** 与 server/agents/registry.ts 的 `ProbeFailureReason` 同源（四类，不含凭据态） */
@@ -18,6 +18,7 @@ export interface SingleProbeResponse {
   agentId: string;
   ok: boolean;
   status: AgentStatus;
+  health?: Pick<RegisteredAgent, 'status' | 'diagnostic' | 'canary'>;
   durationMs: number;
   probedAt: string;
   reason?: AgentProbeReason;
@@ -92,9 +93,9 @@ export function describeProbeFeedback(fb?: AgentProbeFeedback): string {
 export interface SingleProbeRunnerDeps {
   /** 注入后可在闸门里完全离线执行，不依赖真实 HTTP */
   fetchImpl?: FetchLike;
-  onStart: (agentId: string) => void;
+  onStart?: (agentId: string) => void;
   onSuccess: (agentId: string, data: SingleProbeResponse) => void;
-  onFailure: (agentId: string, feedback: AgentProbeFeedback) => void;
+  onFailure?: (agentId: string, feedback: AgentProbeFeedback) => void;
   now?: () => number;
 }
 
@@ -117,7 +118,7 @@ export function createSingleProbeRunner(
     const existing = inflight.get(agentId);
     if (existing) return existing;
 
-    deps.onStart(agentId);
+    deps.onStart?.(agentId);
     const startedAt = now();
 
     const task = (async (): Promise<SingleProbeResponse | null> => {
@@ -133,7 +134,7 @@ export function createSingleProbeRunner(
 
         if (!response.ok) {
           const message = (payload as { error?: string }).error || `HTTP ${response.status}`;
-          deps.onFailure(agentId, {
+          deps.onFailure?.(agentId, {
             state: 'done',
             ok: false,
             reason: 'unknown',
@@ -148,7 +149,7 @@ export function createSingleProbeRunner(
         deps.onSuccess(agentId, data);
         return data;
       } catch (error) {
-        deps.onFailure(agentId, {
+        deps.onFailure?.(agentId, {
           state: 'done',
           ok: false,
           reason: 'unknown',

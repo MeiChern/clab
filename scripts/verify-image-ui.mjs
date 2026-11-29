@@ -14,7 +14,8 @@
  *   [3] 图下的提示词/尺寸/模型说明可见
  *   [4] 加载失败的图走降级界面（提示「图像无法加载」），而不是留个裂图
  *   [5] 生图消息用专属头像（不是会话绑定 Agent 的头像）
- *   [6] 输入区切成生图模式（生图模型 + 尺寸选择器）
+ *   [6] 单次生图、失败保留原始输入
+ *   [7] 设置页保存 API Key、模型和尺寸
  *   [7] 全程无控制台错误
  *
  * 运行：node scripts/verify-image-ui.mjs（需先 npm run build）
@@ -52,20 +53,21 @@ const MODELS = [{ modelId: 'zai/glm-4.7', name: 'GLM-4.7', description: '默认'
 
 const NOW = new Date().toISOString();
 
-/** 生图会话：scenario_id = 'image' → 前端进入生图模式 */
+/** 普通会话里可以保留历史生图结果。 */
 const SESSIONS = [
   {
     id: 'img1',
     title: '生图：一只戴墨镜的橘猫',
     agent_id: 'hermes',
-    model: 'cogview-3-flash',
+    model: 'zai/glm-4.7',
     kind: 'direct',
     agent_ids: null,
     orchestration: null,
     cwd: null,
-    scenario_id: 'image',
+    scenario_id: null,
     system_prompt: null,
     created_at: NOW,
+    updated_at: NOW,
   },
 ];
 
@@ -92,7 +94,9 @@ const MESSAGES = [
     }],
   },
   {
-    id: 'u2', session_id: 'img1', role: 'user', content: '再来一张不存在的',
+    id: 'u2', session_id: 'img1', role: 'user', content: '再来一张不存在的\n\n[附件]\n' +
+      '- /clab/chat-attachments/00000000000000000000000000000001.png\n' +
+      '- /clab/chat-attachments/00000000000000000000000000000002.png',
     model: null, author_agent_id: null, created_at: NOW, tool_calls: null, images: null,
   },
   {
@@ -139,38 +143,73 @@ const server = createServer(async (req, res) => {
     res.writeHead(500).end(String(e));
   }
 });
-await new Promise(r => server.listen(0, '127.0.0.1', r));
-const base = `http://127.0.0.1:${server.address().port}`;
+const preview = process.env.CLAB_WEB_PREVIEW_URL;
+if (!preview) await new Promise(r => server.listen(0, '127.0.0.1', r));
+const base = preview || `http://127.0.0.1:${server.address().port}`;
 await mkdir(OUT, { recursive: true });
 
 const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 2 });
 
+let imageOutcome = 'missing-key';
+let imagePrompt = '';
+let textPrompt = '';
+let imageSettings = {
+  provider: '智谱 CogView', keySource: null, model: 'cogview-3-flash', size: '1024x1024',
+};
+let settingsRequest;
+
 await ctx.route('**/api/**', async route => {
   const url = route.request().url();
+  const pathname = new URL(url).pathname;
   const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
 
   // 图片：一张真图、一张 404（用来验证降级界面）
-  if (url.includes('/api/images/ok.png')) {
+  if (url.includes('/api/images/ok.png') || /^\/api\/chat\/attachment-image\/[a-f0-9]{32}\.png$/.test(pathname)) {
     return route.fulfill({ status: 200, contentType: 'image/png', body: PNG });
   }
   if (url.includes('/api/images/missing.png')) {
     return route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
   }
 
-  if (url.includes('/api/chat') || url.includes('/api/image')) {
-    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'data: {"type":"done"}\n' });
+  if (pathname === '/api/image/settings') {
+    if (route.request().method() === 'PUT') {
+      settingsRequest = route.request().postDataJSON();
+      imageSettings = { ...imageSettings, keySource: 'settings', model: settingsRequest.model, size: settingsRequest.size };
+    }
+    return json(imageSettings);
+  }
+  if (pathname === '/api/image') {
+    imagePrompt = route.request().postDataJSON().prompt;
+    if (imageOutcome === 'missing-key') {
+      return route.fulfill({ status: 400, contentType: 'application/json',
+        body: JSON.stringify({ error: '未配置智谱 API Key。请在 Clab「设置 → 生图」中配置。' }) });
+    }
+    const events = [{ type: 'init', sessionId: 'img1', assistantMessageId: 'image-' + imageOutcome, model: imageSettings.model }];
+    if (imageOutcome === 'failed') events.push({ type: 'error', message: '生图服务不可达' });
+    else events.push({ type: 'image', images: [{ url: '/api/images/ok.png', model: imageSettings.model }] }, { type: 'done' });
+    return route.fulfill({ status: 200, contentType: 'text/event-stream',
+      body: events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('') });
+  }
+  if (pathname === '/api/chat') {
+    textPrompt = route.request().postDataJSON().message;
+    return route.fulfill({ status: 503, contentType: 'application/json',
+      body: JSON.stringify({ error: '会话暂时不可用' }) });
   }
   if (url.includes('/api/permission-response')) return json({ ok: true });
   if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
   if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: AGENTS });
+  if (/\/api\/agents\/[^/]+\/models$/.test(pathname)) return json({ models: MODELS, selectable: true, defaultModel: MODELS[0].modelId });
   if (/\/api\/models/.test(url)) return json({ models: MODELS });
-  if (/\/api\/sessions\/[^/]+$/.test(url)) return json({ session: SESSIONS[0], messages: MESSAGES });
-  if (/\/api\/sessions/.test(url)) return json({ sessions: SESSIONS });
+  if (pathname === '/api/sessions/img1') return json({ session: SESSIONS[0], messages: MESSAGES });
+  if (pathname === '/api/sessions') return json({ sessions: SESSIONS });
+  if (pathname.endsWith('/forwards')) return json({ forwards: [] });
+  if (pathname === '/api/runs/active') return json({ runs: [], researchSessionIds: [] });
   return json({});
 });
 
 const page = await ctx.newPage();
+page.setDefaultTimeout(8000);
 /**
  * 记录控制台错误。
  *
@@ -191,8 +230,7 @@ async function shot(name) {
 }
 
 await page.goto(base + '/chat/img1', { waitUntil: 'networkidle' });
-// 等图片加载状态稳定（成功那张 onLoad、失败那张 onError）
-await page.waitForTimeout(2000);
+await page.getByText('图像无法加载', { exact: false }).waitFor();
 
 console.log('\n[1] 生图气泡渲染');
 const bubbles = await page.locator('[data-image-bubble]').count();
@@ -216,31 +254,89 @@ console.log('\n[4] 加载失败降级');
 ok((await page.getByText('图像无法加载', { exact: false }).count()) === 1, '失效图走降级界面');
 ok((await page.getByText('尝试打开原始链接', { exact: false }).count()) === 1, '降级界面给出原始链接入口');
 
+const attachments = page.locator('[data-user-attachments] [data-chat-image-gallery]');
+await attachments.scrollIntoViewIfNeeded();
+await attachments.locator('img').last().waitFor();
+const decodedAttachments = await attachments.locator('img').evaluateAll(async images => {
+  await Promise.all(images.map(image => image.decode()));
+  return images.filter(image => image.naturalWidth > 0).length;
+});
+ok(decodedAttachments === 2, '同一条用户消息里的两张图片都显示缩略图');
+await attachments.getByRole('button').first().click();
+await page.locator('.tc-chat-image-preview img').last().waitFor();
+await page.keyboard.press('Escape');
+await page.locator('.tc-chat-image-preview img').last().waitFor({ state: 'detached' });
+const originalViewport = page.viewportSize();
+await page.setViewportSize({ width: 390, height: 780 });
+const narrow = await attachments.boundingBox();
+ok(narrow?.width > 0 && narrow.x >= 0 && narrow.x + narrow.width <= 391, '窄窗口中的图片附件保持在会话内');
+await page.setViewportSize(originalViewport);
+
 console.log('\n[5] 生图消息专属头像');
-const imageAvatars = await page.locator('[title="图像生成"]').count();
+const imageAvatars = await page.locator('[data-msg-header] [title="图像生成"]').count();
 ok(imageAvatars === 2, '两条生图消息都用专属头像（不是 Hermes 头像）', `count=${imageAvatars}`);
 
-console.log('\n[6] 输入区切到生图模式');
-// TDesign 的 Select 把选中项渲染成 <input> 的 value（不是文本节点），
-// 所以这里读 value 而不是用 getByText —— 后者对 Select 是无效断言。
-const selectValues = await page.evaluate(() =>
-  Array.from(document.querySelectorAll('.t-select input.t-input__inner')).map(el => el.value)
-);
-ok(selectValues.includes('CogView-3-Flash'), '生图模型选择器已渲染且选中默认模型', selectValues.join(' | '));
-ok(selectValues.includes('正方形 1024×1024'), '尺寸选择器已渲染且选中默认正方形', selectValues.join(' | '));
-ok(!selectValues.includes('GLM-4.7'), '生图模式下不再显示文本模型选择器', selectValues.join(' | '));
+console.log('\n[6] 单次生图与失败恢复');
+ok(await page.locator('[data-image-mode-toggle]').count() === 0, '对话区没有生图模式按钮');
+ok((await page.locator('[data-model-trigger]').innerText()).includes('GLM-4.7'), '对话区保留文本模型');
+const input = page.locator('t-chat-sender textarea');
+const send = page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last();
+async function submit(draft, endpoint) {
+  await input.fill(draft);
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === endpoint),
+    send.click(),
+  ]);
+  await page.locator('[data-send-ready]').waitFor();
+}
+const missingKeyDraft = '/生图 海上的日落';
+await submit(missingKeyDraft, '/api/image');
+ok(imagePrompt === '海上的日落', '命令只把图像描述发给生图接口');
+ok(await input.inputValue() === missingKeyDraft, '缺少密钥时保留完整草稿');
+imageOutcome = 'failed';
+const failingDraft = '/image 远山与灯塔';
+await submit(failingDraft, '/api/image');
+ok(await input.inputValue() === failingDraft, '生成中途失败保留完整草稿');
+imageOutcome = 'success';
+await Promise.all([
+  page.waitForResponse(response => new URL(response.url()).pathname === '/api/image'),
+  send.click(),
+]);
+await page.locator('[data-image-bubble]').last().waitFor();
+await page.waitForFunction(() => document.querySelector('t-chat-sender')?.shadowRoot
+  ?.querySelector('t-textarea')?.shadowRoot?.querySelector('textarea')?.value === '');
+ok(await input.inputValue() === '', '收到生成图片后清空原草稿');
+const textDraft = '请整理这段文字';
+await submit(textDraft, '/api/chat');
+ok(textPrompt === textDraft && await input.inputValue() === textDraft, '普通消息仍走对话接口，发送被拒时恢复草稿');
 await shot('image-chat');
 
-console.log('\n[7] 控制台');
-const others = errors.filter(e => !e.url.includes('missing.png'));
+console.log('\n[7] 设置页配置');
+await page.goto(base + '/settings?section=image');
+const panel = page.locator('[data-settings-panel="image"]');
+const keyInput = panel.locator('input[type="password"]');
+await keyInput.fill('fixture-image-key');
+await panel.getByRole('combobox', { name: '尺寸' }).click();
+await panel.getByRole('option', { name: '竖版 768×1344', exact: true }).click();
+await panel.getByRole('button', { name: '保存', exact: true }).click();
+await panel.getByText('已保存', { exact: true }).waitFor();
+ok(settingsRequest?.apiKey === 'fixture-image-key' && settingsRequest?.size === '768x1344', '设置保存 API Key 与默认尺寸');
+await page.reload();
+await panel.getByRole('combobox', { name: '尺寸' }).waitFor();
+ok(await keyInput.inputValue() === '' && (await panel.getByRole('combobox', { name: '尺寸' }).innerText()).includes('768×1344'),
+  '刷新后保留默认尺寸且不回显密钥');
+
+console.log('\n[8] 控制台');
+const others = errors.filter(e => !e.url.includes('missing.png') &&
+  !(e.text.includes('Failed to load resource') && /\/api\/(image|chat)$/.test(e.url)));
 ok(
   errors.some(e => e.url.includes('missing.png')),
   '夹具中的失效图确实走了加载失败路径'
 );
-ok(others.length === 0, '除预期的失效图 404 外无其它控制台错误', others.map(e => e.text).slice(0, 3).join(' | ').slice(0, 200));
+ok(others.length === 0, '除模拟的接口与图片加载失败外无其它控制台错误', others.map(e => e.text).slice(0, 3).join(' | ').slice(0, 200));
 
 await browser.close();
-server.close();
+if (!preview) server.close();
 
 if (failures.length > 0) {
   console.error(`\n✗ 生图消息渲染断言：${checks.total - failures.length}/${checks.total} 通过，${failures.length} 条失败`);

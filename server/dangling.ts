@@ -233,7 +233,7 @@ function probeOpencode(resumeToken: string): OpencodeProbe {
 }
 
 /** 退路：按 chat.db 里最后一条助手消息是否失败来判断（保守，宁多问一句） */
-function probeLocal(rows: HistorySourceRow[]): DanglingTurn | null {
+export function findLocalDanglingTurn(rows: HistorySourceRow[]): DanglingTurn | null {
   const list = rows.filter(r => r.role === 'user' || r.role === 'assistant');
   if (list.length === 0) return null;
 
@@ -288,7 +288,7 @@ export function findDanglingTurn(
   // 但**本地「看起来健康」不等于答完了** —— opencode 的 question 工具在
   // 非交互 run 下失败时，那一轮往往有正文，块里也不一定留痕；
   // 真相只在 CLI 自己的会话库里。所以本地为空时也要继续往下问 CLI。
-  const local = probeLocal(rows);
+  const local = findLocalDanglingTurn(rows);
 
   // 「问不出去」的证据在块里，比 CLI 会话库的 answered 更硬：
   // 即使 CLI 最后写了正文，那一轮也是模型在没等到人回答的情况下自己继续的。

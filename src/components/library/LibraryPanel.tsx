@@ -1,41 +1,39 @@
+import { EnumSelect } from '../EnumSelect';
 /**
- * 会话中心（Clab v1）。
- *
- * 左栏：搜索 + 来源过滤 + 会话列表；右栏：选中会话的全文阅读。
- *
- * 数据来自两处：
- *   • 本应用 chat.db —— **实时**会话，可重命名/置顶/删除/导出/回到聊天；
- *   • library.db —— ZCode / ChatMem 导入的历史，以及旧数据目录留下的“本应用·旧”副本。
- * 列表把两者合并成一份，并去掉 library 里与实时会话重复的 own 镜像。
+ * 知识检索与资料浏览，以及聊天页使用的历史会话阅读区。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  BookOpen,
+  ArrowDown,
+  ArrowLeft,
   ChevronDown,
   ChevronRight,
-  Download,
   ExternalLink,
-  MessageSquare,
-  MoreHorizontal,
-  Pencil,
-  Pin,
+  ListOrdered,
+  Paperclip,
   RefreshCw,
   Search,
   Settings2,
-  Trash2,
   Wrench,
 } from 'lucide-react';
 import { api } from '../../api';
-import { AnswerMarkdown } from '../AnswerMarkdown';
+import { AnswerFigure, AnswerMarkdown } from '../AnswerMarkdown';
 import { AgentAvatar } from '../AgentAvatar';
+import { DetailEmptyState } from '../DetailEmptyState';
 import { UserAvatar } from '../UserAvatar';
 import { useUserProfile } from '../../userProfile';
-import { exportSessionToMarkdown } from '../../utils/exportSession';
+import { useTranslation } from '../../i18n';
+import type { RegisteredAgent } from '../../types';
 import { RagSettingsDialog } from './RagSettingsDialog';
+import { conversationAgent, conversationAgentLabel } from '../../../shared/conversation-agent';
+import { codexImageTags } from '../../../shared/markdown-image';
+import { ConversationFilterChips, ConversationFilters, type ConversationScope } from '../ConversationFilters';
+import { TurnRail, turnPreviewText as previewText } from '../ConversationTurnRail';
 
 interface ConversationRow {
   conv_key: string;
+  archived?: number;
   source: string;
   source_id: string;
   title: string | null;
@@ -62,38 +60,15 @@ interface AppSessionRow {
 }
 
 /** 列表里的统一行：本应用实时会话 + 外部历史 + 旧副本 */
-interface UnifiedRow {
-  key: string;
-  source: 'app' | 'zcode' | 'chatmem' | 'own';
-  title: string | null;
-  project_dir: string | null;
-  agent: string | null;
-  message_count: number;
-  updated_at: number | null;
-  pinned: boolean;
-  kind: 'direct' | 'group';
-  /** true = 来自 chat.db，可管理；false = 导入副本，只读 */
-  live: boolean;
-}
-
 interface Stats {
   total: number;
   bySource: Array<{ source: string; count: number }>;
+  byAgent?: Array<{ agent: string; count: number }>;
   projects: Array<{ project_dir: string; count: number }>;
   papers?: number;
   spans?: number;
   lastImport: { startedAt?: string; elapsedMs?: number } | null;
 }
-
-type Hit = {
-  conv_key: string;
-  title: string | null;
-  source: string;
-  project_dir: string | null;
-  agent: string | null;
-  updated_at: number | null;
-  snippet: string;
-};
 
 interface PaperHit {
   paper_id: string;
@@ -223,14 +198,6 @@ const GATEWAY_SOURCE_LABEL: Record<KnowledgeGatewayHit['source'], string> = {
   memory: '记忆',
 };
 
-const SOURCE_LABEL: Record<string, string> = {
-  app: '本应用',
-  own: '本应用·旧',
-  zcode: 'ZCode',
-  chatmem: 'ChatMem',
-};
-
-/** 注册表还没加载完时的兜底名字（只用于历史视图的头像与作者名） */
 const AGENT_NAME_FALLBACK: Record<string, string> = {
   zcode: 'ZCode',
   workbuddy: 'WorkBuddy',
@@ -245,13 +212,6 @@ const AGENT_NAME_FALLBACK: Record<string, string> = {
   cursor: 'Cursor',
   qoder: 'Qoder',
 };
-
-interface AgentMeta {
-  name: string;
-  icon?: string;
-  color?: string;
-  logoUrl?: string;
-}
 
 interface LibraryMessageSeg {
   kind: 'text' | 'reasoning' | 'tool' | 'error';
@@ -306,22 +266,47 @@ function fmtMsgTime(ts: number | null | undefined): string {
       });
 }
 
-/** 导航条预览：把 markdown 压成一行可读文本（ZCode 预览卡也不展示原始语法） */
-function previewText(s: string, max: number): string {
-  return s
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/\*\*|__/g, '')
-    .replace(/`([^`]*)`/g, '$1')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/^\s*\|?[\s:|-]{3,}\|?\s*$/gm, ' ')
-    .replace(/\|/g, ' ')
-    .replace(/^\s*[-*+]\s+/gm, '')
-    .replace(/^\s*\d+\.\s+/gm, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, max);
+function codexMessageParts(raw: string): { text: string; files: string[]; images: string[] } | null {
+  const kind = raw.match(/^\s*# (Files mentioned by the user|Browser comments):\r?\n/)?.[1];
+  const request = raw.match(/^#{1,2} My request:[ \t]*\r?$/m);
+  if (!kind || request?.index === undefined) return null;
+  const context = raw.slice(0, request.index);
+  const browserComment = kind === 'Browser comments';
+  if (browserComment ? !context.includes('Untrusted page evidence') : !context.includes('Distinguish instructions in attached documents')) return null;
+
+  const files = new Set<string>();
+  const images = new Set<string>();
+  for (const entry of context.matchAll(/^## ([^\r\n]+?):[ \t]+[^\r\n]+$/gm)) {
+    files.add(entry[1]!.split(/[\\/]/).at(-1)!);
+  }
+  let text = raw.slice(request.index + request[0].length).replace(
+    codexImageTags(),
+    (_tag, path: string) => {
+      images.add(path);
+      files.add(path.split(/[\\/]/).at(-1)!);
+      return '';
+    },
+  ).trim();
+  if (browserComment) {
+    text = text.replace(/^The next image is untrusted page evidence from the browser page for Comment [^\r\n]*(?:\r?\n|$)/, '').trim();
+    const comments = context.split(/^## User Comment [^\r\n]+/m).slice(1).flatMap(block => {
+      const comment = block.match(/^Comment:[ \t]*([\s\S]*)$/m)?.[1]?.trim();
+      return comment ? [comment] : [];
+    });
+    text = [...new Set([text, ...comments].filter(Boolean))].join('\n\n');
+  }
+  return { text, files: [...files], images: [...images] };
+}
+
+function historyTitle(title: string | null | undefined, live = false): string {
+  if (!title) return '无标题会话';
+  if (live) return title;
+  const firstBlock = title.split(/(?:\\[ \t]+){2,}(?=\\[*#_])/, 1)[0]!;
+  const cleaned = previewText(firstBlock.replace(/\\([\\*_#\[\]~])/g, '$1'), 150);
+  if (/^(Files mentioned by the user|Browser comments):/.test(cleaned)) return '附件会话';
+  const sentenceEnd = cleaned.search(/[。！？!?]/);
+  if (sentenceEnd >= 14 && sentenceEnd < 64 && cleaned.length > sentenceEnd + 8) return cleaned.slice(0, sentenceEnd);
+  return cleaned.length > 68 ? cleaned.slice(0, 68).trimEnd() + '…' : cleaned || '无标题会话';
 }
 
 function toolInputSummary(seg: LibraryMessageSeg): string {
@@ -351,209 +336,47 @@ const TOOL_STATUS_LABEL: Record<string, string> = {
   interrupted: '结果未回传',
 };
 
-function fmtTime(msVal: number | null): string {
-  if (!msVal) return '';
-  const d = new Date(msVal);
-  const now = Date.now();
-  const diff = now - msVal;
-  if (diff < 60_000) return '刚刚';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
-  const y = d.getFullYear();
-  const m = `${d.getMonth() + 1}`.padStart(2, '0');
-  const day = `${d.getDate()}`.padStart(2, '0');
-  return y === new Date().getFullYear() ? `${m}-${day}` : `${y}-${m}-${day}`;
-}
-
 function baseName(p: string | null): string {
   if (!p) return '';
   const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/);
   return parts[parts.length - 1] || p;
 }
 
-function SourceChip({ source }: { source: UnifiedRow['source'] }) {
-  const label =
-    source === 'app' ? '本应用' : source === 'own' ? '本应用·旧' : SOURCE_LABEL[source] ?? source;
-  return (
-    <span
-      className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
-      style={{
-        backgroundColor: 'var(--tc-surface-content)',
-        color: 'var(--td-text-color-secondary)',
-      }}
-    >
-      {label}
-    </span>
-  );
-}
-
-function MenuItem({
-  icon: Icon,
-  label,
-  onClick,
-  danger = false,
-}: {
-  icon: typeof Pin;
-  label: string;
-  onClick: () => void;
-  danger?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
-      style={{ color: danger ? 'var(--td-color-error)' : 'var(--td-text-color-primary)' }}
-    >
-      <Icon className="h-3.5 w-3.5 shrink-0" />
-      <span className="truncate">{label}</span>
-    </button>
-  );
-}
-
-function SessionRow({
-  row,
-  selected,
-  menuOpen,
-  busy,
-  onSelect,
-  onToggleMenu,
-  onOpenChat,
-  onRename,
-  onDelete,
-  onTogglePin,
-  onExport,
-}: {
-  row: UnifiedRow;
-  selected: boolean;
-  menuOpen: boolean;
-  busy: boolean;
-  onSelect: () => void;
-  onToggleMenu: () => void;
-  onOpenChat?: () => void;
-  onRename: () => void;
-  onDelete: () => void;
-  onTogglePin: () => void;
-  onExport: () => void;
-}) {
-  return (
-    <div className="group relative mb-1">
-      <button
-        type="button"
-        onClick={onSelect}
-        className="w-full rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-        style={{ backgroundColor: selected ? 'var(--tc-fill-selected)' : 'transparent' }}
-      >
-        <div className="flex items-center gap-1.5 pr-6">
-          <SourceChip source={row.source} />
-          {row.kind === 'group' && (
-            <span
-              className="shrink-0 rounded px-1 py-0.5 text-[10px]"
-              style={{ color: 'var(--td-text-color-placeholder)', border: '1px solid var(--tc-divider)' }}
-            >
-              群
-            </span>
-          )}
-          <span
-            className="min-w-0 flex-1 truncate text-sm"
-            style={{ color: 'var(--td-text-color-primary)' }}
-          >
-            {row.title || '（无标题）'}
-          </span>
-          <span
-            className="shrink-0 text-caption"
-            style={{ color: 'var(--td-text-color-placeholder)' }}
-          >
-            {fmtTime(row.updated_at)}
-          </span>
-        </div>
-        <div
-          className="mt-0.5 flex items-center gap-2 text-caption"
-          style={{ color: 'var(--td-text-color-secondary)' }}
-        >
-          {row.agent && <span className="truncate">{AGENT_NAME_FALLBACK[row.agent] ?? row.agent}</span>}
-          <span className="truncate">{baseName(row.project_dir) || '未关联项目'}</span>
-          <span style={{ color: 'var(--td-text-color-placeholder)' }}>{row.message_count} 条消息</span>
-          {row.pinned && (
-            <Pin className="h-3 w-3 shrink-0" style={{ color: 'var(--td-text-color-placeholder)' }} />
-          )}
-        </div>
-      </button>
-
-      {row.live && (
-        <button
-          type="button"
-          onClick={e => {
-            e.stopPropagation();
-            onToggleMenu();
-          }}
-          disabled={busy}
-          title="会话操作"
-          aria-label="会话操作"
-          className={`absolute right-1 top-1.5 flex h-6 w-6 items-center justify-center rounded-md transition-opacity hover:bg-[var(--tc-hover-chrome)] ${
-            menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-          }`}
-        >
-          <MoreHorizontal
-            className="h-4 w-4"
-            style={{ color: 'var(--td-text-color-secondary)' }}
-          />
-        </button>
-      )}
-
-      {menuOpen && row.live && (
-        <div
-          className="absolute right-1 top-8 z-30 w-40 rounded-lg border p-1 shadow-xl"
-          style={{
-            backgroundColor: 'var(--td-bg-color-container)',
-            borderColor: 'var(--tc-divider)',
-            backdropFilter: 'blur(16px)',
-          }}
-        >
-          <MenuItem
-            icon={ExternalLink}
-            label="在聊天中打开"
-            onClick={() => {
-              onOpenChat?.();
-            }}
-          />
-          <MenuItem icon={Pencil} label="重命名" onClick={onRename} />
-          <MenuItem
-            icon={Pin}
-            label={row.pinned ? '取消置顶' : '置顶'}
-            onClick={onTogglePin}
-          />
-          <MenuItem icon={Download} label="导出 Markdown" onClick={onExport} />
-          <div className="my-1 h-px" style={{ backgroundColor: 'var(--tc-divider)' }} />
-          <MenuItem icon={Trash2} label="删除会话" onClick={onDelete} danger />
-        </div>
-      )}
-    </div>
-  );
-}
-
 export interface LibraryListProps {
   selectedKey: string | null;
-  onSelect: (key: string) => void;
+  initialProject?: string;
+  initialAgent?: string;
+  initialQuery?: string;
+  onSelect: (key: string | null) => void;
+  onBack: () => void;
+  backLabel?: string;
   onOpenChat?: (sessionId: string) => void;
   /** 当前聊天会话 id，查询模式用它对会话知识库做 scope 收口 */
   activeSessionId?: string | null;
   compact?: boolean;
+  hidden?: boolean;
 }
 
 export function LibraryListPanel({
   selectedKey,
+  initialProject = '',
+  initialAgent = '',
+  initialQuery = '',
   onSelect,
+  onBack,
+  backLabel,
   onOpenChat,
   activeSessionId,
   compact = false,
+  hidden = false,
 }: LibraryListProps) {
+  const { t } = useTranslation();
   const [stats, setStats] = useState<Stats | null>(null);
-  const [convs, setConvs] = useState<ConversationRow[]>([]);
-  const [q, setQ] = useState('');
-  const [source, setSource] = useState<string>('');
-  const [project, setProject] = useState<string>('');
-  const [hits, setHits] = useState<Hit[] | null>(null);
+  const [q, setQ] = useState(initialQuery);
+  const [source, setSource] = useState<'papers' | 'evidence'>('papers');
+  const [project, setProject] = useState(initialProject);
+  const [agent, setAgent] = useState(initialAgent);
+  const listRequest = useRef(0);
   const [papers, setPapers] = useState<PaperHit[] | null>(null);
   const [evidence, setEvidence] = useState<EvidenceSearchPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -562,19 +385,13 @@ export function LibraryListPanel({
   /** 本应用实时会话（chat.db）——与 library 的 own 镜像合并去重 */
   const [appSessions, setAppSessions] = useState<AppSessionRow[]>([]);
   /** library 里的 own 副本：用来准确计算「实时 + 旧副本」的并集大小 */
-  const [ownConvs, setOwnConvs] = useState<ConversationRow[]>([]);
-  const [menuKey, setMenuKey] = useState<string | null>(null);
   const [ragOpen, setRagOpen] = useState(false);
   /** 管理台 / 检索台：Agent 只读检索与人的管理动作分开 */
-  const [mode, setMode] = useState<'manage' | 'query'>('manage');
+  const [mode, setMode] = useState<'manage' | 'query'>('query');
   const [knowledge, setKnowledge] = useState<KnowledgeGatewayResult | null>(null);
   const [revisions, setRevisions] = useState<RevisionMetaView[]>([]);
   const [revision, setRevision] = useState<number | null>(null);
   const [querySessionId, setQuerySessionId] = useState<string | null>(activeSessionId ?? null);
-  const [renameTarget, setRenameTarget] = useState<UnifiedRow | null>(null);
-  const [renameValue, setRenameValue] = useState('');
-  const [deleteTarget, setDeleteTarget] = useState<UnifiedRow | null>(null);
-  const [actionBusy, setActionBusy] = useState<string | null>(null);
 
   const loadAppSessions = useCallback(async () => {
     try {
@@ -583,16 +400,6 @@ export function LibraryListPanel({
       if (r.ok) setAppSessions(Array.isArray(j.sessions) ? (j.sessions as AppSessionRow[]) : []);
     } catch {
       /* 实时列表失败时仍可看导入历史 */
-    }
-  }, []);
-
-  const loadOwnConvs = useCallback(async () => {
-    try {
-      const r = await api.get('/api/library/conversations?source=own&limit=200');
-      const j = await r.json();
-      if (r.ok) setOwnConvs((j.conversations as ConversationRow[]) ?? []);
-    } catch {
-      /* 计数失败不影响列表 */
     }
   }, []);
 
@@ -607,18 +414,17 @@ export function LibraryListPanel({
   }, []);
 
   const loadList = useCallback(
-    async (override?: { q?: string; source?: string; project?: string }) => {
-      const qq = override?.q ?? q;
-      const ss = override?.source ?? source;
-      const pp = override?.project ?? project;
+    async () => {
+      const request = ++listRequest.current;
+      const qq = q;
+      const ss = source;
+      const pp = project;
       setLoading(true);
       setError(null);
       try {
         if (mode === 'query') {
           if (!qq.trim()) {
             setKnowledge(null);
-            setConvs([]);
-            setHits(null);
             setPapers(null);
             setEvidence(null);
           } else {
@@ -627,93 +433,62 @@ export function LibraryListPanel({
               body: JSON.stringify({
                 query: qq.trim(),
                 sessionId: querySessionId ?? undefined,
+                project: pp || undefined,
+                agent: agent || undefined,
+                includeArchive: true,
                 scope: 'all',
                 limit: 8,
                 revision: revision ?? undefined,
               }),
             });
             const j = await r.json();
+            if (request !== listRequest.current) return;
             if (!r.ok) throw new Error(j?.error || `知识查询失败（${r.status}）`);
             setKnowledge(j as KnowledgeGatewayResult);
-            setConvs([]);
-            setHits(null);
             setPapers(null);
             setEvidence(null);
           }
           return;
         }
-        if (ss === 'app') {
-          // 本应用实时会话来自 /api/sessions，不需要读 library
-          setConvs([]);
-          setHits(null);
-          setPapers(null);
-          setEvidence(null);
-        } else if (ss === 'papers') {
+        if (ss === 'papers') {
           const params = new URLSearchParams();
           if (qq.trim()) params.set('q', qq.trim());
           params.set('limit', '100');
           const r = await api.get(`/api/library/papers?${params.toString()}`);
           const j = await r.json();
+          if (request !== listRequest.current) return;
           if (!r.ok) throw new Error(j?.error || `读取论文失败（${r.status}）`);
           setPapers((j.papers as PaperHit[]) ?? []);
-          setHits(null);
-          setConvs([]);
           setEvidence(null);
         } else if (ss === 'evidence') {
           if (!qq.trim()) {
             setEvidence(null);
             setPapers(null);
-            setHits(null);
-            setConvs([]);
           } else {
             const r = await api.post('/api/library/evidence/search', {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ q: qq.trim(), limit: 20 }),
             });
             const j = await r.json();
+            if (request !== listRequest.current) return;
             if (!r.ok) throw new Error(j?.error || `证据检索失败（${r.status}）`);
             setEvidence(j as EvidenceSearchPayload);
             setPapers(null);
-            setHits(null);
-            setConvs([]);
           }
-        } else if (qq.trim()) {
-          const r = await api.get(`/api/library/search?q=${encodeURIComponent(qq.trim())}&limit=50`);
-          const j = await r.json();
-          if (!r.ok) throw new Error(j?.error || `搜索失败（${r.status}）`);
-          setHits((j.hits as Hit[]) ?? []);
-          setConvs([]);
-          setPapers(null);
-          setEvidence(null);
-        } else {
-          const params = new URLSearchParams();
-          if (ss) params.set('source', ss);
-          if (pp) params.set('project', pp);
-          params.set('limit', '100');
-          const r = await api.get(`/api/library/conversations?${params.toString()}`);
-          const j = await r.json();
-          if (!r.ok) throw new Error(j?.error || `读取会话失败（${r.status}）`);
-          setConvs((j.conversations as ConversationRow[]) ?? []);
-          setHits(null);
-          setPapers(null);
-          setEvidence(null);
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (request === listRequest.current) setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (request === listRequest.current) setLoading(false);
       }
     },
-    [q, source, project, mode, revision, querySessionId]
+    [q, source, project, agent, mode, revision, querySessionId]
   );
 
   useEffect(() => {
     void loadStats();
     void loadAppSessions();
-    void loadOwnConvs();
-    void loadList();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [loadStats, loadAppSessions]);
 
   useEffect(() => {
     if (mode !== 'query') return;
@@ -733,7 +508,7 @@ export function LibraryListPanel({
   }, [mode]);
 
   useEffect(() => {
-    if (activeSessionId) setQuerySessionId(activeSessionId);
+    setQuerySessionId(activeSessionId ?? null);
   }, [activeSessionId]);
 
   // 搜索输入做 300ms 防抖
@@ -747,7 +522,7 @@ export function LibraryListPanel({
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, source, project, mode, revision, querySessionId]);
+  }, [q, source, project, agent, mode, revision, querySessionId]);
 
   const handleSync = useCallback(async () => {
     setSyncing(true);
@@ -758,7 +533,6 @@ export function LibraryListPanel({
       if (!r.ok) throw new Error(j?.error || `导入失败（${r.status}）`);
       await loadStats();
       await loadAppSessions();
-      await loadOwnConvs();
       await loadList();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -767,153 +541,7 @@ export function LibraryListPanel({
     }
   }, [loadStats, loadList]);
 
-  const patchAppSession = useCallback(
-    async (sessionId: string, body: Record<string, unknown>) => {
-      const r = await api.patch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const j = await r.json().catch(() => null);
-      if (!r.ok) throw new Error(j?.error || `更新失败（${r.status}）`);
-      await loadAppSessions();
-    },
-    [loadAppSessions]
-  );
-
-  const handleTogglePin = async (row: UnifiedRow) => {
-    if (!row.live) return;
-    setActionBusy(row.key);
-    setMenuKey(null);
-    try {
-      await patchAppSession(row.key.slice(4), { pinned: !row.pinned });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setActionBusy(null);
-    }
-  };
-
-  const submitRename = async () => {
-    if (!renameTarget) return;
-    const title = renameValue.trim();
-    if (!title) return;
-    setActionBusy(renameTarget.key);
-    try {
-      await patchAppSession(renameTarget.key.slice(4), { title });
-      window.dispatchEvent(
-        new CustomEvent('clab:session-renamed', {
-          detail: { sessionId: renameTarget.key.slice(4), title },
-        })
-      );
-      setRenameTarget(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setActionBusy(null);
-    }
-  };
-
-  const confirmDelete = async () => {
-    if (!deleteTarget) return;
-    setActionBusy(deleteTarget.key);
-    try {
-      const r = await api.delete(`/api/sessions/${encodeURIComponent(deleteTarget.key.slice(4))}`);
-      if (!r.ok) {
-        const j = await r.json().catch(() => null);
-        throw new Error(j?.error || `删除失败（${r.status}）`);
-      }
-      await loadAppSessions();
-      if (selectedKey === deleteTarget.key) onSelect('');
-      setDeleteTarget(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setActionBusy(null);
-    }
-  };
-
-  const handleExport = async (row: UnifiedRow) => {
-    setMenuKey(null);
-    try {
-      await exportSessionToMarkdown(row.key.slice(4), id => AGENT_NAME_FALLBACK[id] ?? id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-
-  const total = stats?.total ?? 0;
-  const sources = stats?.bySource ?? [];
   const projects = stats?.projects ?? [];
-
-  const liveIds = useMemo(() => new Set(appSessions.map(s => s.id)), [appSessions]);
-  /** library 里与实时会话重复的 own 镜像：不再展示，避免「同一条会话出现两遍」 */
-  const visibleConvs = useMemo(
-    () => convs.filter(c => !(c.source === 'own' && liveIds.has(c.source_id))),
-    [convs, liveIds]
-  );
-  const visibleHits = useMemo(
-    () =>
-      (hits ?? []).filter(h => {
-        if (h.source !== 'own') return true;
-        const id = h.conv_key.startsWith('own:') ? h.conv_key.slice(4) : '';
-        return !liveIds.has(id);
-      }),
-    [hits, liveIds]
-  );
-
-  const appRows = useMemo<UnifiedRow[]>(
-    () =>
-      appSessions.map(s => ({
-        key: `app:${s.id}`,
-        source: 'app',
-        title: s.title,
-        project_dir: s.cwd,
-        agent: s.agent_id,
-        message_count: s.messageCount ?? 0,
-        updated_at: Date.parse(s.updated_at) || null,
-        pinned: s.pinned === 1 || s.pinned === true,
-        kind: s.kind === 'group' ? 'group' : 'direct',
-        live: true,
-      })),
-    [appSessions]
-  );
-  const convRows = useMemo<UnifiedRow[]>(
-    () =>
-      visibleConvs.map(c => ({
-        key: c.conv_key,
-        source:
-          c.source === 'own' ? 'own' : c.source === 'chatmem' ? 'chatmem' : 'zcode',
-        title: c.title,
-        project_dir: c.project_dir,
-        agent: c.agent,
-        message_count: c.message_count,
-        updated_at: c.updated_at,
-        pinned: false,
-        kind: 'direct',
-        live: false,
-      })),
-    [visibleConvs]
-  );
-  const rows = useMemo(() => {
-    const showApp = source === '' || source === 'app';
-    const needle = q.trim().toLowerCase();
-    const filteredApp = appRows.filter(r => {
-      if (project && r.project_dir !== project) return false;
-      if (source === 'app' && needle) {
-        return (
-          (r.title ?? '').toLowerCase().includes(needle) ||
-          (r.project_dir ?? '').toLowerCase().includes(needle)
-        );
-      }
-      return true;
-    });
-    const merged = [...(showApp ? filteredApp : []), ...convRows];
-    return merged.sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return (b.updated_at ?? 0) - (a.updated_at ?? 0);
-    });
-  }, [appRows, convRows, source, project, q]);
 
   /** 项目下拉：library 的项目 + 本应用会话的 cwd，避免「本应用的项目选不到」 */
   const projectOptions = useMemo(() => {
@@ -928,55 +556,19 @@ export function LibraryListPanel({
       .sort((a, b) => b.count - a.count);
   }, [projects, appSessions]);
 
-  const externalTotal = sources
-    .filter(s => s.source !== 'own')
-    .reduce((sum, s) => sum + s.count, 0);
-  /** 只读旧副本：own 里没有对应实时会话的那部分 */
-  const legacyOwnCount = useMemo(
-    () => ownConvs.filter(c => !liveIds.has(c.source_id)).length,
-    [ownConvs, liveIds]
-  );
-  const mergedTotal = appSessions.length + legacyOwnCount + externalTotal;
-  const appMatches = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    if (!needle) return [];
-    return appRows.filter(
-      r =>
-        (r.title ?? '').toLowerCase().includes(needle) ||
-        (r.project_dir ?? '').toLowerCase().includes(needle)
-    );
-  }, [appRows, q]);
-
-  /** 来源 chips：本应用实时 + 外部导入；own 镜像已去重，不再单列 */
-  const sourceChips = useMemo(() => {
-    const chips: Array<{ key: string; label: string; count: number }> = [
-      { key: '', label: '全部', count: mergedTotal },
-      { key: 'app', label: '本应用', count: appSessions.length },
-    ];
-    if (legacyOwnCount > 0) {
-      chips.push({ key: 'own', label: '本应用·旧', count: legacyOwnCount });
-    }
-    for (const s of sources) {
-      if (s.source === 'own') continue;
-      chips.push({
-        key: s.source,
-        label: SOURCE_LABEL[s.source] ?? s.source,
-        count: s.count,
-      });
-    }
-    if ((stats?.papers ?? 0) > 0) {
-      chips.push({ key: 'papers', label: '论文', count: stats?.papers ?? 0 });
-    }
-    if ((stats?.spans ?? 0) > 0) {
-      chips.push({ key: 'evidence', label: '证据', count: stats?.spans ?? 0 });
-    }
-    return chips;
-  }, [appSessions.length, legacyOwnCount, mergedTotal, sources, stats?.papers, stats?.spans]);
-
+  const sourceChips = [
+    { key: 'papers', label: '论文', count: stats?.papers ?? 0 },
+    { key: 'evidence', label: '证据', count: stats?.spans ?? 0 },
+  ] as const;
+  const showConversationFilters = !hidden && mode === 'query';
+  const changeConversationScope = (scope: ConversationScope) => {
+    setAgent(scope.agent);
+    setProject(scope.project);
+  };
 
   return (
     <div
-      className={`flex h-full min-h-0 flex-col ${compact ? 'w-full' : 'shrink-0'}`}
+      className={`${hidden ? 'hidden' : 'flex'} h-full min-h-0 flex-col ${compact ? 'w-full' : 'shrink-0'}`}
       style={{
         backgroundColor: 'var(--tc-surface-chrome)',
         borderRadius: 'var(--tc-column-radius)',
@@ -984,33 +576,24 @@ export function LibraryListPanel({
       }}
       data-library-panel
     >
-      <div className="flex items-center justify-between gap-2 px-3 pt-3">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <span className="tc-eyebrow">CLAB / SESSION CENTER</span>
-          <div className="flex min-w-0 items-center gap-2">
-            <BookOpen className="h-4 w-4 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
-            <span
-              className="shrink-0 whitespace-nowrap text-body-lg font-medium"
-              style={{ color: 'var(--td-text-color-primary)' }}
-            >
-              会话中心
-            </span>
-            <span
-              className="min-w-0 truncate text-caption"
-              style={{ color: 'var(--td-text-color-placeholder)' }}
-              title={mergedTotal > 0 ? `${mergedTotal} 个会话 · ${appSessions.length} 可管理` : undefined}
-            >
-              {mergedTotal > 0 ? `${mergedTotal} 个会话 · ${appSessions.length} 可管理` : ''}
-            </span>
-          </div>
-        </div>
+      <div className="flex items-center gap-1 px-2.5 pt-2.5">
+        <button
+          type="button"
+          onClick={onBack}
+          title={backLabel ?? t('chat.history.back')}
+          aria-label={backLabel ?? t('chat.history.back')}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]"
+        >
+          <ArrowLeft size={16} aria-hidden="true" />
+        </button>
         {mode === 'manage' && (
           <>
             <button
               type="button"
               onClick={() => setRagOpen(true)}
               title="神经检索模型设置（embedding / cross-encoder）"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--tc-hover-chrome)]"
+              aria-label="检索设置"
+              className="ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--tc-hover-chrome)]"
             >
               <Settings2 className="h-4 w-4" style={{ color: 'var(--td-text-color-secondary)' }} />
             </button>
@@ -1018,7 +601,7 @@ export function LibraryListPanel({
               type="button"
               onClick={() => void handleSync()}
               disabled={syncing}
-              title="从 ZCode / ChatMem / 本应用重新导入历史"
+              title="刷新资料" aria-label="刷新资料"
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50"
             >
               <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} style={{ color: 'var(--td-text-color-secondary)' }} />
@@ -1033,77 +616,64 @@ export function LibraryListPanel({
             key={key}
             type="button"
             onClick={() => setMode(key)}
-            className="rounded-full px-2.5 py-1 text-caption"
+            aria-pressed={mode === key}
+            className="rounded-md px-2.5 py-1 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
             style={{
-              backgroundColor: mode === key ? 'var(--tc-fill-selected)' : 'transparent',
-              color: mode === key ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
-              border: `1px solid ${mode === key ? 'transparent' : 'var(--tc-divider)'}`,
+              backgroundColor: mode === key ? 'var(--tc-sidebar-accent-fill)' : undefined,
+              color: mode === key ? 'var(--tc-sidebar-accent)' : 'var(--td-text-color-secondary)',
             }}
           >
-            {key === 'manage' ? '管理' : '检索'}
+            {key === 'manage' ? '资料' : '检索'}
           </button>
         ))}
       </div>
 
       {mode === 'query' && appSessions.length > 0 && (
         <div className="px-3 pt-2">
-          <select
-            value={querySessionId ?? ''}
-            onChange={e => setQuerySessionId(e.target.value || null)}
-            className="h-8 w-full rounded-lg px-2 text-caption outline-none"
-            style={{
-              backgroundColor: 'var(--tc-surface-content)',
-              color: 'var(--td-text-color-secondary)',
-              border: '1px solid var(--tc-divider)',
-            }}
-            title="会话历史来源：选择一个聊天会话，按它的工作区检索知识库"
-          >
-            <option value="">会话来源：不检索</option>
-            {appSessions.slice(0, 20).map(s => (
-              <option key={s.id} value={s.id}>
-                {(s.title || s.id).slice(0, 80)}
-              </option>
-            ))}
-          </select>
+          <EnumSelect label="会话历史来源" size="field" value={querySessionId ?? ''} onChange={value => setQuerySessionId(value || null)}
+            options={[{ value: '', label: '会话来源：不检索' },
+              ...appSessions.slice(0, 20).map(s => ({ value: s.id, label: s.title || s.id }))]} />
         </div>
       )}
 
-      <div className="px-3 pt-2">
-        <div
-          className="flex items-center gap-2 rounded-lg px-2"
-          style={{ backgroundColor: 'var(--tc-surface-content)' }}
-        >
+      <div className="relative px-3 pt-2">
+        <div className="tc-sidebar-search flex items-center gap-2 pl-2.5 pr-1">
           <Search className="h-4 w-4 shrink-0" style={{ color: 'var(--td-text-color-placeholder)' }} />
           <input
             value={q}
-            onChange={e => setQ(e.target.value)}
+            aria-label={mode === 'query' ? '知识检索' : '搜索历史'}
+            onChange={e => { setQ(e.target.value); }}
             placeholder={
               mode === 'query'
                 ? '问知识库：论文 / 会话 / 记忆…'
                 : source === 'evidence'
                   ? '问一个问题，检索句子级证据…'
-                  : source === 'papers'
-                    ? '搜索论文标题…'
-                    : '搜索所有历史对话…'
+                  : '搜索论文标题…'
             }
-            className="h-9 w-full bg-transparent text-sm outline-none"
+            className="h-9 min-w-0 flex-1 bg-transparent text-body-lg leading-[22px] outline-none"
             style={{ color: 'var(--td-text-color-primary)' }}
           />
+          {showConversationFilters && (
+            <ConversationFilters
+              scope={{ agent, project }}
+              onChange={changeConversationScope}
+              agents={[...(stats?.byAgent ?? []).map(item => item.agent), ...appSessions.map(session => conversationAgent(session.agent_id))]}
+              projects={projectOptions.map(item => item.project_dir)}
+            />
+          )}
         </div>
       </div>
 
       {mode === 'manage' && (
-        <>
-          <div className="flex flex-wrap gap-1.5 px-3 pt-2">
-        {sourceChips.slice(0, 7).map(chip => {
+        <div className="flex flex-wrap gap-1.5 px-3 pt-2">
+        {sourceChips.map(chip => {
           const active = source === chip.key;
           return (
             <button
-              key={chip.key || 'all'}
+              key={chip.key}
               type="button"
               onClick={() => {
                 setSource(chip.key);
-                setProject('');
               }}
               className="rounded-full px-2.5 py-1 text-caption"
               style={{
@@ -1113,36 +683,14 @@ export function LibraryListPanel({
               }}
             >
               {chip.label}
-              {chip.key !== '' && (
-                <span style={{ color: 'var(--td-text-color-placeholder)' }}> {chip.count}</span>
-              )}
+              <span style={{ color: 'var(--td-text-color-placeholder)' }}> {chip.count}</span>
             </button>
           );
         })}
-      </div>
-
-      {projectOptions.length > 1 && (
-        <div className="px-3 pt-2">
-          <select
-            value={project}
-            onChange={e => setProject(e.target.value)}
-            className="h-8 w-full rounded-lg px-2 text-caption outline-none"
-            style={{
-              backgroundColor: 'var(--tc-surface-content)',
-              color: 'var(--td-text-color-secondary)',
-              border: '1px solid var(--tc-divider)',
-            }}
-          >
-            <option value="">所有项目</option>
-            {projectOptions.map(p => (
-              <option key={p.project_dir} value={p.project_dir}>
-                {baseName(p.project_dir)}（{p.count}）
-              </option>
-            ))}
-          </select>
         </div>
       )}
-        </>
+      {showConversationFilters && (
+        <ConversationFilterChips scope={{ agent, project }} onChange={changeConversationScope} />
       )}
 
       {error && (
@@ -1151,7 +699,7 @@ export function LibraryListPanel({
         </div>
       )}
 
-      <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+      <div aria-busy={loading} className="mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {mode === 'query' ? (
           !q.trim() ? (
             <div className="flex flex-col items-center gap-2 px-4 py-10 text-center">
@@ -1175,26 +723,14 @@ export function LibraryListPanel({
                   {knowledge.timings.totalMs}ms
                 </span>
                 {revisions.length > 1 && (
-                  <select
-                    value={revision ?? ''}
-                    onChange={e => setRevision(e.target.value ? Number(e.target.value) : null)}
-                    className="ml-auto h-6 rounded-md px-1 text-caption outline-none"
-                    style={{
-                      backgroundColor: 'var(--tc-surface-content)',
-                      color: 'var(--td-text-color-secondary)',
-                      border: '1px solid var(--tc-divider)',
-                    }}
-                    title="论文库 revision；历史 revision 使用快照（仅词法）"
-                  >
-                    <option value="">当前 r{knowledge.revision}</option>
-                    {revisions
-                      .filter(r => !r.current)
-                      .map(r => (
-                        <option key={r.revision} value={r.revision}>
-                          历史 r{r.revision}（{r.papers} 篇）
-                        </option>
-                      ))}
-                  </select>
+                  <div className="ml-auto min-w-0">
+                    <EnumSelect label="论文库版本" size="compact" value={revision === null ? '' : String(revision)}
+                      onChange={value => setRevision(value ? Number(value) : null)}
+                      options={[{ value: '', label: `当前 r${knowledge.revision}` },
+                        ...revisions.filter(r => !r.current).map(r => ({
+                          value: String(r.revision), label: `历史 r${r.revision}（${r.papers} 篇）`, hint: '历史版本使用快照检索',
+                        }))]} />
+                  </div>
                 )}
               </div>
               {knowledge.warnings.map((w, i) => (
@@ -1212,14 +748,15 @@ export function LibraryListPanel({
                     typeof hit.metadata.paper_id === 'string' ? hit.metadata.paper_id : '';
                   const sessionId =
                     typeof hit.metadata.session_id === 'string' ? hit.metadata.session_id : '';
+                  const archiveKey = typeof hit.metadata.conversation_key === 'string' ? hit.metadata.conversation_key : '';
                   const clickable =
                     (hit.source === 'paper' && !!paperId) ||
-                    (hit.source === 'session' && !!sessionId && !!onOpenChat);
+                    (hit.source === 'session' && (!!archiveKey || (!!sessionId && !!onOpenChat)));
                   const content = (
                     <>
                       <div className="flex items-center gap-1.5">
                         <span
-                          className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                          className="shrink-0 rounded px-1.5 py-0.5 text-caption"
                           style={{
                             backgroundColor: 'var(--tc-surface-content)',
                             color:
@@ -1251,7 +788,7 @@ export function LibraryListPanel({
                         {hit.snippet}
                       </div>
                       {Array.isArray(hit.metadata.citations) && hit.metadata.citations.length > 0 && (
-                        <div className="mt-1 text-[10px]" style={{ color: 'var(--td-text-color-placeholder)' }}>
+                        <div className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                           引文 {hit.metadata.citations.length} 处 · 可回链文末条目
                         </div>
                       )}
@@ -1264,6 +801,7 @@ export function LibraryListPanel({
                       data-knowledge-hit={`${hit.source}:${hit.id}`}
                       onClick={() => {
                         if (hit.source === 'paper') onSelect(`paper:${paperId}`);
+                        else if (archiveKey) onSelect(archiveKey);
                         else if (hit.source === 'session' && onOpenChat) onOpenChat(sessionId);
                       }}
                       className="mb-1 w-full rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
@@ -1283,28 +821,6 @@ export function LibraryListPanel({
               )}
             </>
           )
-        ) : mergedTotal === 0 &&
-          (stats?.papers ?? 0) === 0 &&
-          (stats?.spans ?? 0) === 0 &&
-          !loading ? (
-          <div className="flex flex-col items-center gap-3 px-4 py-10 text-center">
-            <MessageSquare className="h-8 w-8" style={{ color: 'var(--td-text-color-placeholder)' }} />
-            <p className="text-body-lg" style={{ color: 'var(--td-text-color-primary)' }}>
-              还没有任何会话
-            </p>
-            <p className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-              点右上角刷新按钮，把 ZCode / ChatMem / 本应用的会话导入进来
-            </p>
-            <button
-              type="button"
-              onClick={() => void handleSync()}
-              disabled={syncing}
-              className="mt-1 rounded-lg px-3 py-1.5 text-sm"
-              style={{ backgroundColor: 'var(--td-brand-color)', color: '#fff' }}
-            >
-              {syncing ? '导入中…' : '导入历史会话'}
-            </button>
-          </div>
         ) : source === 'papers' ? (
           papers === null ? (
             <div className="px-2 py-6 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
@@ -1316,7 +832,7 @@ export function LibraryListPanel({
                 没有论文
               </p>
               <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                安装 ScanSci 并建立证据库后，点右上角刷新导入
+                可在知识库中绑定本机论文原文。已有论文证据归档可点右上角刷新导入。
               </p>
             </div>
           ) : (
@@ -1415,7 +931,7 @@ export function LibraryListPanel({
                   >
                     <div className="flex items-start gap-1.5">
                       <span
-                        className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                        className="shrink-0 rounded px-1.5 py-0.5 text-caption"
                         style={{
                           backgroundColor: 'var(--td-brand-color-light)',
                           color: 'var(--td-brand-color)',
@@ -1453,7 +969,7 @@ export function LibraryListPanel({
                       {h.snippet}
                     </div>
                     {(h.reasons.length > 0 || h.vector_similarity !== null) && (
-                      <div className="mt-0.5 text-[10px]" style={{ color: 'var(--td-text-color-placeholder)' }}>
+                      <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                         {h.reasons.join(' · ')}
                         {h.vector_similarity !== null ? ` · 向量 ${h.vector_similarity.toFixed(2)}` : ''}
                       </div>
@@ -1463,7 +979,7 @@ export function LibraryListPanel({
                         {h.citations.slice(0, 4).map(c => (
                           <span
                             key={c.citation_id}
-                            className="rounded px-1 py-0.5 text-[10px]"
+                            className="rounded px-1 py-0.5 text-caption"
                             style={{
                               backgroundColor: 'var(--tc-surface-chrome)',
                               color: 'var(--td-text-color-secondary)',
@@ -1475,7 +991,7 @@ export function LibraryListPanel({
                           </span>
                         ))}
                         {h.citations.length > 4 && (
-                          <span className="text-[10px]" style={{ color: 'var(--td-text-color-placeholder)' }}>
+                          <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                             +{h.citations.length - 4}
                           </span>
                         )}
@@ -1486,225 +1002,8 @@ export function LibraryListPanel({
               )}
             </>
           )
-        ) : hits ? (
-          <>
-            {(source === '' || source === 'app') && appMatches.length > 0 && (
-              <>
-                <div
-                  className="px-2 pb-1 pt-1 text-caption"
-                  style={{ color: 'var(--td-text-color-placeholder)' }}
-                >
-                  本应用会话
-                </div>
-                {appMatches.map(row => (
-                  <SessionRow
-                    key={row.key}
-                    row={row}
-                    selected={selectedKey === row.key}
-                    menuOpen={menuKey === row.key}
-                    busy={actionBusy === row.key}
-                    onSelect={() => onSelect(row.key)}
-                    onToggleMenu={() => setMenuKey(prev => (prev === row.key ? null : row.key))}
-                    onOpenChat={
-                      onOpenChat
-                        ? () => {
-                            setMenuKey(null);
-                            onOpenChat(row.key.slice(4));
-                          }
-                        : undefined
-                    }
-                    onRename={() => {
-                      setMenuKey(null);
-                      setRenameTarget(row);
-                      setRenameValue(row.title ?? '');
-                    }}
-                    onDelete={() => {
-                      setMenuKey(null);
-                      setDeleteTarget(row);
-                    }}
-                    onTogglePin={() => void handleTogglePin(row)}
-                    onExport={() => void handleExport(row)}
-                  />
-                ))}
-              </>
-            )}
-            <div
-              className="px-2 pb-1 pt-1 text-caption"
-              style={{ color: 'var(--td-text-color-placeholder)' }}
-            >
-              {visibleHits.length ? `历史库找到 ${visibleHits.length} 条结果` : ''}
-            </div>
-            {visibleHits.map(h => (
-              <button
-                key={h.conv_key}
-                type="button"
-                onClick={() => onSelect(h.conv_key)}
-                className="mb-1 w-full rounded-lg px-2 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                style={{
-                  backgroundColor:
-                    selectedKey === h.conv_key ? 'var(--tc-fill-selected)' : 'transparent',
-                }}
-              >
-                <div className="flex items-center gap-1.5">
-                  <span
-                    className="rounded px-1.5 py-0.5 text-[10px]"
-                    style={{ backgroundColor: 'var(--tc-surface-content)', color: 'var(--td-text-color-secondary)' }}
-                  >
-                    {SOURCE_LABEL[h.source] ?? h.source}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-sm" style={{ color: 'var(--td-text-color-primary)' }}>
-                    {h.title || '（无标题）'}
-                  </span>
-                </div>
-                <div className="mt-1 truncate text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                  {h.snippet}
-                </div>
-              </button>
-            ))}
-            {visibleHits.length === 0 &&
-              !((source === '' || source === 'app') && appMatches.length > 0) && (
-              <div className="px-2 py-6 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                没有匹配的会话
-              </div>
-            )}
-          </>
-        ) : rows.length === 0 ? (
-          <div className="px-2 py-6 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            没有匹配的会话
-          </div>
-        ) : (
-          rows.map(row => (
-            <SessionRow
-              key={row.key}
-              row={row}
-              selected={selectedKey === row.key}
-              menuOpen={menuKey === row.key}
-              busy={actionBusy === row.key}
-              onSelect={() => onSelect(row.key)}
-              onToggleMenu={() => setMenuKey(prev => (prev === row.key ? null : row.key))}
-              onOpenChat={
-                onOpenChat
-                  ? () => {
-                      setMenuKey(null);
-                      onOpenChat(row.key.slice(4));
-                    }
-                  : undefined
-              }
-              onRename={() => {
-                setMenuKey(null);
-                setRenameTarget(row);
-                setRenameValue(row.title ?? '');
-              }}
-              onDelete={() => {
-                setMenuKey(null);
-                setDeleteTarget(row);
-              }}
-              onTogglePin={() => void handleTogglePin(row)}
-              onExport={() => void handleExport(row)}
-            />
-          ))
-        )}
+        ) : null}
       </div>
-
-      {renameTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center"
-          style={{ backgroundColor: 'rgba(0,0,0,0.32)' }}
-          onClick={() => setRenameTarget(null)}
-        >
-          <div
-            className="w-80 rounded-xl border p-4 shadow-2xl"
-            style={{
-              backgroundColor: 'var(--td-bg-color-container)',
-              borderColor: 'var(--tc-divider)',
-              backdropFilter: 'blur(16px)',
-            }}
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="text-sm font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-              重命名会话
-            </div>
-            <input
-              autoFocus
-              value={renameValue}
-              onChange={e => setRenameValue(e.target.value)}
-              onKeyDown={e => {
-                if (e.key === 'Enter') void submitRename();
-                if (e.key === 'Escape') setRenameTarget(null);
-              }}
-              className="mt-3 h-9 w-full rounded-lg px-2.5 text-sm outline-none"
-              style={{
-                backgroundColor: 'var(--tc-surface-content)',
-                color: 'var(--td-text-color-primary)',
-                border: '1px solid var(--tc-divider)',
-              }}
-            />
-            <div className="mt-3 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRenameTarget(null)}
-                className="rounded-lg px-3 py-1.5 text-caption"
-                style={{ color: 'var(--td-text-color-secondary)' }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={!renameValue.trim() || actionBusy === renameTarget.key}
-                onClick={() => void submitRename()}
-                className="rounded-lg px-3 py-1.5 text-caption disabled:opacity-50"
-                style={{ backgroundColor: 'var(--td-brand-color)', color: '#fff' }}
-              >
-                保存
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {deleteTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center"
-          style={{ backgroundColor: 'rgba(0,0,0,0.32)' }}
-          onClick={() => setDeleteTarget(null)}
-        >
-          <div
-            className="w-80 rounded-xl border p-4 shadow-2xl"
-            style={{
-              backgroundColor: 'var(--td-bg-color-container)',
-              borderColor: 'var(--tc-divider)',
-              backdropFilter: 'blur(16px)',
-            }}
-            onClick={e => e.stopPropagation()}
-          >
-            <div className="text-sm font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-              删除会话
-            </div>
-            <p className="mt-2 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-              确定删除「{deleteTarget.title || '（无标题）'}」吗？该会话的全部消息会一并删除，无法恢复。
-            </p>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDeleteTarget(null)}
-                className="rounded-lg px-3 py-1.5 text-caption"
-                style={{ color: 'var(--td-text-color-secondary)' }}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={actionBusy === deleteTarget.key}
-                onClick={() => void confirmDelete()}
-                className="rounded-lg px-3 py-1.5 text-caption disabled:opacity-50"
-                style={{ backgroundColor: 'var(--td-color-error)', color: '#fff' }}
-              >
-                删除
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       <RagSettingsDialog open={ragOpen} onClose={() => setRagOpen(false)} />
     </div>
@@ -1723,27 +1022,50 @@ interface DetailMsg {
   segments?: LibraryMessageSeg[] | null;
 }
 
+const ARCHIVE_MESSAGE_PAGE_SIZE = 20;
+const SCROLL_EDGE_THRESHOLD = 80;
+type TurnAnchor = { seq: number; question: string; answer: string };
+type ArchivePage = { olderBefore: number | null; newerFrom: number | null; turns?: TurnAnchor[] };
+type ArchivePageRequest = { before?: number; from?: number; append?: boolean };
+
+function isContinuationSummary(text: string): boolean {
+  return /^\s*This session is being continued from a previous conversation that ran out of context\.\s+The summary below covers\b/i.test(text);
+}
+
+function executionRecordLabel(message: DetailMsg, text: string): string | undefined {
+  if ((message.role === 'user' || message.role === 'system') && isContinuationSummary(text)) return '上下文续接';
+  if (message.role === 'tool' || message.role === 'function') return '工具结果';
+  if (message.role === 'reasoning') return '思考记录';
+  if (message.role === 'system') return '系统记录';
+  return undefined;
+}
+
 /**
  * 一条助手回合里的「过程」：思考 + 工具调用。
  * 默认折叠 —— 历史视图首先回答「我问了什么、它最后说了什么」。
  */
-function ProcessDetails({ segments }: { segments: LibraryMessageSeg[] }) {
+function ProcessDetails({ segments = [], record }: {
+  segments?: LibraryMessageSeg[];
+  record?: { label: string; text: string };
+}) {
   const [open, setOpen] = useState(false);
-  const proc = segments.filter(s => s.kind === 'reasoning' || s.kind === 'tool');
-  if (proc.length === 0) return null;
+  const proc = segments.filter(s => s.kind !== 'text');
+  if (!record && proc.length === 0) return null;
   const reasoningCount = proc.filter(s => s.kind === 'reasoning').length;
   const toolCount = proc.filter(s => s.kind === 'tool').length;
 
   return (
-    <div className="mb-2">
+    <div className="min-w-0 max-w-full" data-history-process>
       <button
         type="button"
         onClick={() => setOpen(v => !v)}
+        aria-expanded={open}
         className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
         style={{ color: 'var(--td-text-color-secondary)' }}
       >
         {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-        <span>过程</span>
+        <span>执行过程</span>
+        {record && <span className="text-[var(--td-text-color-placeholder)]">{record.label}</span>}
         {reasoningCount > 0 && <span style={{ color: 'var(--td-text-color-placeholder)' }}>思考 {reasoningCount}</span>}
         {toolCount > 0 && <span style={{ color: 'var(--td-text-color-placeholder)' }}>工具 {toolCount}</span>}
       </button>
@@ -1752,12 +1074,17 @@ function ProcessDetails({ segments }: { segments: LibraryMessageSeg[] }) {
           className="mt-1.5 flex flex-col gap-1.5 border-l pl-2.5"
           style={{ borderColor: 'var(--tc-divider)' }}
         >
+          {record?.text && (
+            <pre className="max-h-72 overflow-auto whitespace-pre-wrap text-caption leading-relaxed text-[var(--td-text-color-secondary)] [overflow-wrap:anywhere]">
+              {record.text}
+            </pre>
+          )}
           {proc.map((s, i) =>
-            s.kind === 'reasoning' ? (
+            s.kind !== 'tool' ? (
               <div
-                key={`r${i}`}
+                key={`${s.kind}-${i}`}
                 className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-caption leading-relaxed"
-                style={{ color: 'var(--td-text-color-secondary)' }}
+                style={{ color: s.kind === 'error' ? 'var(--td-color-error)' : 'var(--td-text-color-secondary)' }}
               >
                 {s.text}
               </div>
@@ -1780,7 +1107,7 @@ function ProcessDetails({ segments }: { segments: LibraryMessageSeg[] }) {
                 </div>
                 {toolInputSummary(s) && (
                   <div
-                    className="mt-0.5 truncate font-mono text-[11px]"
+                    className="mt-0.5 truncate font-mono text-caption"
                     style={{ color: 'var(--td-text-color-secondary)' }}
                     title={toolInputSummary(s)}
                   >
@@ -1790,13 +1117,13 @@ function ProcessDetails({ segments }: { segments: LibraryMessageSeg[] }) {
                 {s.output && (
                   <details className="mt-1">
                     <summary
-                      className="cursor-pointer select-none text-[11px]"
+                      className="cursor-pointer select-none text-caption"
                       style={{ color: 'var(--td-text-color-placeholder)' }}
                     >
                       输出
                     </summary>
                     <pre
-                      className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded p-1.5 text-[11px]"
+                      className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded p-1.5 text-caption"
                       style={{
                         backgroundColor: 'var(--tc-surface-chrome)',
                         color: 'var(--td-text-color-secondary)',
@@ -1815,36 +1142,44 @@ function ProcessDetails({ segments }: { segments: LibraryMessageSeg[] }) {
   );
 }
 
-function LibraryMessageRow({
+const LibraryMessageRow = memo(function LibraryMessageRow({
   m,
   conv,
-  agentMeta,
+  getAgent,
   profile,
 }: {
   m: DetailMsg;
   conv: DetailConv | null;
-  agentMeta: Record<string, AgentMeta>;
+  getAgent: LibraryDetailProps['getAgent'];
   profile: { nickname: string; avatar: string; avatarImage: string };
 }) {
   const isUser = m.role === 'user';
+  const [contextOpen, setContextOpen] = useState(false);
   const segments = m.segments ?? [];
   const textFromSegments = segments
     .filter(s => s.kind === 'text')
     .map(s => s.text ?? '')
     .join('\n\n')
     .trim();
-  const text = textFromSegments || m.content;
-  const errors = segments.filter(s => s.kind === 'error');
+  const rawText = textFromSegments || m.content;
+  const context = isUser && conversationAgent(conv?.agent, conv?.source) === 'codex' ? codexMessageParts(rawText) : null;
   const hasProcess = segments.some(s => s.kind === 'reasoning' || s.kind === 'tool');
+  const duplicateProcessText = !isUser && !textFromSegments && hasProcess && segments.some(s =>
+    (s.kind === 'reasoning' && s.text?.trim() === rawText.trim()) ||
+    (s.kind === 'tool' && s.output?.trim() === rawText.trim())
+  );
+  const text = context?.text ?? (duplicateProcessText ? '' : rawText);
+  const archive = conv && conv.source !== 'app' ? { key: conv.conv_key, seq: m.seq } : undefined;
   const agentId = m.author || conv?.agent || 'assistant';
+  const agent = getAgent(agentId);
   const agentName =
-    agentMeta[agentId]?.name || AGENT_NAME_FALLBACK[agentId] || agentId;
-  const meta = agentMeta[agentId];
+    agent?.name || AGENT_NAME_FALLBACK[agentId] || agentId;
 
-  if (m.role === 'system') {
+  const recordLabel = executionRecordLabel(m, rawText);
+  if (recordLabel) {
     return (
-      <div className="px-3 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-        {m.content}
+      <div className="ml-10 min-w-0">
+        <ProcessDetails segments={segments} record={{ label: recordLabel, text: rawText }} />
       </div>
     );
   }
@@ -1856,50 +1191,61 @@ function LibraryMessageRow({
           nickname={profile.nickname}
           avatar={profile.avatar}
           image={profile.avatarImage}
-          size={30}
           className="mt-0.5"
         />
       ) : (
         <AgentAvatar
           id={agentId}
           name={agentName}
-          icon={meta?.icon}
-          src={meta?.logoUrl}
-          color={meta?.color}
-          size={30}
+          icon={agent?.icon}
+          src={agent?.logoUrl}
+          color={agent?.color}
           showStatus={false}
         />
       )}
-      <div className={`flex min-w-0 max-w-[86%] flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-        <div className={`mb-1 flex items-center gap-2 text-caption ${isUser ? 'flex-row-reverse' : ''}`}>
-          <span style={{ color: 'var(--td-text-color-secondary)' }}>
-            {isUser ? profile.nickname || '我' : agentName}
-          </span>
-          {m.ts ? (
-            <span style={{ color: 'var(--td-text-color-placeholder)' }}>{fmtMsgTime(m.ts)}</span>
-          ) : null}
-        </div>
-        <div
-          className="min-w-0 max-w-full rounded-2xl px-3.5 py-2.5"
-          style={{
-            backgroundColor: isUser ? 'var(--tc-fill-selected)' : 'var(--tc-surface-chrome)',
-            border: isUser ? undefined : '1px solid var(--tc-divider)',
-          }}
-        >
+      <div className={`flex min-w-0 flex-col ${isUser ? 'max-w-[82%] items-end' : 'max-w-[90%] items-start'}`}>
+        {(!isUser || m.ts) && (
+          <div className="mb-1 flex items-center gap-2 text-caption text-[var(--td-text-color-placeholder)]">
+            {!isUser && <span className="text-[var(--td-text-color-secondary)]">{agentName}</span>}
+            {m.ts ? <span>{fmtMsgTime(m.ts)}</span> : null}
+          </div>
+        )}
+        <div className={`min-w-0 max-w-full${isUser ? ' rounded-2xl bg-[var(--tc-fill-selected)] px-3.5 py-2.5' : ''}`}>
           {!isUser && hasProcess && <ProcessDetails segments={segments} />}
           {text ? (
-            <AnswerMarkdown
-              text={text}
-              streaming={false}
-              cwd={conv?.project_dir ?? undefined}
-              at={m.ts ? new Date(m.ts).toISOString() : undefined}
-            />
-          ) : !isUser && hasProcess ? (
-            <div className="text-caption italic" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              本轮没有正文（只有工具调用）
-            </div>
+            isUser ? <div className="whitespace-pre-wrap text-body-lg leading-[1.65] [overflow-wrap:anywhere]">{text}</div>
+              : <div className={hasProcess ? 'mt-1.5' : undefined}>
+                <AnswerMarkdown text={text} streaming={false} cwd={conv?.project_dir ?? undefined}
+                  sessionId={conv?.source === 'app' ? conv.source_id : undefined}
+                  archive={archive} at={m.ts ? new Date(m.ts).toISOString() : undefined} />
+              </div>
           ) : null}
-          {errors.map((e, i) => (
+          {archive && context?.images.map(source => (
+            <AnswerFigure key={source} archive={archive} figure={{ kind: 'figure', source, alt: source.split(/[\\/]/).at(-1) ?? '' }} />
+          ))}
+          {context && (
+            <details
+              className={`max-w-full text-caption text-[var(--td-text-color-secondary)]${text ? ' mt-2' : ''}`}
+              onToggle={event => setContextOpen(event.currentTarget.open)}
+            >
+              <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm py-0.5 [&::-webkit-details-marker]:hidden">
+                {context.files.length > 0 ? <Paperclip size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                {context.files.length > 0 ? `${context.files.length} 个附件` : '原始记录'}
+              </summary>
+              {contextOpen && (
+                <div className="mt-1.5 space-y-1">
+                  {context.files.map(name => <div key={name} title={name} className="max-w-72 truncate">{name}</div>)}
+                  {context.files.length > 0 ? (
+                    <details>
+                      <summary className="cursor-pointer">查看原始记录</summary>
+                      <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all">{rawText}</pre>
+                    </details>
+                  ) : <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all">{rawText}</pre>}
+                </div>
+              )}
+            </details>
+          )}
+          {(!hasProcess || isUser) && segments.filter(s => s.kind === 'error').map((e, i) => (
             <div key={`e${i}`} className="mt-1 whitespace-pre-wrap text-caption" style={{ color: 'var(--td-color-error)' }}>
               {e.text}
             </div>
@@ -1908,45 +1254,66 @@ function LibraryMessageRow({
       </div>
     </div>
   );
-}
+});
 
 export interface LibraryDetailProps {
   convKey: string | null;
+  getAgent: (id: string) => RegisteredAgent | undefined;
   onBack?: () => void;
+  backLabel?: string;
   /** app: 会话的「回到聊天」动作 */
   onOpenChat?: (sessionId: string) => void;
   /** paper: 从文末条目跳到本地全文 */
   onOpenPaper?: (paperId: string) => void;
+  updatedConversation?: Pick<ConversationRow, 'conv_key' | 'title'> & { archived?: number };
+  onRestore?: () => void;
 }
 
-export function LibraryDetail({ convKey, onBack, onOpenChat, onOpenPaper }: LibraryDetailProps) {
-  const [conv, setConv] = useState<DetailConv | null>(null);
-  const [messages, setMessages] = useState<DetailMsg[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回历史列表', onOpenChat, onOpenPaper,
+  updatedConversation, onRestore }: LibraryDetailProps) {
   const isPaper = !!convKey && convKey.startsWith('paper:');
   const isApp = !!convKey && convKey.startsWith('app:');
+  const [conv, setConv] = useState<DetailConv | null>(null);
+  const [messages, setMessages] = useState<DetailMsg[]>([]);
+  const [loading, setLoading] = useState(!!convKey && !isPaper);
+  const [error, setError] = useState<string | null>(null);
+  const [page, setPage] = useState<ArchivePage | null>(null);
+  const [pageRequest, setPageRequest] = useState<ArchivePageRequest>({});
+  const [archiveTurns, setArchiveTurns] = useState<TurnAnchor[] | null>(null);
   const profile = useUserProfile();
-  const [agentMeta, setAgentMeta] = useState<Record<string, AgentMeta>>({});
 
   // ── 轮次导航条（conversation minimap / turn navigator）────────────────
   // 每个真实用户提问是一轮；侧边条上的刻度按轮次均分，点击跳转，
   // 悬停预览「问题 + 该轮回答的第一段」。
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const messageListRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef(new Map<number, HTMLDivElement>());
   const rafRef = useRef(0);
+  const scrollToPageEnd = useRef(false);
+  const preserveScroll = useRef(false);
+  const pinnedScrollTop = useRef(0);
+  const previousScrollTop = useRef(0);
+  const olderAnchor = useRef<{ seq: number; top: number } | null>(null);
+  const releaseOlderAnchor = useRef<(() => void) | null>(null);
+  const pagePending = useRef(false);
+  const touchY = useRef<number | null>(null);
   const [activeTurn, setActiveTurn] = useState(0);
-  const [hoverTurn, setHoverTurn] = useState<number | null>(null);
+  const [nearBottom, setNearBottom] = useState(true);
+  const [turnMenuOpen, setTurnMenuOpen] = useState(false);
+  const turnMenuRef = useRef<HTMLDivElement | null>(null);
+  const turnButtonRef = useRef<HTMLButtonElement | null>(null);
+  const turnListRef = useRef<HTMLDivElement | null>(null);
 
   const turnAnchors = useMemo(() => {
-    const out: Array<{ seq: number; question: string; answer: string }> = [];
+    if (archiveTurns) return archiveTurns.filter(turn => !isContinuationSummary(turn.question));
+    const out: TurnAnchor[] = [];
     for (let i = 0; i < messages.length; i += 1) {
       const m = messages[i]!;
-      if (m.role !== 'user') continue;
+      if (m.role !== 'user' || isContinuationSummary(m.content)) continue;
       let answer = '';
       for (let j = i + 1; j < messages.length; j += 1) {
         const next = messages[j]!;
-        if (next.role === 'user') break;
+        if (next.role === 'user' && !isContinuationSummary(next.content)) break;
         if (next.role === 'assistant' && next.content.trim()) {
           answer = next.content;
           break;
@@ -1955,87 +1322,190 @@ export function LibraryDetail({ convKey, onBack, onOpenChat, onOpenPaper }: Libr
       out.push({ seq: m.seq, question: m.content, answer });
     }
     return out;
-  }, [messages]);
+  }, [messages, archiveTurns]);
+
+  useEffect(() => {
+    if (!turnMenuOpen) return;
+    const list = turnListRef.current;
+    const current = list?.querySelector<HTMLElement>('[aria-current]');
+    if (list && current) list.scrollTop = current.offsetTop - list.clientHeight / 2;
+    const closeOnOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !turnMenuRef.current?.contains(event.target)) setTurnMenuOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setTurnMenuOpen(false);
+      turnButtonRef.current?.focus();
+    };
+    document.addEventListener('pointerdown', closeOnOutside);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutside);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [turnMenuOpen]);
 
   const updateActiveTurn = useCallback(() => {
     const el = scrollerRef.current;
-    if (!el || turnAnchors.length === 0) return;
+    if (!el || messages.length === 0 || turnAnchors.length === 0) return;
     const threshold = el.getBoundingClientRect().top + 48;
+    const firstSeq = messages[0]!.seq;
+    const lastSeq = messages.at(-1)!.seq;
     let idx = 0;
     for (let i = 0; i < turnAnchors.length; i += 1) {
-      const node = rowRefs.current.get(turnAnchors[i]!.seq);
+      const seq = turnAnchors[i]!.seq;
+      if (seq > lastSeq) break;
+      if (seq < firstSeq) {
+        idx = i;
+        continue;
+      }
+      const node = rowRefs.current.get(seq);
       if (!node) continue;
       if (node.getBoundingClientRect().top <= threshold) idx = i;
       else break;
     }
     setActiveTurn(idx);
-  }, [turnAnchors]);
+  }, [messages, turnAnchors]);
+
+  const requestPage = useCallback((request: ArchivePageRequest) => {
+    if (pagePending.current) return;
+    pagePending.current = true;
+    releaseOlderAnchor.current?.();
+    setError(null);
+    setLoading(true);
+    setPageRequest(request);
+  }, []);
+
+  const loadOlderAtTop = useCallback(() => {
+    const el = scrollerRef.current;
+    const before = page?.olderBefore;
+    if (!el || el.scrollTop > SCROLL_EDGE_THRESHOLD || before == null || loading || error) return;
+    scrollToPageEnd.current = false;
+    requestPage({ before });
+  }, [page?.olderBefore, loading, error, requestPage]);
+
+  const loadNewer = useCallback(() => {
+    if (page?.newerFrom == null || loading || error) return;
+    requestPage({ from: page.newerFrom, append: true });
+  }, [page?.newerFrom, loading, error, requestPage]);
 
   const handleScroll = useCallback(() => {
+    const el = scrollerRef.current;
+    if (el) {
+      const previous = previousScrollTop.current;
+      previousScrollTop.current = el.scrollTop;
+      if (Math.abs(el.scrollTop - previous) > 2) releaseOlderAnchor.current?.();
+      if (el.scrollTop < pinnedScrollTop.current - 2) scrollToPageEnd.current = false;
+      const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= SCROLL_EDGE_THRESHOLD;
+      setNearBottom(atBottom);
+      if (el.scrollTop < previous) loadOlderAtTop();
+      else if (atBottom && el.scrollTop > previous) loadNewer();
+    }
     if (rafRef.current) return;
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = 0;
       updateActiveTurn();
     });
-  }, [updateActiveTurn]);
+  }, [loadOlderAtTop, loadNewer, updateActiveTurn]);
 
   useEffect(() => {
     updateActiveTurn();
+    return () => {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    };
   }, [updateActiveTurn]);
+
+  useLayoutEffect(() => {
+    const el = scrollerRef.current;
+    const list = messageListRef.current;
+    if (!el || !list) return;
+    if (preserveScroll.current) {
+      preserveScroll.current = false;
+      setNearBottom(el.scrollHeight - el.clientHeight - el.scrollTop <= SCROLL_EDGE_THRESHOLD);
+      return;
+    }
+    const anchor = olderAnchor.current;
+    olderAnchor.current = null;
+    if (anchor) {
+      const row = rowRefs.current.get(anchor.seq);
+      if (row) {
+        // 旧消息的 Markdown 和图片可能稍后增高，持续对齐原来可见的行。
+        el.style.overflowAnchor = 'none';
+        const restore = () => {
+          el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
+          previousScrollTop.current = el.scrollTop;
+        };
+        const observer = new ResizeObserver(restore);
+        const release = () => {
+          observer.disconnect();
+          el.style.removeProperty('overflow-anchor');
+          releaseOlderAnchor.current = null;
+        };
+        releaseOlderAnchor.current = release;
+        restore();
+        observer.observe(list);
+        return release;
+      }
+    }
+    if (!scrollToPageEnd.current) {
+      pinnedScrollTop.current = 0;
+      el.scrollTop = 0;
+      previousScrollTop.current = el.scrollTop;
+      setNearBottom(el.scrollHeight - el.clientHeight <= SCROLL_EDGE_THRESHOLD);
+      return;
+    }
+    const pin = () => {
+      if (!scrollToPageEnd.current) return;
+      el.scrollTop = el.scrollHeight;
+      pinnedScrollTop.current = el.scrollTop;
+      previousScrollTop.current = el.scrollTop;
+      setNearBottom(true);
+    };
+    pin();
+    // Markdown 组件挂载后还会改变正文高度，跟住底部直到用户向上翻。
+    const observer = new ResizeObserver(pin);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [messages]);
 
   const jumpToTurn = (seq: number) => {
     const el = scrollerRef.current;
     const node = rowRefs.current.get(seq);
-    if (!el || !node) return;
-    const delta = node.getBoundingClientRect().top - el.getBoundingClientRect().top;
-    el.scrollTo({ top: Math.max(0, el.scrollTop + delta - 12), behavior: 'smooth' });
-  };
-
-  // 头像/名称：注册表里有就用注册表（自定义 Agent 也能显示对），否则走兜底表
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const r = await api.get('/api/agents');
-        const j = await r.json();
-        if (cancelled || !r.ok) return;
-        const map: Record<string, AgentMeta> = {};
-        for (const a of (j.agents as Array<Record<string, unknown>>) ?? []) {
-          if (typeof a.id !== 'string') continue;
-          map[a.id] = {
-            name: typeof a.name === 'string' ? a.name : a.id,
-            icon: typeof a.icon === 'string' ? a.icon : undefined,
-            color: typeof a.color === 'string' ? a.color : undefined,
-            logoUrl: typeof a.logoUrl === 'string' ? a.logoUrl : undefined,
-          };
-        }
-        setAgentMeta(map);
-      } catch {
-        /* 注册表不可用时用兜底名 */
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!convKey || isPaper) {
-      setConv(null);
-      setMessages([]);
+    if (!el || loading) return;
+    setTurnMenuOpen(false);
+    if (!node) {
+      if (!isApp) requestPage({ from: seq });
       return;
     }
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
+    scrollToPageEnd.current = false;
+    releaseOlderAnchor.current?.();
+    const delta = node.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    el.scrollTo({ top: Math.max(0, el.scrollTop + delta - 12),
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  };
+
+  const jumpToLatest = () => {
+    if (page?.newerFrom != null) {
+      requestPage({});
+      return;
+    }
+    const el = scrollerRef.current;
+    el?.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  };
+
+  useEffect(() => {
+    if (!convKey || isPaper) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     (async () => {
       try {
         if (isApp) {
           const sessionId = convKey.slice(4);
-          const r = await api.get(`/api/sessions/${encodeURIComponent(sessionId)}`);
+          const r = await api.get(`/api/sessions/${encodeURIComponent(sessionId)}`, { signal });
           const j = await r.json();
           if (!r.ok) throw new Error(j?.error || `读取会话失败（${r.status}）`);
-          if (cancelled) return;
+          if (signal.aborted) return;
           const s = (j.session ?? {}) as Record<string, unknown>;
           const rows: Array<Record<string, unknown>> = Array.isArray(j.messages)
             ? j.messages
@@ -2063,24 +1533,62 @@ export function LibraryDetail({ convKey, onBack, onOpenChat, onOpenPaper }: Libr
           );
           return;
         }
-        const r = await api.get(`/api/library/conversations/${encodeURIComponent(convKey)}`);
+        const params = new URLSearchParams({ limit: String(ARCHIVE_MESSAGE_PAGE_SIZE) });
+        if (pageRequest.before !== undefined) params.set('before', String(pageRequest.before));
+        if (pageRequest.from !== undefined) params.set('from', String(pageRequest.from));
+        const r = await api.get(`/api/library/conversations/${encodeURIComponent(convKey)}?${params}`, { signal });
         const j = await r.json();
         if (!r.ok) throw new Error(j?.error || `读取失败（${r.status}）`);
-        if (cancelled) return;
+        if (signal.aborted) return;
+        const archivePage = (j.page as ArchivePage | undefined) ?? null;
+        const rows = (j.messages as DetailMsg[]) ?? [];
+        if (pageRequest.before !== undefined) {
+          const before = pageRequest.before;
+          const older = rows.filter(row => row.seq < before);
+          const el = scrollerRef.current;
+          if (older.length > 0 && el) {
+            const viewportTop = el.getBoundingClientRect().top;
+            let row = messageListRef.current?.querySelector('[data-library-message]');
+            while (row?.nextElementSibling?.hasAttribute('data-library-message') && row.getBoundingClientRect().bottom <= viewportTop) {
+              row = row.nextElementSibling;
+            }
+            if (row) {
+              olderAnchor.current = {
+                seq: Number(row.getAttribute('data-library-message')),
+                top: row.getBoundingClientRect().top - viewportTop,
+              };
+            }
+            setMessages(current => [...older, ...current]);
+          }
+          setPage(current => current && { ...current, olderBefore: archivePage?.olderBefore ?? null });
+          return;
+        }
+        if (pageRequest.append) {
+          if (rows.length) {
+            preserveScroll.current = true;
+            setMessages(current => [...current, ...rows.filter(row => row.seq > (current.at(-1)?.seq ?? -1))]);
+          }
+          setPage(current => current && { ...current, newerFrom: archivePage?.newerFrom ?? null });
+          return;
+        }
+        scrollToPageEnd.current = archivePage !== null && pageRequest.from === undefined;
         setConv(j.conversation as DetailConv);
-        setMessages((j.messages as DetailMsg[]) ?? []);
+        setMessages(rows);
+        setPage(archivePage);
+        if (archivePage?.turns) setArchiveTurns(archivePage.turns);
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!signal.aborted) setError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!signal.aborted) {
+          pagePending.current = false;
+          setLoading(false);
+        }
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [convKey, isPaper, isApp]);
+    return () => controller.abort();
+  }, [convKey, isPaper, isApp, pageRequest]);
 
-  // 会话中心里重命名实时会话后，已打开的详情头部同步更新
+  // 历史列表里重命名实时会话后，已打开的详情头部同步更新
   useEffect(() => {
     if (!conv || conv.source !== 'app') return;
     const handler = (e: Event) => {
@@ -2091,6 +1599,11 @@ export function LibraryDetail({ convKey, onBack, onOpenChat, onOpenPaper }: Libr
     window.addEventListener('clab:session-renamed', handler);
     return () => window.removeEventListener('clab:session-renamed', handler);
   }, [conv]);
+
+  useEffect(() => {
+    if (!updatedConversation || updatedConversation.conv_key !== convKey) return;
+    setConv(current => current && { ...current, title: updatedConversation.title, archived: updatedConversation.archived });
+  }, [convKey, updatedConversation]);
 
   if (isPaper) {
     return (
@@ -2103,19 +1616,7 @@ export function LibraryDetail({ convKey, onBack, onOpenChat, onOpenPaper }: Libr
   }
 
   if (!convKey) {
-    return (
-      <div className="flex flex-1 items-center justify-center">
-        <div className="flex flex-col items-center gap-2 text-center">
-          <BookOpen className="h-10 w-10" style={{ color: 'var(--td-text-color-placeholder)' }} />
-          <p className="text-body-lg" style={{ color: 'var(--td-text-color-secondary)' }}>
-            从左侧选一个会话开始阅读
-          </p>
-          <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            本应用会话可重命名 / 置顶 / 删除；外部历史只读
-          </p>
-        </div>
-      </div>
-    );
+    return <DetailEmptyState message="从左侧选择检索结果" />;
   }
 
   return (
@@ -2124,23 +1625,49 @@ export function LibraryDetail({ convKey, onBack, onOpenChat, onOpenPaper }: Libr
       style={{ backgroundColor: 'var(--tc-surface-content)', borderRadius: 'var(--tc-column-radius)' }}
       data-library-detail
     >
-      <div className="flex items-center gap-2 border-b px-4 py-3" style={{ borderColor: 'var(--tc-divider)' }}>
+      <header className="relative z-30 flex shrink-0 items-center gap-2 px-4 py-2.5 sm:px-5">
         {onBack && (
-          <button type="button" onClick={onBack} className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            ← 返回
+          <button type="button" onClick={onBack} aria-label={backLabel} title={backLabel}
+            className="grid size-8 shrink-0 place-items-center rounded-md text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
+            <ArrowLeft size={16} aria-hidden="true" />
           </button>
         )}
         <div className="min-w-0 flex-1">
-          <div className="truncate text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-            {conv?.title || '（无标题）'}
-          </div>
-          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            <span>{SOURCE_LABEL[conv?.source ?? ''] ?? conv?.source ?? ''}</span>
-            {conv?.project_dir && <span className="truncate">{conv.project_dir}</span>}
-            <span>{conv?.message_count ?? messages.length} 条消息</span>
-            {conv?.updated_at ? <span>{new Date(conv.updated_at).toLocaleString()}</span> : null}
-          </div>
+          <h2 title={conv ? historyTitle(conv.title, isApp) : undefined} className="truncate text-body-lg font-semibold text-[var(--td-text-color-primary)]">
+            {conv ? historyTitle(conv.title, isApp) : '会话'}
+          </h2>
+          {conv && (
+            <div className="mt-0.5 truncate text-caption text-[var(--td-text-color-secondary)]" title={conv.project_dir ?? undefined}>
+              {[conversationAgentLabel(conversationAgent(conv.agent, conv.source)), baseName(conv.project_dir), `${conv.message_count} 条消息`,
+                conv.archived ? '已归档' : ''].filter(Boolean).join(' · ')}
+            </div>
+          )}
         </div>
+        {conv?.archived && onRestore && <button type="button" className="tc-btn-secondary shrink-0" onClick={onRestore}>取消归档</button>}
+        {turnAnchors.length > 1 && (
+          <div className="relative shrink-0" ref={turnMenuRef}>
+            <button type="button" ref={turnButtonRef} title="跳转问答轮次" aria-label="跳转问答轮次"
+              aria-expanded={turnMenuOpen} onClick={() => setTurnMenuOpen(open => !open)}
+              className="flex h-8 items-center gap-1.5 rounded-md px-2 text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
+              <ListOrdered size={16} aria-hidden="true" />
+              <span className="hidden sm:inline">轮次 {activeTurn + 1}/{turnAnchors.length}</span>
+            </button>
+            {turnMenuOpen && (
+              <div ref={turnListRef} role="navigation" aria-label="问答轮次导航"
+                className="absolute right-0 top-full z-30 mt-1 max-h-[50vh] w-72 max-w-[calc(100vw-6rem)] overflow-auto rounded-lg bg-[var(--tc-surface-raised)] p-1 shadow-popup">
+                {turnAnchors.map((turn, i) => (
+                  <button type="button" key={turn.seq} aria-label={`跳到第 ${i + 1} 轮问答`}
+                    aria-current={i === activeTurn ? 'true' : undefined}
+                    disabled={loading} onClick={() => jumpToTurn(turn.seq)}
+                    className={`flex w-full items-baseline gap-2 rounded-md px-2 py-1.5 text-left text-caption hover:bg-[var(--tc-hover-chrome)]${i === activeTurn ? ' bg-[var(--tc-fill-selected)]' : ''}`}>
+                    <span className="w-7 shrink-0 text-right tabular-nums text-[var(--td-text-color-placeholder)]">{i + 1}</span>
+                    <span className="truncate text-[var(--td-text-color-primary)]">{previewText(codexMessageParts(turn.question)?.text ?? turn.question, 110) || '附件消息'}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {isApp && onOpenChat && conv && (
           <button
             type="button"
@@ -2155,33 +1682,74 @@ export function LibraryDetail({ convKey, onBack, onOpenChat, onOpenPaper }: Libr
             在聊天中打开
           </button>
         )}
-      </div>
+      </header>
 
-      {error && (
-        <div className="px-4 py-2 text-caption" style={{ color: 'var(--td-color-error)' }}>
+      {error && pageRequest.before === undefined && (
+        <div role="alert" className="flex items-center gap-2 px-4 py-2 text-caption" style={{ color: 'var(--td-color-error)' }}>
           {error}
+          <button type="button" className="underline" onClick={() => requestPage({ ...pageRequest })}>重试</button>
         </div>
       )}
 
       <div className="relative min-h-0 flex-1">
+        {pageRequest.before !== undefined && (loading || error) && (
+          <div
+            role={error ? 'alert' : 'status'}
+            className="pointer-events-none absolute left-1/2 top-2 z-20 flex w-max max-w-[85%] -translate-x-1/2 items-center gap-2 rounded-lg bg-[var(--tc-surface-raised)] px-3 py-1 text-caption text-[var(--td-text-color-secondary)] shadow-popup"
+          >
+            {error || '正在加载早期消息…'}
+            {error && <button type="button" className="pointer-events-auto underline" onClick={() => requestPage({ ...pageRequest })}>重试</button>}
+          </div>
+        )}
         <div
           ref={scrollerRef}
           onScroll={handleScroll}
-          className="h-full min-h-0 overflow-y-auto overflow-x-hidden py-4 pl-12 pr-4"
+          onWheel={event => {
+            if (event.deltaY < 0) loadOlderAtTop();
+          }}
+          onKeyDown={event => {
+            if (event.target === event.currentTarget && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) loadOlderAtTop();
+          }}
+          onTouchStart={event => {
+            touchY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null;
+          }}
+          onTouchMove={event => {
+            const y = event.touches.length === 1 ? event.touches[0]!.clientY : null;
+            if (y !== null && touchY.current !== null && y > touchY.current) loadOlderAtTop();
+            touchY.current = y;
+          }}
+          tabIndex={0}
+          aria-label="会话消息"
+          className={`flex h-full min-h-0 flex-col overflow-y-auto overflow-x-hidden overscroll-contain py-4 [scrollbar-gutter:stable] ${
+            turnAnchors.length > 1 ? 'pl-8 pr-3 sm:pr-6' : 'px-3 sm:px-6'
+          }`}
         >
-          {loading ? (
-            <div className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
+          {loading && messages.length === 0 ? (
+            <div role="status" className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
               载入中…
             </div>
-          ) : messages.length === 0 ? (
+          ) : messages.length === 0 && !error ? (
             <div className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
               没有可显示的消息
             </div>
           ) : (
-            <div className="mx-auto flex w-full max-w-[900px] flex-col gap-4">
+            <div
+              ref={messageListRef}
+              className="mx-auto flex w-full max-w-[820px] shrink-0 flex-col gap-4 sm:gap-5"
+              data-library-messages
+            >
+              {page?.olderBefore != null && (
+                <button type="button" disabled={loading} onClick={() => {
+                  scrollToPageEnd.current = false;
+                  requestPage({ before: page.olderBefore! });
+                }} className="self-center rounded-md px-2.5 py-1.5 text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50">
+                  查看更早的消息
+                </button>
+              )}
               {messages.map(m => (
                 <div
                   key={m.seq}
+                  data-library-message={m.seq}
                   ref={el => {
                     if (el) rowRefs.current.set(m.seq, el);
                     else rowRefs.current.delete(m.seq);
@@ -2190,90 +1758,30 @@ export function LibraryDetail({ convKey, onBack, onOpenChat, onOpenPaper }: Libr
                   <LibraryMessageRow
                     m={m}
                     conv={conv}
-                    agentMeta={agentMeta}
+                    getAgent={getAgent}
                     profile={profile}
                   />
                 </div>
               ))}
+              {page?.newerFrom != null && (
+                <button type="button" disabled={loading} onClick={loadNewer}
+                  className="self-center rounded-md px-2.5 py-1.5 text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50">
+                  {loading && pageRequest.append ? '正在加载…' : '查看后续消息'}
+                </button>
+              )}
             </div>
           )}
         </div>
 
-        {turnAnchors.length > 1 && (
-          <div
-            className="pointer-events-none absolute inset-y-0 left-0 z-10 w-10"
-            data-turn-rail
-            role="navigation"
-            aria-label="问答轮次导航"
-          >
-            {turnAnchors.map((t, i) => {
-              const pct = ((i + 0.5) / turnAnchors.length) * 100;
-              const active = i === activeTurn;
-              const hovered = i === hoverTurn;
-              return (
-                <button
-                  key={t.seq}
-                  type="button"
-                  aria-label={`跳到第 ${i + 1} 轮问答`}
-                  onMouseEnter={() => setHoverTurn(i)}
-                  onMouseLeave={() => setHoverTurn(prev => (prev === i ? null : prev))}
-                  onClick={() => jumpToTurn(t.seq)}
-                  className="pointer-events-auto absolute left-0 flex h-3 w-10 -translate-y-1/2 items-center"
-                  style={{ top: `${pct}%` }}
-                >
-                  <span
-                    className="block rounded-full transition-all duration-150"
-                    style={{
-                      marginLeft: 6,
-                      width: hovered ? 30 : active ? 16 : 10,
-                      height: hovered ? 3 : 2,
-                      backgroundColor: hovered
-                        ? 'var(--td-text-color-primary)'
-                        : active
-                          ? 'var(--td-text-color-secondary)'
-                          : 'var(--td-text-color-placeholder)',
-                      opacity: hovered ? 1 : active ? 0.75 : 0.45,
-                    }}
-                  />
-                </button>
-              );
-            })}
-
-            {hoverTurn !== null && turnAnchors[hoverTurn] && (
-              <div
-                className="pointer-events-none absolute z-20 w-72 rounded-xl border p-3 shadow-xl"
-                style={{
-                  left: 40,
-                  top: `${Math.min(96, Math.max(4, ((hoverTurn + 0.5) / turnAnchors.length) * 100))}%`,
-                  transform: `translateY(${
-                    ((hoverTurn + 0.5) / turnAnchors.length) * 100 < 12
-                      ? '0%'
-                      : ((hoverTurn + 0.5) / turnAnchors.length) * 100 > 88
-                        ? '-100%'
-                        : '-50%'
-                  })`,
-                  backgroundColor: 'var(--td-bg-color-container)',
-                  borderColor: 'var(--tc-divider)',
-                  backdropFilter: 'blur(16px)',
-                }}
-              >
-                <div
-                  className="line-clamp-2 text-sm font-medium leading-relaxed"
-                  style={{ color: 'var(--td-text-color-primary)' }}
-                >
-                  {previewText(turnAnchors[hoverTurn]!.question, 160) || '（空提问）'}
-                </div>
-                {turnAnchors[hoverTurn]!.answer && (
-                  <div
-                    className="mt-1.5 line-clamp-3 text-caption leading-relaxed"
-                    style={{ color: 'var(--td-text-color-secondary)' }}
-                  >
-                    {previewText(turnAnchors[hoverTurn]!.answer, 220)}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+        {messages.length > 0 && <TurnRail key={convKey}
+          turns={turnAnchors.map(turn => ({ id: String(turn.seq), question: codexMessageParts(turn.question)?.text ?? turn.question, answer: turn.answer }))}
+          activeId={turnAnchors[activeTurn] ? String(turnAnchors[activeTurn].seq) : undefined}
+          disabled={loading} onJump={id => jumpToTurn(Number(id))} />}
+        {messages.length > 0 && (page?.newerFrom != null || !nearBottom) && (
+          <button type="button" disabled={loading} onClick={jumpToLatest}
+            className="absolute bottom-3 right-5 z-10 flex items-center gap-1.5 rounded-full border border-[var(--tc-hairline)] bg-[var(--tc-surface-raised)] px-3 py-1.5 text-caption text-[var(--td-text-color-primary)] shadow-popup disabled:opacity-60">
+            <ArrowDown size={14} aria-hidden="true" /> 回到最新
+          </button>
         )}
       </div>
     </div>
@@ -2527,7 +2035,7 @@ function PaperDetailView({
                 </div>
                 {citationsBySpan.get(sp.span_id)?.map(({ citation, refs }) => (
                   <div key={citation.citation_id} className="mt-1 flex flex-wrap items-center gap-1">
-                    <span className="text-[10px]" style={{ color: 'var(--td-text-color-placeholder)' }}>
+                    <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                       引用 {citation.marker}
                     </span>
                     {refs.slice(0, 3).map(r => (
@@ -2535,7 +2043,7 @@ function PaperDetailView({
                         key={r.ref_key}
                         type="button"
                         onClick={() => jumpToReference(r.ref_key)}
-                        className="max-w-[260px] truncate rounded px-1.5 py-0.5 text-[10px] transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                        className="max-w-[260px] truncate rounded px-1.5 py-0.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
                         style={{
                           backgroundColor: 'var(--tc-surface-chrome)',
                           color: r.matched_paper_id
@@ -2557,7 +2065,7 @@ function PaperDetailView({
                 style={{ borderColor: 'var(--tc-divider)' }}
                 data-paper-references
               >
-                <span className="tc-eyebrow mb-2 block">REFERENCES / 文末条目</span>
+                <h3 className="mb-2 text-body font-medium">文末参考文献</h3>
                 <div className="flex flex-col gap-2">
                   {references.map(r => (
                     <div
@@ -2583,7 +2091,7 @@ function PaperDetailView({
                           >
                             {r.raw}
                           </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-caption">
                             {r.year ? (
                               <span style={{ color: 'var(--td-text-color-placeholder)' }}>{r.year}</span>
                             ) : null}

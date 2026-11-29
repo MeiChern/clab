@@ -3,7 +3,7 @@
  *
  * 需求「把对话框里的模型选择框设计成如图所示的样式」。截图规格四条：
  *   1. 标题栏「内置模型」+ 一个 ⓘ；
- *   2. 每行 = 字标图标 + 名称 + 角标（免费/限时免费/付费）+ 右侧计费倍率；
+ *   2. 每行包含模型品牌头像、名称、计费角标和倍率；
  *   3. 选中行右侧一个 ✓；
  *   4. 底部一条通栏「添加模型」。
  *
@@ -18,17 +18,6 @@
  *     两者语义不同（后者在行很宽时也能一眼看到选的是哪条）。
  * 所以换成自绘 portal 浮层，写法与附件菜单（`data-attach-menu`）一致。
  *
- * ## 字标图标（A93 已移除）
- *
- * 原来每行左侧有一枚「首字母方块」。它**刻意不上品牌色**，因为 `Model` 类型
- * 只有 `providerName`，没有厂商品牌色字段 —— 按名字哈希出一个颜色看起来像
- * 品牌色但其实不是，用户会拿它去对照官网。
- *
- * 但即便用中性色，这个方块仍然是个**假字标**：同一 provider 下的模型首字母
- * 全一样（OpenCode 的 90+ 条模型都是「O」），既不能区分行，又要占 28px 宽。
- * A93 按需求去掉，行的信息层级变成「模型名 → 厂商名 → 倍率」三级，
- * 面板宽度也随之从 340 收到 272。
- *
  * ## 诚实边界
  *
  * · 「添加模型」**不是**在这里新建模型，而是跳「设置 → 模型清单」去刷新枚举。
@@ -36,12 +25,15 @@
  * · 没有 `models` 时调用方根本不渲染本组件（Agent 自己管模型，见 ChatInput）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Info, Plus } from 'lucide-react';
-import { Tooltip } from 'tdesign-react';
+import { ArrowLeft, Brain, Check, ChevronRight, Info, Plus, RotateCcw } from 'lucide-react';
+import { Switch, Tooltip } from 'tdesign-react';
 import type { Model, CliConfiguredModel } from '../types';
 import { modelTagKind } from '../../shared/model-tag';
+import { useTranslation } from '../i18n';
+import { ModelAvatar } from './ModelAvatar';
+import './reasoning-slider.css';
 
 export interface ModelSelectPopupProps {
   models: Model[];
@@ -55,11 +47,13 @@ export interface ModelSelectPopupProps {
    */
   configuredModels?: CliConfiguredModel[];
   onChange: (modelId: string) => void;
+  onSetModelEnabled?: (modelId: string, enabled: boolean) => Promise<void>;
   onClose: () => void;
   /** 「添加模型」：去设置页刷新模型清单 */
   onAddModel: () => void;
-  /** 触发器的几何：浮层贴在它上方，左边缘对齐 */
-  anchor: { left: number; top: number; width: number };
+  anchor: DOMRect;
+  triggerRef: RefObject<HTMLButtonElement>;
+  reasoning?: NonNullable<Model['reasoning']> & { value: string; onChange: (value: string) => void };
   /**
    * 只读清单（A151）。
    *
@@ -103,22 +97,8 @@ export interface ModelSelectPopupProps {
   manual?: boolean;
 }
 
-/** 面板宽度。
- *
- * A93：340 → 272。原来 340 是按「首字母方块 + 名称 + 角标 + 倍率」四段排的，
- * 去掉方块之后右侧空出近三分之一，一行里有一半是空气。272 是「最长模型名
- * 不被截断」的实测值（DeepSeek V4 Flash Free + 免费角标 + 倍率 + ✓ 共约
- * 250px，另留 20px 余量）；再窄长名就要吃省略号了。
- *
- * A141：272 → 300。上面那句「272 够用」是按当时的模型名估的，**实测不成立**：
- * `DeepSeek-V4.1-Flash (sg)` 那一行（名称 + 付费角标 + 0.03x + ✓）在 272 下
- * `scrollWidth > clientWidth`，名字被截成「DeepSeek-V4.1-Flas…」。
- * 真实清单里最长的还有 `senssenova-6.8-flash-lite`。300 是让这两条都完整
- * 显示的最小值（逐 4px 试出来的），不是拍脑袋的整数。
- *
- * ⚠️ 不要改成「按内容自适应」：浮层是浮在输入区上方的，宽度一跳，
- * 旁边的眼睛会跟着跳（A138 同一条教训：外框不跟内容伸缩）。 */
-const PANEL_WIDTH = 300;
+/** 固定宽度，模型头像和间距占 28px。窄窗由视口宽度限制。 */
+const PANEL_WIDTH = 328;
 /** 列表最高这么高就自己滚，别把输入区顶出屏幕 */
 const LIST_MAX_HEIGHT = 320;
 
@@ -130,17 +110,12 @@ function tagStyle(tag: NonNullable<Model['tag']>): React.CSSProperties {
     : { color: 'var(--td-success-color)', backgroundColor: 'var(--td-success-color-1)' };
 }
 
-/**
- * 取字标字母：**A93 起不再使用**（浮层里已去掉首字母方块，理由见行内注释）。
- * 保留函数会误导后来者以为还有一处在用，所以直接删掉；这里留一行说明，
- * 免得有人从历史里翻出来又加回去。
- */
-
 export function ModelSelectPopup({
-  models,
+  models: allModels,
   value,
   configuredModels = [],
   onChange,
+  onSetModelEnabled,
   onClose,
   onAddModel,
   anchor,
@@ -149,9 +124,33 @@ export function ModelSelectPopup({
   currentId,
   onSelectUnverified,
   manual = false,
+  reasoning,
+  triggerRef,
 }: ModelSelectPopupProps) {
+  const { t } = useTranslation();
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const effortTrackRef = useRef<HTMLDivElement>(null);
+  const [choosingModel, setChoosingModel] = useState(false);
+  const [managingModels, setManagingModels] = useState(false);
+  const [savingModel, setSavingModel] = useState(false);
+  const [manageError, setManageError] = useState(false);
+  const [dragPosition, setDragPosition] = useState<number | null>(null);
+  const showReasoning = !!reasoning && !choosingModel;
+  const models = useMemo(() => allModels.filter(model => model.enabled !== false), [allModels]);
+
+  const toggleEnabled = async (model: Model) => {
+    if (!onSetModelEnabled || savingModel) return;
+    setSavingModel(true);
+    setManageError(false);
+    try {
+      await onSetModelEnabled(model.modelId, model.enabled === false);
+    } catch {
+      setManageError(true);
+    } finally {
+      setSavingModel(false);
+    }
+  };
 
   /* A211：这个平级分组也装 WorkBuddy 桌面端 `models.json` 里的自定义模型。
      它们不是任何 CLI 的配置文件，整组都是它时把标题说准；混合时保留旧标题
@@ -213,6 +212,12 @@ export function ModelSelectPopup({
     }
   };
 
+  const selectModel = (id: string) => {
+    onChange(id);
+    setChoosingModel(false);
+    panelRef.current?.focus({ preventScroll: true });
+  };
+
   const pick = async (m: Model) => {
     if (readonly || verifying) return;
     if (m.verified === false && onSelectUnverified) {
@@ -220,58 +225,79 @@ export function ModelSelectPopup({
       setVerifyError('');
       try {
         const r = await onSelectUnverified(m.modelId);
-        if (r.ok) onChange(m.modelId);
+        if (r.ok) selectModel(m.modelId);
         else setVerifyError(r.message || '该模型在本机不可用');
       } finally {
         setVerifying(null);
       }
       return;
     }
-    onChange(m.modelId);
+    selectModel(m.modelId);
   };
 
-  // 打开时把选中项滚进可见区（列表可能很长，opencode 一家就 90+ 条）
+  // 进入模型列表时，把当前模型滚进可见区。
   useEffect(() => {
     const el = listRef.current?.querySelector<HTMLElement>('[data-model-row="1"]');
     el?.scrollIntoView({ block: 'nearest' });
-  }, []);
+    if (document.activeElement === triggerRef.current) panelRef.current?.focus({ preventScroll: true });
+  }, [showReasoning, triggerRef, value]);
 
-  // 点外面关掉。挂在 document 上而不是 panel 的 onBlur —— panel 里没有可聚焦
-  // 表单元素，blur 链不可靠；附件菜单用的是同一套写法。
+  const openModelList = () => {
+    const index = models.findIndex(model => model.modelId === value);
+    setCursor(Math.max(0, index));
+    setChoosingModel(true);
+    panelRef.current?.focus({ preventScroll: true });
+  };
+  const backToReasoning = () => {
+    setChoosingModel(false);
+    panelRef.current?.focus({ preventScroll: true });
+  };
+
+  // 只在指针落到弹层和触发器之外时关闭。
   useEffect(() => {
-    if (!anchor) return;
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (panelRef.current?.contains(t)) return;
+    const onDown = (e: PointerEvent) => {
+      const path = e.composedPath();
+      if ((panelRef.current && path.includes(panelRef.current)) ||
+          (triggerRef.current && path.includes(triggerRef.current))) return;
       onClose();
     };
     // 用 pointerdown 而不是 click：click 要等松开，期间浮层还挂着，
     // 用户会看到「点了没反应」再到下一步才消失。
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
-  }, [anchor, onClose]);
+  }, [onClose, triggerRef]);
 
-  // Esc 关掉。方向键移动游标，回车确认。
+  // Esc 返回或关闭。方向键和回车只在模型列表中用于选模型。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (managingModels) {
+          setManagingModels(false);
+          panelRef.current?.focus({ preventScroll: true });
+          return;
+        }
+        if (choosingModel && reasoning) {
+          backToReasoning();
+          return;
+        }
+        if (panelRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
         onClose();
         return;
       }
+      const target = e.composedPath()[0];
+      const modelRow = target instanceof HTMLElement && target.matches('[data-model-row]');
+      if (managingModels || showReasoning || manual || readonly || !panelRef.current?.contains(document.activeElement) ||
+          (target !== panelRef.current && !modelRow)) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        setCursor(c => {
-          const next = e.key === 'ArrowDown' ? c + 1 : c - 1;
-          return Math.max(0, Math.min(models.length - 1, next));
-        });
+        const next = Math.max(0, Math.min(models.length - 1, cursor + (e.key === 'ArrowDown' ? 1 : -1)));
+        setCursor(next);
+        listRef.current?.querySelectorAll<HTMLButtonElement>('[data-model-row]')[next]?.focus();
         return;
       }
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !modelRow && target !== triggerRef.current) {
         e.preventDefault();
-        // 只读清单没有「确认」这个动作 —— 回车什么也不做，
-        // 否则用户会以为选中了（实际什么都没发生）。
-        if (readonly) return;
         const m = models[cursor];
         if (m) void pick(m);
       }
@@ -280,44 +306,159 @@ export function ModelSelectPopup({
     return () => document.removeEventListener('keydown', onKey, true);
     // pick 依赖 verifying / onSelectUnverified，一并列进来
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cursor, models, onChange, onClose, readonly, verifying, onSelectUnverified]);
+  }, [cursor, models, manual, onChange, onClose, readonly, triggerRef, verifying, onSelectUnverified,
+    choosingModel, reasoning, showReasoning, managingModels]);
 
-  // 左边缘对齐触发器，但不越过右边界
-  const left = useMemo(() => {
-    const max = window.innerWidth - PANEL_WIDTH - 12;
-    return Math.max(12, Math.min(anchor.left, max));
-  }, [anchor.left]);
-  // 贴在触发器上方（底部工具栏在屏幕底部，向上开）。
-  // M-2（审查报告）：原来 +6 会让浮层底边压进触发器 6px，遮住输入框上半部；
-  // 现在浮层底边与触发器顶边留 8px 间隙（向上弹出时不遮挡正在输入的内容）。
-  const bottom = window.innerHeight - anchor.top - 8;
+  const width = Math.min(PANEL_WIDTH, window.innerWidth - 24);
+  const left = Math.max(12, Math.min(anchor.right - width, window.innerWidth - width - 12));
+  const roomAbove = anchor.top - 20;
+  const roomBelow = window.innerHeight - anchor.bottom - 20;
+  const opensUp = roomAbove >= roomBelow;
+  const modelName = models.find(model => model.modelId === value)?.name || value;
+  const steps = [{ value: '', label: t('chat.input.default') }, ...(reasoning?.levels ?? [])];
+  const maxStep = steps.length - 1;
+  const savedStep = Math.max(0, steps.findIndex(level => level.value === reasoning?.value));
+  const position = dragPosition ?? savedStep;
+  const stepIndex = Math.round(position);
+  const defaultEffort = reasoning?.levels.find(level => level.value === reasoning.defaultLevel);
+  const positionAt = (clientX: number) => {
+    const track = effortTrackRef.current?.getBoundingClientRect();
+    return track?.width ? Math.min(1, Math.max(0, (clientX - track.left) / track.width)) * maxStep : savedStep;
+  };
+  const commitEffort = (index: number) => {
+    const next = steps[index]?.value;
+    if (next !== undefined && next !== reasoning?.value) reasoning?.onChange(next);
+  };
 
   return createPortal(
     <div
       ref={panelRef}
+      tabIndex={-1}
       role="dialog"
-      aria-label={manual ? '指定模型' : '内置模型'}
+      aria-label={manual ? '指定模型' : t(managingModels ? 'chat.input.manageModels' : showReasoning ? 'chat.input.modelAndReasoning' : 'chat.input.chooseModel')}
       data-model-popup
       data-model-popup-manual={manual ? '1' : '0'}
-      className="clab-choice-panel fixed z-[60] flex flex-col overflow-hidden rounded-xl shadow-popup"
+      className="clab-choice-panel fixed z-[60] flex flex-col overflow-y-auto overscroll-contain rounded-xl shadow-popup outline-none"
       style={{
         left,
-        bottom,
-        width: PANEL_WIDTH,
+        ...(opensUp ? { bottom: window.innerHeight - anchor.top + 8 } : { top: anchor.bottom + 8 }),
+        maxHeight: Math.max(0, opensUp ? roomAbove : roomBelow),
+        width,
         border: '1px solid var(--tc-edge-strong)',
       }}
-      /* 手动模式下不能拦 pointerdown —— 拦了输入框就永远拿不到焦点，
-         整个浮层变成一块点不动的图。只读/列表模式才拦（那是为了不抢
-         输入框的焦点）。 */
-      onPointerDown={manual ? undefined : e => e.preventDefault()}
     >
+      {managingModels && onSetModelEnabled ? (
+        <>
+          <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--tc-divider)] px-3 py-2">
+            <button type="button" aria-label={t('chat.input.chooseModel')}
+              onClick={() => {
+                setManagingModels(false);
+                panelRef.current?.focus({ preventScroll: true });
+              }}
+              className="grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--tc-fill-hover)]">
+              <ArrowLeft size={15} aria-hidden="true" />
+            </button>
+            <span className="text-body font-medium">{t('chat.input.manageModels')}</span>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1" style={{ maxHeight: LIST_MAX_HEIGHT }}>
+            {allModels.map(model => (
+              <div key={model.modelId} className="flex min-h-9 items-center gap-2 rounded-md px-2"
+                data-model-switch={model.modelId}>
+                <ModelAvatar id={model.modelId} name={model.name} provider={model.providerName} />
+                <span className="min-w-0 flex-1 truncate text-body" title={model.name}>{model.name}</span>
+                <span className="shrink-0 text-caption tabular-nums text-[var(--td-text-color-secondary)]"
+                  title={model.multiplier ? undefined : t('chat.input.modelMultiplierUnknown')}>
+                  {model.multiplier ?? '—'}
+                </span>
+                <Switch size="small" aria-label={model.name} aria-checked={model.enabled !== false} value={model.enabled !== false}
+                  disabled={savingModel} onChange={() => void toggleEnabled(model)} />
+              </div>
+            ))}
+          </div>
+          {manageError && <p role="alert" className="px-3 py-2 text-caption text-[var(--td-error-color)]">
+            {t('chat.input.modelSwitchFailed')}
+          </p>}
+        </>
+      ) : reasoning && showReasoning ? (
+        <section className="shrink-0 p-3" data-reasoning-select
+          aria-label={t('chat.input.reasoning')}>
+          <div className="flex items-center gap-2">
+            <span className="flex items-center gap-1.5 text-body font-medium">
+              <Brain size={14} aria-hidden="true" />
+              {t('chat.input.reasoning')}
+            </span>
+            <span className="clab-effort-value ml-auto text-body font-semibold" data-effort-label>
+              {steps[stepIndex].label}
+            </span>
+            <button type="button" data-reset-effort
+              aria-label={t('chat.input.resetReasoning')} title={t('chat.input.resetReasoning')}
+              disabled={stepIndex === 0} onClick={() => reasoning.onChange('')}
+              className="grid h-7 w-7 place-items-center rounded-md text-[var(--td-text-color-secondary)] enabled:hover:bg-[var(--tc-fill-hover)] disabled:opacity-40">
+              <RotateCcw size={14} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="clab-effort-slider" data-dragging={dragPosition !== null || undefined}
+            style={{ '--effort-position': `${maxStep ? position / maxStep * 100 : 0}%` } as CSSProperties}>
+            <input type="range" min={0} max={maxStep} step={1} value={stepIndex}
+              data-reasoning-slider aria-label={t('chat.input.reasoning')} aria-valuetext={steps[stepIndex].label}
+              title={stepIndex === 0 && defaultEffort
+                ? t('chat.input.reasoningDefaultLevel', { level: defaultEffort.label })
+                : reasoning.levels[stepIndex - 1]?.description}
+              className="clab-effort-slider__input"
+              onChange={event => commitEffort(event.currentTarget.valueAsNumber)}
+              onKeyDown={event => { delete event.currentTarget.dataset.pointerFocus; }}
+              onBlur={event => { delete event.currentTarget.dataset.pointerFocus; }}
+              onPointerDown={event => {
+                if (!event.isPrimary || event.button !== 0) return;
+                event.preventDefault();
+                event.currentTarget.dataset.pointerFocus = 'true';
+                event.currentTarget.focus({ preventScroll: true });
+                event.currentTarget.setPointerCapture(event.pointerId);
+                setDragPosition(positionAt(event.clientX));
+              }}
+              onPointerMove={event => {
+                if (event.currentTarget.hasPointerCapture(event.pointerId)) setDragPosition(positionAt(event.clientX));
+              }}
+              onPointerUp={event => {
+                if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                setDragPosition(null);
+                commitEffort(Math.round(positionAt(event.clientX)));
+              }}
+              onLostPointerCapture={() => setDragPosition(null)} />
+            <div className="clab-effort-slider__track" ref={effortTrackRef} aria-hidden="true">
+              <div className="clab-effort-slider__fill">
+                <span key={savedStep} className="clab-effort-slider__sheen" />
+              </div>
+              <div className="clab-effort-slider__ticks">
+                {steps.map((step, index) => <i key={step.value} data-passed={index <= position || undefined} />)}
+              </div>
+              <div className="clab-effort-slider__cursor">
+                <span className="clab-effort-slider__thumb" />
+              </div>
+            </div>
+          </div>
+          <button type="button" data-open-model-list onClick={openModelList}
+            aria-label={`${t('chat.input.chooseModel')} · ${modelName}`} title={modelName}
+            className="flex min-h-9 w-full items-center gap-2 rounded-lg border border-[var(--tc-divider)] px-2.5 text-left text-body hover:bg-[var(--tc-fill-hover)]">
+            <span className="min-w-0 flex-1 truncate">{modelName}</span>
+            <ChevronRight size={15} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />
+          </button>
+        </section>
+      ) : <>
       {/* ── 标题栏 ── */}
       <div
         className="flex shrink-0 items-center gap-1.5 px-3 py-2.5"
         style={{ borderBottom: '1px solid var(--tc-divider)' }}
       >
+        {choosingModel && reasoning && (
+          <button type="button" data-back-to-effort onClick={backToReasoning}
+            aria-label={t('chat.input.backToReasoning')} title={t('chat.input.backToReasoning')}
+            className="mr-0.5 grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--tc-fill-hover)]">
+            <ArrowLeft size={15} aria-hidden="true" />
+          </button>
+        )}
         <span className="text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-          {manual ? '指定模型' : '内置模型'}
+          {manual ? '指定模型' : choosingModel ? t('chat.input.chooseModel') : '内置模型'}
         </span>
         <Tooltip
           content={
@@ -343,11 +484,29 @@ export function ModelSelectPopup({
         </Tooltip>
         {/* M-4（审查报告）：模型总数 ≤5 时不显示计数 —— 两个模型配一个「2」
             是分组开销大于信息量；>5 时计数才值得占一个角。 */}
-        <span className="ml-auto text-caption tabular-nums" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          {manual ? '手动' : models.length > 5 ? models.length : null}
-        </span>
+        {onSetModelEnabled && !manual && !readonly ? (
+          <button type="button" className="ml-auto rounded-md px-2 py-1 text-caption hover:bg-[var(--tc-fill-hover)]"
+            onClick={() => {
+              setManageError(false);
+              setManagingModels(true);
+              panelRef.current?.focus({ preventScroll: true });
+            }}>
+            {t('chat.input.manageModels')}
+          </button>
+        ) : (
+          <span className="ml-auto text-caption tabular-nums" style={{ color: 'var(--td-text-color-placeholder)' }}>
+            {manual ? '手动' : models.length > 5 ? models.length : null}
+          </span>
+        )}
       </div>
 
+      <div ref={listRef} data-model-popup-list={manual ? undefined : ''} className="min-h-0 flex-1 overflow-y-auto"
+        style={{ maxHeight: LIST_MAX_HEIGHT }}>
+      {!manual && models.length === 0 && onSetModelEnabled && (
+        <p className="px-3 py-3 text-caption text-[var(--td-text-color-secondary)]">
+          {t('chat.input.noEnabledModels')}
+        </p>
+      )}
       {manual ? (
         /* ── 手动模式（P3）：输入框 + 确认 ──
            没有列表可点，所以整块换掉。填完先标定一次：通过才写进会话，
@@ -417,12 +576,7 @@ export function ModelSelectPopup({
       ) : (
         <>
       {/* ── 列表 ── */}
-      <div
-        ref={listRef}
-        className="min-h-0 flex-1 overflow-y-auto py-1"
-        style={{ maxHeight: LIST_MAX_HEIGHT }}
-        data-model-popup-list
-      >
+      <div className="py-1">
         {models.map((m, i) => {
           /* 只读时「选中」的语义换成「当前用的是这条」：`value` 是会话里
              真正要传给 CLI 的模型，只读清单根本没有那个值（传下去也不生效），
@@ -442,6 +596,7 @@ export function ModelSelectPopup({
               data-model-current={isCurrent ? '1' : '0'}
               onClick={readonly ? undefined : () => void pick(m)}
               onMouseEnter={() => setCursor(i)}
+              onFocus={() => setCursor(i)}
               /* A75：三件事一次对齐。
                *
                * 1. 悬停底色从 --td-bg-color-component-hover(#eeeeee) 换成
@@ -464,11 +619,7 @@ export function ModelSelectPopup({
                 cursor: readonly ? 'default' : 'pointer',
               }}
             >
-              {/* A93：这一格原来是「provider 首字母方块」。去掉的理由不是审美 ——
-                  它是一个**假字标**：`Model` 只有 `providerName`，没有品牌色字段，
-                  方块里的字母既不来自厂商也不来自模型名，用户会拿它当品牌标识去对照
-                  官网。同一列里 OpenCode 的 90 多个模型全是同一个「O」，区分度为零，
-                  却占了 20px + 8px 间距。现在左侧直接是模型名。 */}
+              <ModelAvatar id={m.modelId} name={m.name} provider={m.providerName} />
               <span className="min-w-0 flex-1">
                 <span className="flex min-w-0 items-center gap-1.5">
                   <span className="truncate text-body leading-5">{m.name}</span>
@@ -566,7 +717,7 @@ export function ModelSelectPopup({
               </span>
             </div>
           )}
-          <div className={configuredModels.length > 5 ? 'max-h-[160px] overflow-y-auto pb-1' : 'max-h-[160px] overflow-y-auto py-1'}>
+          <div className={configuredModels.length > 5 ? 'pb-1' : 'py-1'}>
             {configuredModels.map((m) => (
               <button
                 key={m.id}
@@ -574,10 +725,11 @@ export function ModelSelectPopup({
                 data-configured-model
                 data-model-id={m.id}
                 data-configured-selectable="1"
-                onClick={() => onChange(m.id)}
+                onClick={() => selectModel(m.id)}
                 className="mx-1 flex w-[calc(100%_-_8px)] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--tc-fill-hover)]"
                 style={{ color: 'var(--td-text-color-primary)', cursor: 'pointer' }}
               >
+                <ModelAvatar id={m.id} name={m.label || m.id} />
                 <span className="min-w-0 flex-1">
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate text-body leading-5">{m.label || m.id}</span>
@@ -607,6 +759,7 @@ export function ModelSelectPopup({
       )}
 
       {/* ── 底部通栏 ── */}
+      </div>
       <div className="shrink-0 p-2" style={{ borderTop: '1px solid var(--tc-divider)' }}>
         {verifyError && (
           /* 标定失败：把 CLI 的原话贴出来。改写过的「不可用」用户没法判断
@@ -648,6 +801,7 @@ export function ModelSelectPopup({
           </button>
         )}
       </div>
+      </>}
     </div>,
     document.body
   );

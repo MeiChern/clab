@@ -216,7 +216,7 @@ const cl = src('../src/components/ConversationList.tsx');
 // 那种情况下没有订阅就永久停在 0。
 ok(/usePermissionSnapshot\(\)/.test(cl),
   '会话列表调用了 usePermissionSnapshot()（只调 countFor 不会重渲染，角标永久停在旧值）');
-ok(/countFor\(session\.id\)/.test(cl), '角标按会话 id 计数');
+ok(/waitingBySession\.get\(session\.id\)/.test(cl), '列表按会话 id 读取待审批项');
 ok(/data-permission-waiting=\{session\.id\}/.test(cl), '角标带 data-permission-waiting 锚点（打靶按会话定位）');
 ok(/data-conversation-item=\{session\.id\}/.test(cl), '会话项带稳定锚点（不靠列表序号选，排序一变就指错）');
 

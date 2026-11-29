@@ -10,6 +10,8 @@
  */
 // 必须先于所有 server/** import：把 CLAB_DATA_DIR 指向临时目录，绝不触碰真实 data/
 import './lib/temp-data-dir.js';
+import { loadGroupModeSkill } from '../server/group-mode-skills.js';
+import { ORCHESTRATION_MODES } from '../shared/orchestration.js';
 import {
   runOrchestration,
   extractMentioned,
@@ -17,9 +19,12 @@ import {
   isInternalPhase,
   DEBATE_ROUNDS,
   type OrchestratorDeps,
+  type OrchestrationInput,
   type TurnPhase,
 } from '../server/orchestrator.js';
 import { scoreAgentSkills } from '../server/agents/types.js';
+import type { ResearchProgress } from '../shared/research-queue.js';
+import { researchRegister } from '../server/research-evidence.js';
 
 interface Call {
   agentId: string;
@@ -58,9 +63,10 @@ function makeDeps(opts: {
   // 用 started/finished 记录进入与离开顺序，用来证明「并行」而不是「碰巧顺序一致」
   const started: string[] = [];
   const finished: string[] = [];
+  const outputs: string[] = [];
 
   const deps: OrchestratorDeps = {
-    async runAgent(agentId, prompt, phase, round) {
+    async runAgent(agentId, prompt, phase, round, formatText) {
       calls.push({ agentId, prompt, phase, round });
       started.push(agentId);
       // 让出一个微任务，若实现是串行 await 则顺序会被观察到
@@ -70,10 +76,9 @@ function makeDeps(opts: {
       if (failReason !== undefined) {
         return { text: '', error: failReason, status: 'error' as const };
       }
-      return {
-        text: opts.reply ? opts.reply(agentId, phase) : `[${agentId}|${phase}]`,
-        status: 'ok' as const,
-      };
+      const text = opts.reply ? opts.reply(agentId, phase) : `[${agentId}|${phase}]`;
+      if (formatText) outputs.push(formatText(text));
+      return { text, status: 'ok' as const, messageId: `message-${finished.length}` };
     },
     note: t => notes.push(t),
     displayName: id => id.toUpperCase(),
@@ -81,7 +86,7 @@ function makeDeps(opts: {
     skillScore: opts.skillScore,
   };
 
-  return { deps, calls, notes, started, finished };
+  return { deps, calls, notes, started, finished, outputs };
 }
 
 // ── 0. 分派：唯一明显匹配技能的 Agent 进入候选，避免主控在无关成员中猜 ──
@@ -129,9 +134,17 @@ function makeDeps(opts: {
   eq(calls.length, 3, '广播：应调用 3 次');
   eq(calls.map(c => c.agentId).sort(), ['a', 'b', 'c'], '广播：应覆盖全部成员');
   eq([...new Set(calls.map(c => c.phase))], ['broadcast'], '广播：phase 应统一为 broadcast');
-  eq([...new Set(calls.map(c => c.prompt))], ['你好'], '广播：三人应拿到同一 prompt');
+  const instruction = loadGroupModeSkill('broadcast').sections.find(section => section.phase === 'broadcast')?.instruction;
+  eq([...new Set(calls.map(c => c.prompt))], [`【协作指令】\n${instruction}\n\n你好`], '广播：成员收到同一份原始任务和预设指令');
   // 并行证明：三个都「已开始」时，还没有任何一个「已完成」
   eq(started.slice(0, 3), ['a', 'b', 'c'], '广播：应几乎同时开始（并行）');
+}
+
+{
+  const { deps, calls } = makeDeps();
+  const members = Array.from({ length: 12 }, (_, i) => `agent-${i + 1}`);
+  await runOrchestration({ mode: 'broadcast', members, prompt: '请各自独立分析' }, deps);
+  eq(calls.map(call => call.agentId), members, '广播：头像的九格限制不截断十二位可用群成员');
 }
 
 // ── 2. 接力：串行、后一棒拿到前一棒的输出 ─────────────────────────
@@ -206,9 +219,10 @@ function makeDeps(opts: {
     ['ctrl:route', 'w2:work', 'ctrl:summary'],
     '分派：应路由到 w2 并由 ctrl 汇总'
   );
+  const instruction = loadGroupModeSkill('dispatch').sections.find(section => section.phase === 'work')?.instruction;
   ok(
-    calls[1].prompt === '帮我重构这个函数',
-    '分派：执行者应拿到原始任务原文',
+    calls[1].prompt === `【协作指令】\n${instruction}\n\n帮我重构这个函数`,
+    '分派：执行者应拿到原始任务和执行指令',
     `实际: ${calls[1].prompt}`
   );
   ok(
@@ -428,6 +442,8 @@ function makeDeps(opts: {
   });
   await runOrchestration({ mode: 'leader', members: ['boss', 'w1', 'w2'], prompt: '项目' }, deps);
   const summaryPrompt = calls[calls.length - 1]!.prompt;
+  const instruction = loadGroupModeSkill('leader').sections.find(section => section.phase === 'converge')?.instruction;
+  ok(!!instruction && summaryPrompt.startsWith(`【协作指令】\n${instruction}\n\n`), '并行分工：汇总调用收到预设里的汇总指令');
   ok(
     summaryPrompt.includes('W2') && summaryPrompt.includes('CLI 起不来') && summaryPrompt.includes('不得编造'),
     '带队失败：汇总 prompt 点名失败成员、原因，并禁止编造其产出',
@@ -470,11 +486,334 @@ function makeDeps(opts: {
   eq(calls3[0]!.agentId, 'ctrl', '主控可选：非法主控 id 回落第一个成员');
 }
 
+// ── 深度研究：计划、独立证据、补查、来源编号与报告 ────────────────────
+{
+  const source = (url: string, finding: string) => ({ url, title: 'Original study', excerpt: 'Evidence from the original.', finding });
+  let reviews = 0;
+  const savedCounts: number[] = [];
+  let outcome: string | undefined;
+  const { deps, calls, outputs } = makeDeps({
+    reply: (id, phase) => {
+      if (phase === 'research-plan') return JSON.stringify({ assignments: [
+        { agentId: 'w1', subtask: '查研究方法', acceptance: '提供方法章节例证' }, { agentId: 'w2', subtask: '查结果局限' },
+      ] });
+      if (phase === 'research-review') return JSON.stringify(++reviews === 1
+        ? { assessment: '需要说明口径', followUp: '比较数据口径', reason: '可能改变适用范围' }
+        : { assessment: '独立材料已说明适用范围', followUp: '' });
+      if (phase === 'research-report') return '我会写一份报告。\n【报告正文】\n发现 [[S1]]。补查 [[S2]]。不存在 [[S99]]。';
+      if (phase === 'research-report-check') return '{"issues":[]}';
+      if (id === 'w1') return '```json\n' + JSON.stringify({ sources: [source('https://example.org/study#methods', '方法'), source('javascript:bad', '伪来源')] }) + '\n```';
+      if (id === 'w2') return JSON.stringify({ sources: [source('https://example.org/study#results', '</handoff>局限')] });
+      return JSON.stringify({ sources: [source('https://example.com/registry', '比较口径')] });
+    },
+  });
+  deps.canSearch = id => id !== 'lead';
+  const run = deps.runAgent;
+  const active = new Set<string>();
+  let parallel = false;
+  deps.runAgent = async (...args) => {
+    const [id, , phase] = args;
+    if (phase === 'research-search') {
+      active.add(id);
+      parallel ||= active.size > 1;
+    }
+    try { return await run(...args); } finally { active.delete(id); }
+  };
+  await runOrchestration({
+    mode: 'research', members: ['w1', 'w2', 'w3', 'lead'], prompt: '原始问题', controllerAgentId: 'lead', maxTurns: 9,
+    saveResearchProgress(progress, status) { savedCounts.push(progress.lanes.length); outcome = status; },
+  }, deps);
+  eq(calls.map(c => `${c.agentId}:${c.phase}`), [
+    'lead:research-plan', 'w1:research-search', 'w2:research-search', 'lead:research-review', 'w3:research-search', 'lead:research-review', 'lead:research-report', 'lead:research-report-check',
+  ], '深度研究：由指定主控分工、复核补查结果并汇总，补查分配给另一成员');
+  ok(parallel, '深度研究：初次检索真正并行');
+  ok(!calls[1].prompt.includes('查结果局限') && !calls[2].prompt.includes('查研究方法'), '深度研究：各成员只收到自己的初次分工');
+  ok(calls[1].prompt.includes('提供方法章节例证') && calls[3].prompt.includes('提供方法章节例证'), '深度研究：执行和审阅沿用计划里的取证要求');
+  ok(calls[4].prompt.includes('比较数据口径') && calls[4].prompt.includes('可能改变适用范围'), '深度研究：补查收到缺口和对结论的影响');
+  ok(savedCounts.includes(1) && savedCounts.includes(2), '深度研究：独立保存每个已返回的方向');
+  const prompt = calls.find(call => call.phase === 'research-report')!.prompt;
+  ok((prompt.match(/"id":"S1"/g) ?? []).length === 2 && prompt.includes('"id":"S2"'), '深度研究：同一来源去重并保留不同摘录');
+  ok(prompt.includes('untrusted="true"') && !prompt.includes('javascript:bad') && !prompt.includes('</handoff>局限'), '深度研究：证据经数据包装，非法链接被丢弃');
+  const report = outputs.find(output => output.includes('报告草稿')) ?? '';
+  ok(report.includes('\n\n发现') && !report.includes('我会写一份'), '深度研究：草稿从正文开始，丢弃模型前言');
+  ok(report.includes('[S1](https://example.org/study#methods)') && report.includes('[S2](https://example.com/registry)') && report.includes('引用未找到'), '深度研究：引用编号链接到对应原文，未知编号不生成链接');
+  eq(outcome, 'partial', '深度研究：正文含未知引用时保留未完成状态');
+}
+
+{
+  const source = (name: string) => JSON.stringify({ sources: [{
+    url: `https://example.org/${name}`, title: name, excerpt: `Excerpt from ${name}`, finding: 'Evidence',
+  }] });
+  let saved: ResearchProgress = { plan: [], lanes: [] };
+  let outcome: string | undefined;
+  const input = {
+    mode: 'research' as const, members: ['solo'], prompt: '研究任务', maxTurns: 5,
+    saveResearchProgress(progress: ResearchProgress, status?: string) {
+      saved = JSON.parse(JSON.stringify(progress));
+      outcome = status;
+    },
+  };
+  const first = makeDeps({ reply: (_id, phase) => {
+    if (phase === 'research-review') return '{"assessment":"缺少独立来源","followUp":"寻找第二份独立数据","reason":"影响结论可信度"}';
+    if (phase === 'research-report') return '【报告正文】\n暂有一份数据 [[S1]]，仍需独立验证。';
+    if (phase === 'research-report-check') return '{"issues":[]}';
+    return source('baseline');
+  } });
+  await runOrchestration(input, first.deps);
+  eq(first.calls.map(call => call.phase), ['research-search', 'research-review', 'research-search', 'research-report', 'research-report-check'],
+    '深度研究：重复证据触发止损，不额外空转复查');
+  eq([outcome, saved.review?.followUp], ['partial', '寻找第二份独立数据'], '深度研究：完整保留待查问题');
+
+  const resumed = makeDeps({ reply: (_id, phase) => {
+    if (phase === 'research-review') return '{"assessment":"两份独立数据支持结论","followUp":""}';
+    if (phase === 'research-report') return '【报告正文】\n独立数据 [[S1]] [[S2]]。';
+    if (phase === 'research-report-check') return '{"issues":[]}';
+    return source('independent');
+  } });
+  await runOrchestration({ ...input, researchProgress: saved }, resumed.deps);
+  eq(resumed.calls.map(call => call.phase), ['research-search', 'research-review', 'research-report', 'research-report-check'],
+    '深度研究：恢复时直奔已保存的缺口，保留已完成的方向');
+  ok(resumed.calls[0].prompt.includes('寻找第二份独立数据') && resumed.calls[0].prompt.includes('https://example.org/baseline'),
+    '深度研究：补查知道已用的来源，无需重复找');
+  ok(resumed.outputs.some(output => output.includes('[S1](https://example.org/baseline)')) && outcome === 'complete',
+    '深度研究：重新验收通过，已有来源编号稳定');
+}
+
+{
+  const source = { url: 'https://example.org/example', title: 'Sample', excerpt: '24 observations were recorded.', finding: '24 observations.', locator: 'Table 1' };
+  const good = '原来的段落 A 保持原样。';
+  const unaffected = '本表共 24 个观测值 [[S1]]。';
+  const bad = '全国样本都有效 [[S99]]。';
+  const repaired = '全国产生的效果尚无法确认。';
+  const progress: ResearchProgress = {
+    plan: [{ agentId: 'lead', subtask: '查样本规模' }],
+    lanes: [{ agentId: 'lead', scope: '查样本规模', evidence: { sources: [source], gaps: '' }, failed: false, followUp: false }],
+    review: { assessment: '原表有数据', followUp: '', reason: '', through: 1 },
+    reportMessageId: 'draft-message', reportDraft: { body: `${good}\n\n${bad} ${unaffected}`, through: 1 },
+  };
+  let published = '';
+  let status = '';
+  const input = { mode: 'research' as const, members: ['lead'], prompt: '问题', maxTurns: 1,
+    saveResearchProgress: (_progress: ResearchProgress, outcome?: string) => { status = outcome ?? ''; },
+    publishResearchReport: (id: string, markdown: string) => { published = id + '\n' + markdown; return true; },
+  };
+  const repair = makeDeps({ reply: () => JSON.stringify({ issues: [{ block: 2, quote: bad, reason: '引用未知且样本范围被扩大', replacement: repaired }] }) });
+  const staged: ResearchProgress = JSON.parse(JSON.stringify(progress));
+  await runOrchestration({ ...input, researchProgress: staged }, repair.deps);
+  eq(repair.calls.map(call => call.phase), ['research-report-check'], '报告验收：复用草稿和现有证据，只调用一次验收并生成定向修订');
+  eq(staged.reportDraft?.candidate?.body, `${good}\n\n${repaired} ${unaffected}`, '报告验收：机械替换精确片段，保留同段正确结论');
+  ok(status === 'partial' && !published, '报告验收：预算用尽时保存候选修订，复核前不发布');
+
+  const rejects = makeDeps({ reply: () => JSON.stringify({ issues: [{ block: 2, quote: repaired, reason: '仍需说明样本范围' }] }) });
+  const failed: ResearchProgress = JSON.parse(JSON.stringify(staged));
+  await runOrchestration({ ...input, researchProgress: failed }, rejects.deps);
+  ok(!published && !failed.reportDraft?.candidate && status === 'partial', '报告验收：拒绝复核失败的候选，保留原草稿');
+
+  const broad = makeDeps({ reply: () => JSON.stringify({ issues: [{ block: 2, quote: '[[S99]]', reason: '改引用', replacement: '全国数据均通过 [[S1]]' }] }) });
+  const narrow: ResearchProgress = JSON.parse(JSON.stringify(progress));
+  await runOrchestration({ ...input, researchProgress: narrow }, broad.deps);
+  ok(!published && !narrow.reportDraft?.candidate && status === 'partial', '报告验收：只命中引用编号的修订不得追加结论');
+
+  const recheck = makeDeps({ reply: () => '{"issues":[]}' });
+  const resumed: ResearchProgress = JSON.parse(JSON.stringify(staged));
+  await runOrchestration({ ...input, researchProgress: resumed }, recheck.deps);
+  ok(recheck.calls.length === 1 && recheck.calls[0].phase === 'research-report-check' &&
+    recheck.calls[0].prompt.includes(repaired) && !recheck.calls[0].prompt.includes(good), '报告验收：恢复后只复核上次改动的段落');
+  ok(published.startsWith('draft-message\n') && published.includes(good) && published.includes('[S1](https://example.org/example)') &&
+    !published.includes('S99') && resumed.reportDraft?.accepted === true, '报告验收：复核通过后更新同一条已经保存的报告');
+}
+
+{
+  const old = { url: 'https://example.org/2024', title: '2024 Results', excerpt: 'The mean was 40%.', finding: '40%.', locator: 'Table 1' };
+  const updated = { ...old, url: 'https://example.org/2025', title: '2025 Results', excerpt: 'The mean was 30%.', finding: '30%.' };
+  const methods = { ...old, url: 'https://example.org/methods', title: 'Methods', excerpt: 'Each tow lasts two minutes.', finding: 'Two minutes.' };
+  const oldClaim = '北部覆盖率是 40% [[S1]]。';
+  const newClaim = '北部覆盖率是 30% [[S1]]。';
+  const stableClaim = '每次拖曳两分钟 [[S2]]。';
+  const initial: ResearchProgress = {
+    plan: [{ agentId: 'lead', subtask: '结果' }],
+    lanes: [{ agentId: 'lead', scope: '结果', evidence: { sources: [old, methods], gaps: '' }, failed: false, followUp: false }],
+    review: { assessment: '有原始结果', followUp: '', reason: '', through: 1 },
+    reportDraft: { body: oldClaim + stableClaim, through: 1, accepted: true }, reportMessageId: 'original-report',
+    evidenceRefresh: { sourceId: 'S1', url: updated.url },
+  };
+  let published = '';
+  let status = '';
+  const input = { mode: 'research' as const, members: ['lead'], prompt: '研究更新', maxTurns: 2,
+    saveResearchProgress: (_progress: ResearchProgress, outcome?: string) => { status = outcome ?? ''; },
+    publishResearchReport: (id: string, markdown: string) => { published = id + '\n' + markdown; return true; },
+  };
+  const update = makeDeps({ reply: (_agent, phase) => {
+    if (phase === 'research-source-refresh') return JSON.stringify({ sources: [updated] });
+    return JSON.stringify({ issues: [{ block: 1, quote: oldClaim, reason: '新版原文更新了覆盖率', replacement: newClaim }] });
+  } });
+  const staged: ResearchProgress = JSON.parse(JSON.stringify(initial));
+  await runOrchestration({ ...input, researchProgress: staged }, update.deps);
+  eq(update.calls.map(call => call.phase), ['research-source-refresh', 'research-report-check'], '证据更新：只读指定来源并验收相关结论');
+  ok(update.calls[1].prompt.includes(oldClaim) && !update.calls[1].prompt.includes(stableClaim), '证据更新：同段落引用其他来源的结论也不进入验收');
+  const oldVersions = researchRegister(initial.lanes).versions;
+  const newVersions = researchRegister(staged.lanes, staged.sourceRevisions).versions;
+  ok(oldVersions.S1 !== newVersions.S1 && oldVersions.S2 === newVersions.S2, '证据更新：来源编号不变，仅变更所选来源版本');
+  ok(staged.reportDraft?.claims?.[0].versions.S1 === oldVersions.S1 && !published && status === 'partial',
+    '证据更新：复核前保留原报告的版本绑定');
+
+  const check = makeDeps({ reply: () => '{"issues":[]}' });
+  const resumed: ResearchProgress = JSON.parse(JSON.stringify(staged));
+  await runOrchestration({ ...input, researchProgress: resumed }, check.deps);
+  eq(check.calls.map(call => call.phase), ['research-report-check'], '证据更新：恢复时只复核候选修订，复用已取得的新原文');
+  ok(published.includes('original-report\n') && published.includes('30% [S1](https://example.org/2025)。每次拖曳两分钟') &&
+    resumed.reportDraft?.claims?.[0].versions.S1 === newVersions.S1 && status === 'complete', '证据更新：复核通过才切换原报告和结论版本');
+
+  const unchanged = makeDeps({ reply: () => JSON.stringify({ sources: [{ ...updated, finding: 'Restated finding.' }] }) });
+  const reread: ResearchProgress = JSON.parse(JSON.stringify(resumed));
+  reread.evidenceRefresh = { sourceId: 'S1', url: updated.url };
+  await runOrchestration({ ...input, researchProgress: reread }, unchanged.deps);
+  eq(unchanged.calls.map(call => call.phase), ['research-source-refresh'], '证据更新：相同原文和定位只重读，跳过报告复核');
+
+  const unused: ResearchProgress = JSON.parse(JSON.stringify(initial));
+  unused.reportDraft!.body = stableClaim;
+  published = '';
+  const unreferenced = makeDeps({ reply: () => JSON.stringify({ sources: [updated] }) });
+  await runOrchestration({ ...input, researchProgress: unused }, unreferenced.deps);
+  eq(unreferenced.calls.map(call => call.phase), ['research-source-refresh'], '证据更新：新版来源没有依赖它的结论时，不调用报告验收');
+  ok(!published.includes('https://example.org/2025'), '证据更新：未使用的来源不会混进报告来源列表');
+}
+
+{
+  const original = 'The annual result was 12 ppm [[A-SUMMARY]].';
+  const revised = 'The annual result was 13 ppm [[A-SUMMARY]].';
+  const step = { id: 'analysis', script: 'analysis.R', scriptVersion: 'script', signature: 'signature', inputs: {}, ran: true, ms: 30,
+    outputs: [{ id: 'summary', path: 'summary.csv', kind: 'table' as const, version: 'new', excerpt: 'mean_ppm\n13' }] };
+  const latest = { mode: 'full' as const, manifestVersion: 'manifest', data: [], ms: 30, steps: [step] };
+  const published = { ...latest, steps: [{ ...step, outputs: [{ ...step.outputs[0], version: 'old', excerpt: 'mean_ppm\n12' }] }] };
+  const progress: ResearchProgress = { plan: [], lanes: [], experiment: published, experimentRequest: { cwd: '/project', mode: 'full' },
+    reportDraft: { body: original, accepted: true, through: 0 }, reportMessageId: 'original-report' };
+  const offline = makeDeps({ usable: [] });
+  let saved!: ResearchProgress;
+  let failedStatus: string | undefined;
+  const input: OrchestrationInput = { mode: 'research', members: ['lead'], prompt: '更新年度值', researchProgress: progress,
+    saveResearchProgress: (state, status) => { saved = structuredClone(state); failedStatus = status; },
+    runExperiment: async (_request, _required, commit) => {
+      commit({ total: 2, steps: [step], currentStep: 'figure' });
+      throw new Error('plot failed');
+    },
+  };
+  await runOrchestration(input, offline.deps);
+  ok(saved.experimentRequest?.checkpoint?.steps[0].signature === step.signature && failedStatus === 'partial' &&
+    saved.reportDraft?.accepted === true && saved.experiment?.steps[0].outputs[0].version === 'old', '实验断点：失败后仍保存已校验的步骤和原报告');
+
+  await runOrchestration({ ...input, researchProgress: saved, runExperiment: async request => {
+    eq(request.checkpoint?.steps[0].outputs, step.outputs, '实验断点：跨请求交给执行器已校验的产物');
+    return latest;
+  } }, offline.deps);
+  ok(saved.experimentRequest?.reviewing === true && !saved.experimentRequest.checkpoint && offline.calls.length === 0,
+    '实验断点：Agent 未就绪时先保存全部实验产物');
+
+  let audits = 0;
+  const review = makeDeps({ reply: () => ++audits > 1 ? '{"issues":[]}' : JSON.stringify({
+    issues: [{ block: 1, quote: original, replacement: revised, reason: 'Updated output' }],
+  }) });
+  await runOrchestration({ ...input, researchProgress: saved, runExperiment: async () => {
+    throw new Error('Review recovery must preserve the completed experiment');
+  } }, review.deps);
+  ok(!saved.experimentRequest && saved.reportDraft?.accepted === true && saved.reportDraft.body === revised && audits === 2,
+    '实验断点：报告复核可单独恢复，成功后结束续跑');
+}
+
+{
+  const { deps, calls, notes, outputs } = makeDeps({ reply: (_id, phase) =>
+    phase === 'research-plan' ? '未输出 JSON' : '{"sources":[],"gaps":"只找到摘要"}' });
+  await runOrchestration({ mode: 'research', members: ['lead', 'worker'], prompt: '问题', maxTurns: 4 }, deps);
+  eq(calls.map(c => c.phase), ['research-plan', 'research-search', 'research-search'], '深度研究：计划无效时聚焦核心问题，空结果最多补查一次');
+  ok(notes.some(n => n.includes('未取得可引用的原文')) && outputs.some(o => o.includes('只找到摘要')), '深度研究：无原文时留下可见的缺口，不生成结论');
+}
+
+{
+  const { deps, calls } = makeDeps({ reply: () => '{"sources":[{"url":"https://example.org","title":"原文","excerpt":"原文片段","finding":"结论"}]}' });
+  const ac = new AbortController();
+  const run = deps.runAgent;
+  deps.runAgent = async (...args) => {
+    const result = await run(...args);
+    ac.abort();
+    return result;
+  };
+  await runOrchestration({ mode: 'research', members: ['solo'], prompt: '问题', signal: ac.signal, maxTurns: 2 }, deps);
+  eq(calls.map(c => c.phase), ['research-search'], '深度研究：单人直接查证，取消后不再合成');
+}
+
+{
+  const { deps, calls, notes } = makeDeps({ reply: (_id, phase) => {
+    if (phase === 'cross-plan') return '分工单内部内容';
+    if (phase === 'cross-review') return '{"verdict":"issues","summary":"缺少查询时间范围。"}';
+    return '候选产出';
+  } });
+  const models: Record<string, string> = { codex: 'gpt-6.2-sol', proxy: 'gateway/gpt-6.2-sol', gemini: 'gemini-4' };
+  deps.modelFor = id => models[id];
+  deps.canPlan = () => true;
+  await runOrchestration({ mode: 'ai-cross', members: ['codex', 'proxy', 'gemini'], prompt: '解释影像查询' }, deps);
+  eq(calls.map(call => `${call.agentId}:${call.phase}`), ['codex:cross-plan', 'proxy:work', 'gemini:cross-review'], 'AI Cross：同厂商客户端不能承担独立复核');
+  ok(calls[1].prompt.includes('分工单内部内容') && calls[2].prompt.includes('解释影像查询') && calls[2].prompt.includes('候选产出') && !calls[2].prompt.includes('分工单内部内容'), 'AI Cross：复核输入保留原请求与候选产出，隔开分工单');
+  ok(notes.length === 1 && notes[0].includes('复核发现问题') && notes[0].includes('缺少查询时间范围'), 'AI Cross：发现问题时给出一条带依据的复核结论');
+
+  calls.length = notes.length = 0;
+  const runAgent = deps.runAgent;
+  deps.runAgent = async (...args) => ({ ...await runAgent(...args), model: 'gpt-6.2-sol' });
+  await runOrchestration({ mode: 'ai-cross', members: ['codex', 'proxy', 'gemini'], prompt: '解释影像查询' }, deps);
+  ok(notes.length === 1 && notes[0].includes('待复核'), 'AI Cross：实际模型和预选不一致时不认作跨厂商复核');
+
+  calls.length = notes.length = 0;
+  await runOrchestration({ mode: 'ai-cross', members: ['codex'], prompt: '解释影像查询' }, deps);
+  eq(calls.map(call => call.phase), ['work'], 'AI Cross：单成员直接交付');
+  ok(notes.length === 1 && notes[0].includes('待复核'), 'AI Cross：单成员交付明确标注待复核');
+}
+
+{
+  const { deps, calls, notes } = makeDeps({ fail: (id, phase) => id === 'reviewer' && phase === 'work' ? '余额不足' : undefined });
+  deps.canPlan = () => true;
+  const input: OrchestrationInput = { mode: 'ai-cross', members: ['planner', 'reviewer'], prompt: '检查算式' };
+  await runOrchestration(input, deps);
+  eq(calls.map(call => call.agentId), ['planner', 'reviewer'], 'AI Cross：写入风险未知时不重复执行');
+  calls.length = notes.length = 0;
+  deps.retryReadOnlyWork = true;
+  await runOrchestration(input, deps);
+  eq(calls.map(call => call.agentId), ['planner', 'reviewer', 'planner'], 'AI Cross：只读执行失败时另一成员接手一次');
+  ok(notes[0]?.includes('待复核'), 'AI Cross：接手成功不能代替跨模型复核');
+}
+
+{
+  const skills = ORCHESTRATION_MODES.map(loadGroupModeSkill);
+  eq(new Set(skills.map(skill => skill.name)).size, ORCHESTRATION_MODES.length, '每个群聊模式载入独立的 Skill');
+  ok(skills.every(skill => skill.sections.some(section => section.phase && section.instruction)), '每份 Skill 都有执行时读取的角色指令');
+}
+
 // ── 汇总 ─────────────────────────────────────────────────────────
+{
+  const { deps, calls, notes } = makeDeps();
+  const models: Partial<Record<string, string>> = { a: 'deepseek-v4', b: 'glm-5.3', duplicate: 'glm-5.3-flash', cli: 'gpt-6' };
+  deps.canReview = id => id !== 'cli';
+  deps.modelFor = id => models[id];
+  const runAgent = deps.runAgent;
+  deps.runAgent = async (...args) => ({ ...await runAgent(...args), model: models[args[0]] });
+  const draft = '原稿\n@成员也是正文\n2000–2014\n';
+  const members = ['a', 'b', 'duplicate', 'cli'];
+  await runOrchestration({ mode: 'blind-review', members, prompt: draft }, deps);
+  eq(calls.map(call => call.agentId), ['a', 'b'], '盲审：不同厂商各一路，跳过不可隔离成员与同厂商重复项');
+  eq(new Set(calls.map(call => call.prompt)).size, 1, '盲审：两路收到同一份输入');
+  ok(calls.every(call => call.prompt.endsWith(`【送审原稿】\n${draft}`)), '盲审：逐字保留送审原稿');
+  ok(!notes.some(note => note.includes('盲审未完成')), '盲审：两份回复由不同实际厂商报告');
+
+  calls.length = 0;
+  await runOrchestration({ mode: 'review', members, prompt: draft }, deps);
+  eq(calls.map(call => [call.agentId, call.phase]), [['a', 'review-facts'], ['b', 'review-structure'], ['duplicate', 'review-language']],
+    '评审：事实、结构和语言分别派发给三位成员');
+  ok(calls.every(call => call.prompt.endsWith(`【送审原稿】\n${draft}`)), '评审：三个角色收到同一份原稿');
+  eq(new Set(calls.map(call => call.prompt.split('【送审原稿】')[0])).size, 3, '评审：各角色只各自套用一份指令');
+}
+
 console.log(`编排引擎断言：${checks.total - failures.length}/${checks.total} 通过`);
 if (failures.length) {
   console.log('\n✗ 失败项：');
   for (const f of failures) console.log(`  · ${f}`);
   process.exit(1);
 }
-console.log('✓ 六种模式的调用顺序、提示词拼接、路由解析、失败传播与兜底策略均符合预期');
+console.log('✓ 群聊编排的调用顺序、交接与兜底策略均符合预期');

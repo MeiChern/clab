@@ -1,46 +1,44 @@
-# Clab
+<p align="center">
+  <img src="build/icon-512.png" width="112" height="112" alt="Clab Logo">
+</p>
+<h1 align="center">Clab</h1>
+<p align="center">和不同 Agent 分别聊，需要协作时就拉个群。</p>
+<p align="center"><a href="https://clab.work/">官网</a> · <a href="https://github.com/Rimagination/clab/releases/latest">下载 Windows 版</a> · <a href="./README.en.md">English</a></p>
+<p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a></p>
 
-> **语言 / Language**：简体中文 | [English](./README.en.md)
+![Clab 中的 Codex、Claude Code、Gemini CLI 和 WorkBuddy 会话列表](website/assets/product-inbox.webp)
 
-[![CI](https://github.com/Rimagination/clab/actions/workflows/ci.yml/badge.svg)](https://github.com/Rimagination/clab/actions/workflows/ci.yml)
+## 这是什么
 
-> **名称说明**：`Clab` 是本项目当前使用的产品名。
+Clab 是一款本地多 Agent 协作桌面应用。Codex、Claude Code、Gemini CLI 等 Agent 都能出现在同一份通讯录里。打开任意一段会话就能接着聊，也可以把多个 Agent 拉进一个群，用一条消息分别 @ 他们安排任务。每个 Agent 的回复都会回到群里。
 
-本机多 Agent 团队协作桌面应用 —— 把本机安装的各类 Agent 当作通讯录里的联系人，可以单聊，也可以拉群分派任务。
+## 能做什么
 
-![单聊界面](docs/screenshots/02-chat.png)
+| 想做什么 | 在 Clab 里怎么做 |
+| --- | --- |
+| 在多个 Agent 之间切换 | 在一个列表里打开各自的会话，从原来的进度接着问。 |
+| 让几个 Agent 一起做事 | 拉群，分别 @ 成员并交代任务，在群里查看回复。 |
+| 调查一个研究问题 | 用「深度研究」让成员分头查证，在报告里查看原文和出处。 |
+| 交接任务 | 把一条消息或整段会话转给另一个 Agent，附上接下来要做的事。 |
+| 处理 GitHub PR 反馈 | 查看失败的检查和审查评论，把反馈带回原任务继续修改。 |
+| 在手机上接着聊 | 用浏览器连接已配对的原主机，查看进度并发送后续指令。 |
 
-*执行轨迹收在答案上方，正文按结论 / 建议分段，右上角标着一轮的处理耗时。*
+## 快速开始
 
-## 它解决什么问题
+1. 在 [GitHub Releases](https://github.com/Rimagination/clab/releases/latest) 下载 Clab 0.1.0 的 Windows x64 安装包，安装并打开 Clab。
+2. 打开「通讯录」，选择已经登录的 Agent。需要新增时，从「获取 Agent」进入对应的安装或授权流程。
+3. 试着拉一个群，给每位成员分一项任务。例如让 Codex 整理报名页、Claude Code 核对报名流程、Gemini CLI 起草活动通知。
 
-本机往往同时装着好几个 Agent CLI（Claude Code、Codex、Gemini、Cursor……），每个都有自己的会话与上下文。想让它们在同一个人物里接力或分工，过去只能手动复制粘贴结果。
+Agent 的登录、额度和费用由各自的服务管理。可用的工具取决于 Agent 的配置。跨设备续聊时，已配对的原主机需要在线。
 
-Clab 把它们收进一个 IM 界面：通讯录里每个 Agent 是一个联系人，左边选人、右边干活，需要协作时把几个拉进一个群，任务按人分派。Agent 的读取、执行、搜索过程折叠成一行，点开是全部细节。
+## 进阶参考
 
-## 功能
+- [源码构建与验证](./DEVELOPMENT.md)
+- [群聊如何分工](./docs/group-collaboration.md)与[研究实验](./docs/research-experiments.md)
+- [更新记录](./CHANGELOG.md)与 [GitHub Issues](https://github.com/Rimagination/clab/issues)
 
-- **多 Agent 编排** —— 单聊与群聊分派，统一事件协议与块模型
-- **首条更快** —— 打开会话即后台预热对应 Agent 的 CLI，首条指令不用再等冷启动
-- **跨 Agent 知识库** —— 按本会话 / 本工作区 / 本项目 / 全部范围检索历史会话，来源卡可回到原对话；每个 Agent 的主动检索可单独开关
-- **论文引文链** —— 正文引文自动回链文末条目，标注本地全文/无本地全文；检索结果带引用范围，论文库仍按 revision 发布
-- **执行轨迹** —— 工具调用逐条可查，文件改动展开成行级 diff；过程折叠成一行结论式摘要，短耗时步骤自动收起
-- **验证闭环** —— Agent 说「完成了」之后，真的去跑一遍再回报
-- **权限门** —— 全局审批中心，越权操作必须人工放行，通知只提醒不代替批准
-- **运行续传** —— 断线重连按 `seq` 续上，不丢已产出的内容
-- **工作区面板** —— 文件树、浏览器预览与终端三个面板，与对话同屏；html 预览在严格 CSP 沙箱里渲染（零网络请求），窄窗下以浮层抽屉打开
-- **答案渲染** —— 正文、链接与推测内容分级呈现；正文外链可选系统浏览器或应用内打开
-- **应用内更新** —— 检查、下载、验签后在退出时替换；运行时版本不一致时提供完整包
-- **思考过程展示** —— 按 Agent 能力开关，三态视觉区分
-- **项目视图** —— 任务面板与项目维度归档
-- **四层记忆** —— 会话 / 用户 / 项目 / 全局，各自独立作用域
-- **账号与权益** —— 只读本机 Agent 自己的登录态，显示当前账号与套餐；不代登录、不上传凭据
-- **头像与外观** —— 用户头像与 Agent Logo 可自定义，图片按内容哈希落盘、服务端嗅探校验
-- **界面细节** —— 设置页按参考图重排（行文法、分区标题、填充式控件），设置项下拉为自绘面板并补齐键盘与读屏；亮暗两套色阶统一框架面，标题栏 / 导航 / 列表同底；排版收口为四档语义令牌，聚焦统一为 2px 中性环；导航栏 56px、图标 20px，边缘用 `non-scaling-stroke` 保住锐度
-
-![群聊界面](docs/screenshots/03-group.png)
-
-*把几个 Agent 拉进同一个群，任务按人分派，各自带着自己的模型与耗时回复。*
+<details>
+<summary>接入方式、远程连接和开发说明</summary>
 
 ## 内置 Agent
 
@@ -53,10 +51,12 @@ Clab 把它们收进一个 IM 界面：通讯录里每个 Agent 是一个联系�
 | Qoder CN | 豆包 | ZCode | Kimi |
 | Pi | Antigravity CLI | Kimi Code CLI | Trae（暂时下架） |
 
-接入方式有两种，以**写死的白名单**为准，不做自由发现：
+**Antigravity CLI** 通过 Google 官方 ACP 接入。在 Windows 的「获取 Agent」或 Antigravity 资料页点击「下载」，Clab 会安装并校验运行组件。也可直接使用本机已安装的 `agy`（1.5.0 或更新版本）。完成探测后，使用资料页的登录入口按 Google 提示授权。 [Google ACP 文档](https://antigravity.google/docs/cli/acp)
 
-- **CLI 探测（13 条）**：只认定义里写死的命令名，在 `PATH` 与各自约定目录里查找可执行文件。名单外的 CLI 即使装了也不会被自动发现 —— 这是刻意的，避免把 IDE 的图形启动器误判成 CLI。
-- **官方 SDK 直连（3 条：WorkBuddy / Claude Code / Codex）**：走厂商 SDK，SDK 自带平台二进制，不依赖本机 `PATH`，因此开箱即用；代价是安装包体积（见 [THIRD-PARTY.md](./THIRD-PARTY.md) 的许可说明）。
+内置接入按预设命令和安装目录探测。
+
+- **CLI 与 ACP**：按定义中的命令名，从 `PATH` 和约定目录查找 Agent 运行时。ACP Agent 通过标准协议交换消息和权限请求。
+- **官方 SDK 接入**。WorkBuddy 组件随包安装，Codex 运行组件按需下载，Claude SDK 通过 Agent 详情页的说明自行安装。许可说明见 [THIRD-PARTY.md](./THIRD-PARTY.md)。
 
 > Trae 目前下架：只认 `traecli`（企业版），IDE 自带的 `trae-cn` 是 VS Code 垫片，接进去会被当成可执行路径、拉起图形窗口。定义保留，恢复只需从 `RETIRED_AGENT_IDS` 里删掉 id。
 
@@ -64,29 +64,39 @@ Clab 把它们收进一个 IM 界面：通讯录里每个 Agent 是一个联系�
 
 *通讯录是一条平铺名单，在线的排在最前；头像角标与行尾状态词都是探测出来的真实结果，不是配置项。*
 
-## 快速开始
+## 跨电脑续聊
 
-两个前提：
+配置了 Clab 公网入口的主机在「设置 → 多机协作」显示「连接手机」。用系统相机扫码即可打开已有会话，查看任务进度、耗时和 Token，并向 Research 追加任务或纠正方向。手机可使用移动网络，原主机需保持在线。浏览器保存配对信息，电脑上可以随时移除设备。
 
-1. **Node.js 22+** —— 数据库用的是 `node:sqlite`，低版本没有这个内置模块。
-2. **本机至少装一个 Agent CLI**。这个应用本身不含任何模型，它只是把你自己装好的 Agent 收进一个界面。一个 CLI 都没装的话，打开会是空通讯录。
+公网入口支持 Cloudflare Tunnel 或 Workers 中继。会话内容在设备端加密，公网入口只转发加密数据。该入口面向单台原主机，连接的设备复用原主机的会话权限。
 
-> **本仓库提供源码，GitHub Releases 另提供预编译完整包**（`*-full.zip`，可直接运行，也用于应用内更新）。
-> 随包组件的许可与署名见 [THIRD-PARTY.md](./THIRD-PARTY.md)；Claude Code、Codex 等组件不随包分发，
-> 改为首次使用时自行下载。也可自行 `npm run electron:build` 打包。
+正式构建会生成手机页面，也可以单独运行 `npm run build:connect`。原主机数据目录中的 `clab-connect-host.key` 存放随机生成的 32 字节十六进制密钥。使用 Tunnel 时，将连接程序和 `tunnel.token` 配置到数据目录的 `clab-connect/`，Clab 启动时会自动运行连接程序。Cloudflare 路由指向 `http://127.0.0.1:43117`。使用 Worker 时，在 `connect/wrangler.toml` 配置域名，将密钥字符串的 SHA-256 十六进制摘要设为 `CLAB_HOST_KEY_HASH`。构建产物只包含手机页面。
 
-```bash
-git clone https://github.com/Rimagination/clab.git
-cd clab
-npm install
-npm run dev            # 开发态：前端 5173 + 后端 3000
-```
+### 局域网和自托管
 
-打包成安装程序：
+在原主机打开「设置 → 多机协作 → 跨设备」，点「连接设备」。手机扫码，另一台电脑可打开同一个一次性链接。原主机在线时，发出的消息和回复会继续写入原会话。生成链接前从目标会话打开设置，配对后会直接进入该会话。
 
-```bash
-npm run electron:build # 产物在 release/
-```
+Clab 优先沿用已启用或保存的连接。初次连接时会使用已配置的中继，或在局域网生成配对链接。局域网模式需要两台设备可以互访。首次连接遇到证书提示时，核对浏览器里的 SHA-256 指纹与原主机设置页一致后继续。配对后可在网页的「正在执行」列表查看原主机任务。需要选另一张网卡时，展开「连接设置」。
+
+要让第二台电脑只用浏览器，可以在一台有公网 HTTPS 地址的服务器上运行 **Clab 中继**。原主机由 Clab 建立出站连接，第二台电脑打开原主机生成的一次性配对链接。
+
+- 在中继服务器配置 `CLAB_RELAY_ORIGIN`（专用 HTTPS 地址）、`CLAB_RELAY_TOKEN`（随机生成的 32 字节 Base64URL 密钥）、`CLAB_RELAY_TLS_CERT` 和 `CLAB_RELAY_TLS_KEY`（证书与私钥文件路径），再运行 `npm run remote:relay`。中继服务通过该地址直接提供 HTTPS。端口默认 443，也可以在地址中指定端口。
+- 在原主机的 Clab 启动环境配置相同的 `CLAB_RELAY_ORIGIN` 和 `CLAB_RELAY_TOKEN`，重启 Clab，再点「连接设备」。已有远程连接的主机可以在「连接设置」里切换到中继。中继密钥仅在服务器和原主机配置。
+- 当前每个中继地址服务一台原主机。中继服务器终止浏览器的 HTTPS 连接，因此应部署在你信任并控制的服务器上。
+
+也可使用已有的网络入口：
+
+- **Tailscale HTTPS**。在原主机运行 `tailscale serve --bg http://127.0.0.1:43112`，把输出的 HTTPS 地址填入 Clab，再启用续聊。两台电脑须能够在同一 tailnet 内访问。详见 [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)。
+- **SSH 开发工作区**。在「设置 → 多机协作 → SSH 主机」添加主机，点「连接」，再点「打开工作区」。首次连接会在主机的 `~/.clab-ssh` 安装并启动 Clab 服务。SSH 登录环境需要 Node.js 22.13+、npm 和 Git。打开后从「项目」添加远程目录，也可以粘贴 Git 仓库地址让主机克隆。Agent 和 GitHub CLI 使用主机自己的登录状态。在项目任务卡的「工作树 → 审查 GitHub PR」可以把评论和失败检查交回原任务，并在 GitHub 检查通过后确认合并。
+- **SSH 转发已有会话**。在原主机的「跨设备 → 连接设置」留空 HTTPS 地址，点「使用 SSH 转发」并生成配对链接。在另一台电脑的「设置 → 多机协作 → SSH 主机」选择「连接已有会话」，再粘贴一次性配对链接。两种连接都使用系统 OpenSSH，沿用本机已配置的密钥和可信主机记录。
+
+在原主机生成一次性配对链接并在另一台电脑打开。配对链接 10 分钟内有效，配对后可收藏会话地址。原主机可以关闭续聊或移除指定设备。
+
+SSH 主机名称、地址和端口保存在 Clab 的用户数据目录。更新后可从原列表重新连接。「断开」关闭转发，SSH 开发任务继续在主机上运行。「移除主机」删除本机保存的记录。
+
+要让指定设备操作开发现场，在原主机生成链接前勾选「允许操作开发工作区」，并选择已绑定目录的会话。配对后从「开发工作区」查看和保存文本文件、看 Git 差异、打开主机终端。终端使用主机账户的权限。填写开发服务端口还可以在浏览器中点击和输入测试，原主机需装有 Chrome 或 Edge。
+
+深度研究进行中，可以输入新指令后选择「排队下一项」或「纠正当前方向」。待办由主机保存。纠正会停止当前步骤，并用原问题和修正要求重新规划。主动停止或主机重启后，可在群里点击「继续队列」。
 
 ## 技术栈
 
@@ -141,6 +151,8 @@ npm run verify:package # 打包产物逐字节核对
 `verify:gate-registry` 守着「新增脚本不许漏挂」。覆盖并发、主题、密度、深链、停止链路等
 易回归点。条数与段数会随版本变化，改动前先看 `package.json` 的实际值。
 
+</details>
+
 ## 数据与隐私
 
 运行时数据全部落在 `data/` 目录，**不进版本库**（`.gitignore` 已挡）：
@@ -182,7 +194,3 @@ npm run verify:package # 打包产物逐字节核对
 
 本仓库暂不接收外部 PR。问题与建议请开 issue，安全漏洞走上面的私密通道，
 具体说明见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
-
-## 状态
-
-版本 `1.0.22`（`v1.0.22` 已发版；此后累积的变化记在 `CHANGELOG.md` 的「未发布」段）。

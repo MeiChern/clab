@@ -1,12 +1,15 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type CSSProperties,
 } from 'react';
 import { Check, ChevronDown, type LucideIcon } from 'lucide-react';
+import '../settings-select.css';
 
 /**
  * 设置页的枚举型自绘下拉。
@@ -32,17 +35,22 @@ export interface EnumSelectOption<T extends string> {
   label: string;
   hint?: string;
   Icon?: LucideIcon;
+  tone?: 'danger';
   disabled?: boolean;
 }
 
 interface EnumSelectProps<T extends string> {
   /** 触发器 id（同时作为面板 id 的前缀） */
-  id: string;
+  id?: string;
   /** 标题节点 id，用于 aria-labelledby */
-  labelledBy: string;
+  labelledBy?: string;
+  label?: string;
   value: T;
   options: readonly EnumSelectOption<T>[];
   onChange: (next: T) => void;
+  disabled?: boolean;
+  size?: 'default' | 'compact' | 'field';
+  showHints?: boolean;
   /**
    * 选项节点上的 data 锚点。
    * 闸门（a154 / a174）按这些锚点定位与断言，形态变了锚点必须留着。
@@ -52,7 +60,7 @@ interface EnumSelectProps<T extends string> {
   triggerAttrs?: Record<string, string>;
 }
 
-const PANEL_MAX = 240;
+const PANEL_MAX = 272;
 /**
  * 单个选项的高度，必须与 settings-select.css 里 `.clab-select__option`
  * 的 min-height 一致：这里用来估「面板展开后要多高」，据此决定向上还是
@@ -64,44 +72,62 @@ const OPTION_HEIGHT = 34;
 const PANEL_CHROME = 10;
 
 export function EnumSelect<T extends string>({
-  id,
+  id: triggerId,
   labelledBy,
+  label,
   value,
   options,
   onChange,
+  disabled = false,
+  size = 'default',
+  showHints = false,
   optionAttrs,
   triggerAttrs,
 }: EnumSelectProps<T>) {
+  const generatedId = useId();
+  const id = triggerId ?? generatedId;
   const triggerRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [placement, setPlacement] = useState<'below' | 'above'>('below');
-  const [maxHeight, setMaxHeight] = useState(PANEL_MAX);
+  const [geometry, setGeometry] = useState<CSSProperties>({});
 
   const panelId = `${id}-panel`;
   const selectedIndex = options.findIndex(option => option.value === value);
   const current = options[selectedIndex] ?? options[0];
 
-  /** 面板几何：按最近的滚动容器可视区决定向上/向下与最大高度。 */
+  /** 原生顶层浮层保留组件样式，同时越过弹窗和滚动区的裁切。 */
   const measure = useCallback(() => {
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const clipEl = triggerRef.current?.closest('.tc-scroll-fade');
+    const viewportMenu = typeof listRef.current?.showPopover === 'function';
+    const clipEl = viewportMenu ? null : triggerRef.current?.closest('dialog, .tc-scroll-fade, .clab-feature-body');
     const clip = clipEl?.getBoundingClientRect();
     const bottom = clip ? clip.bottom : window.innerHeight;
     const top = clip ? clip.top : 0;
-    const desired = Math.min(options.length * OPTION_HEIGHT + PANEL_CHROME, PANEL_MAX);
-    const spaceBelow = bottom - rect.bottom - 8;
-    const spaceAbove = rect.top - top - 8;
+    const max = showHints ? 368 : PANEL_MAX;
+    const desired = Math.min(options.length * (showHints ? 52 : OPTION_HEIGHT) + PANEL_CHROME, max);
+    const spaceBelow = bottom - rect.bottom - 12;
+    const spaceAbove = rect.top - top - 12;
     const up = spaceBelow < desired && spaceAbove > spaceBelow;
     setPlacement(up ? 'above' : 'below');
-    setMaxHeight(Math.max(96, Math.min(PANEL_MAX, (up ? spaceAbove : spaceBelow) - 4)));
-  }, [options.length]);
+    const maxHeight = Math.max(32, Math.min(max, up ? spaceAbove : spaceBelow));
+    if (!viewportMenu) {
+      setGeometry({ maxHeight });
+      return;
+    }
+    const width = Math.min(Math.max(rect.width, showHints ? 324 : 152), window.innerWidth - 16);
+    setGeometry({
+      width, maxHeight,
+      left: Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)),
+      ...(up ? { bottom: window.innerHeight - rect.top + 4 } : { top: rect.bottom + 4 }),
+    });
+  }, [options.length, showHints]);
 
   const close = useCallback((refocus: boolean) => {
     setOpen(false);
-    if (refocus) triggerRef.current?.focus();
+    if (refocus) triggerRef.current?.focus({ preventScroll: true });
   }, []);
 
   const openPanel = useCallback(
@@ -142,9 +168,25 @@ export function EnumSelect<T extends string>({
   // 打开后焦点进面板，并让高亮项滚进可视区
   useLayoutEffect(() => {
     if (!open) return;
-    listRef.current?.focus();
+    const list = listRef.current;
+    if (list?.showPopover && !list.matches(':popover-open')) {
+      list.setAttribute('popover', 'manual');
+      list.showPopover();
+    }
+    list?.focus({ preventScroll: true });
+    return () => { if (list?.hidePopover && list.matches(':popover-open')) list.hidePopover(); };
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
     const active = listRef.current?.querySelector<HTMLElement>('[data-active="true"]');
-    active?.scrollIntoView({ block: 'nearest' });
+    const list = listRef.current;
+    if (list && active) {
+      const entry = active.getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      if (entry.top < bounds.top) list.scrollTop -= bounds.top - entry.top + 4;
+      if (entry.bottom > bounds.bottom) list.scrollTop += entry.bottom - bounds.bottom + 4;
+    }
   }, [open, activeIndex]);
 
   // 点击外部关闭；关闭时不抢焦点（用户点的是别处）
@@ -162,13 +204,23 @@ export function EnumSelect<T extends string>({
   // 窗口尺寸变化时重新量一次，避免展开后被裁切
   useEffect(() => {
     if (!open) return;
-    const onResize = () => measure();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    const reposition = (event: Event) => {
+      if (event.target !== listRef.current) measure();
+    };
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+    return () => {
+      window.removeEventListener('resize', reposition);
+      window.removeEventListener('scroll', reposition, true);
+    };
   }, [open, measure]);
 
+  useLayoutEffect(() => {
+    if (disabled && open) close(false);
+  }, [disabled, open, close]);
+
   const onTriggerKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (open) return;
+    if (open || disabled) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       event.stopPropagation();
@@ -229,7 +281,7 @@ export function EnumSelect<T extends string>({
         return;
       case 'Tab':
         // 焦点按默认顺序离开；只把面板关掉，不拦默认行为
-        close(false);
+        close(true);
         return;
       default:
         break;
@@ -253,18 +305,22 @@ export function EnumSelect<T extends string>({
   const CurrentIcon = current?.Icon;
 
   return (
-    <div className="clab-select">
+    <div className="clab-select" data-size={size} data-disabled={disabled || undefined}>
       <div
         ref={triggerRef}
         id={id}
         role="combobox"
-        tabIndex={0}
+        tabIndex={disabled ? -1 : 0}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={panelId}
         aria-labelledby={labelledBy}
+        aria-label={label}
+        aria-disabled={disabled || undefined}
+        data-value={value}
+        title={current?.label}
         className="clab-select__trigger"
-        onClick={() => (open ? close(true) : openPanel(selectedIndex >= 0 ? selectedIndex : 0))}
+        onClick={() => { if (!disabled) open ? close(true) : openPanel(selectedIndex >= 0 ? selectedIndex : 0); }}
         onKeyDown={onTriggerKeyDown}
         {...triggerAttrs}
       >
@@ -279,11 +335,12 @@ export function EnumSelect<T extends string>({
         role="listbox"
         tabIndex={-1}
         aria-labelledby={labelledBy}
+        aria-label={label}
         aria-activedescendant={
-          open && activeOption ? `${panelId}-${activeOption.value}` : undefined
+          open && activeOption ? `${panelId}-option-${activeIndex}` : undefined
         }
-        className={`clab-select__panel clab-select__panel--${placement}`}
-        style={{ maxHeight }}
+        className={`clab-select__panel clab-select__panel--${placement}${showHints ? ' clab-select__panel--detailed' : ''}`}
+        style={geometry}
         hidden={!open}
         onKeyDown={onListKeyDown}
       >
@@ -293,19 +350,26 @@ export function EnumSelect<T extends string>({
           return (
             <div
               key={optionValue}
-              id={`${panelId}-${optionValue}`}
+              id={`${panelId}-option-${index}`}
               role="option"
+              aria-label={label}
+              aria-describedby={showHints && hint ? `${panelId}-hint-${index}` : undefined}
               aria-selected={isSelected}
               aria-disabled={option.disabled || undefined}
+              data-value={optionValue}
+              data-tone={option.tone}
               data-active={open && index === activeIndex ? 'true' : 'false'}
               className="clab-select__option"
-              title={hint}
+              title={hint ?? label}
               onClick={() => choose(index)}
               onMouseEnter={() => !option.disabled && setActiveIndex(index)}
               {...(optionAttrs ? optionAttrs(optionValue) : {})}
             >
               {Icon && <Icon className="clab-select__option-icon" size={14} aria-hidden="true" />}
-              <span className="clab-select__option-label">{label}</span>
+              <span className="clab-select__option-copy">
+                <span className="clab-select__option-label">{label}</span>
+                {showHints && hint && <span id={`${panelId}-hint-${index}`} className="clab-select__option-hint">{hint}</span>}
+              </span>
               {isSelected && <Check className="clab-select__option-check" size={14} aria-hidden="true" />}
             </div>
           );

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  ChevronLeft, ChevronRight, Sparkles, Plug, Save, RotateCw, Trash2, Copy, ShieldAlert,
+  ChevronLeft, ChevronRight, Save, RotateCw, Trash2, Copy, ShieldAlert,
   Info, Pencil, FolderOpen, Check, Undo2,
 } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
@@ -17,6 +17,8 @@ import type {
 import { EXT_MOUNT_LABEL, EXT_NORMALIZE_RULE_LABEL, agentStatusViewOf } from '../types';
 import { useExtensionNormalize } from '../hooks/useExtensions';
 import { ConfirmDialog } from './ConfirmDialog';
+import { DetailEmptyState } from './DetailEmptyState';
+import { ExtensionLogoTile } from './ExtensionLogoTile';
 import { InfoHint } from './InfoHint';
 import { copyText } from '../clipboard';
 import { revealInFolder, hasNativeDialogs } from '../workspace';
@@ -115,7 +117,7 @@ const MATRIX_FILTER_LABEL: Record<MatrixFilter, string> = {
  *
  * ## 这一页最重要的一句话
  *
- * 「**这是 OPC 的副本，改它不会影响源文件**」—— 印在编辑器正上方，永久可见，
+ * 「保存只更新 Clab 中的副本」—— 印在编辑器正上方，永久可见，
  * 不可关闭。用户看到「编辑技能正文」的第一反应必然是「我是不是在改我
  * `~/.claude/skills/xxx/SKILL.md`」，而答案是**不是**。不把这句话钉在眼前，
  * 他要么不敢改，要么改完以为源文件也变了。
@@ -308,7 +310,7 @@ export function ExtensionDetail({
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
-      MessagePlugin.success('已保存到 OPC 的副本');
+      MessagePlugin.success('已保存到 Clab 中的副本');
       onReload();
       onSaved();
     } catch (e) {
@@ -385,27 +387,14 @@ export function ExtensionDetail({
   if (!item) {
     return (
       <Shell dataAttr="data-ext-detail-empty">
-        {/* S5-1：零条目时「选一个扩展」是死引导（左侧一条都没有，没得选），
-            改说前瞻引导；有条目时维持原话。 */}
-        {hasItems ? (
-          <>
-            <p className="text-body-lg" style={{ color: 'var(--td-text-color-secondary)' }}>
-              选一个扩展
-            </p>
-            <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              左侧点一条，这里会显示它的来源、能力矩阵与正文
-            </p>
-          </>
-        ) : (
-          <p className="text-body" style={{ color: 'var(--td-text-color-secondary)' }}>
-            导入后，点一条扩展，这里会显示它的来源、能力矩阵与正文
-          </p>
-        )}
+        <DetailEmptyState
+          message={hasItems ? '选一个扩展' : '导入后，点一条扩展，这里会显示它的来源、能力矩阵与正文'}
+          description={hasItems ? '左侧点一条，这里会显示它的来源、能力矩阵与正文' : undefined}
+        />
       </Shell>
     );
   }
 
-  const Icon = item.kind === 'skill' ? Sparkles : Plug;
   const kindLabel = item.kind === 'skill' ? 'Agent 技能' : 'MCP 服务';
   const isMcp = item.kind === 'mcp';
 
@@ -439,12 +428,7 @@ export function ExtensionDetail({
             <ChevronLeft size={18} />
           </button>
         )}
-        <span
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-          style={{ backgroundColor: 'var(--td-brand-color-light)', color: 'var(--td-brand-color)' }}
-        >
-          <Icon size={16} />
-        </span>
+        <ExtensionLogoTile item={item} />
 
         <div className="flex min-w-0 flex-1 flex-col">
           <h1
@@ -491,7 +475,7 @@ export function ExtensionDetail({
             icon={<ShieldAlert size={14} />}
             attr="data-ext-blocked-banner"
             title="正文含敏感内容，没有落库"
-            text={item.blockedReason ?? '扫描到疑似密钥或本机用户路径，已阻止把正文存进 OPC。'}
+            text={item.blockedReason ?? '正文包含疑似密钥或本机用户路径，Clab 暂未保存。'}
           />
         )}
         {item.locallyModified && (
@@ -843,7 +827,7 @@ export function ExtensionDetail({
                   原文已保留，随时可以回滚。
                 </p>
                 <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                  OPC 不会把归一化后的正文写回你任何 Agent 的目录。
+                  归一化后的正文仅保存到 Clab 中的副本。
                 </p>
               </>
             ) : norm.loading ? (
@@ -951,8 +935,7 @@ export function ExtensionDetail({
           >
             <Info size={13} className="mt-0.5 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
             <p className="text-caption leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
-              这是 OPC 的副本，改它<strong>不会</strong>影响源文件；
-              也<strong>不会</strong>被写回你任何 Agent 的目录。
+              保存只更新 <strong>Clab 中的副本</strong>。各 Agent 继续使用自己的源文件。
             </p>
           </div>
 
@@ -973,15 +956,15 @@ export function ExtensionDetail({
                 items={[
                   {
                     term: '为什么拦',
-                    definition: '正文命中疑似密钥或本机用户路径，OPC 不把它存进库。',
+                    definition: '正文包含疑似密钥或本机用户路径，Clab 暂未保存。',
                   },
                   {
                     term: '还能用吗',
-                    definition: '该 Agent 自己目录里本来有这一份的话仍可用；OPC 不会注入未落库的正文。',
+                    definition: '各 Agent 仍可使用自己的源文件。Clab 只会提供已保存的正文。',
                   },
                   {
                     term: '编辑后保存',
-                    definition: '你在这里编辑的是 OPC 侧的新副本，保存前请确认里面没有密钥。',
+                    definition: '保存前请确认 Clab 副本中没有密钥。',
                   },
                 ]}
               />
@@ -1011,8 +994,7 @@ export function ExtensionDetail({
         <Section title="移除" attr="data-ext-danger">
           <div className="flex items-center justify-between gap-3">
             <p className="text-caption leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
-              只删 OPC 里的这一份副本。你本机各 Agent 目录下的源文件<strong>不会被删</strong>，
-              下次点「导入」还会被读回来。
+              仅移除 Clab 中的副本。下次点「导入」可从源文件重新读回。
             </p>
             <button
               type="button"
@@ -1038,12 +1020,12 @@ export function ExtensionDetail({
           setConfirmDelete(false);
           const ok = await onDelete(item.kind, item.name);
           if (ok) {
-            MessagePlugin.success('已移除 OPC 的副本，源文件未动');
+            MessagePlugin.success('已移除 Clab 中的副本');
             onDeleted();
           }
         }}
       >
-        <p>只删 OPC 库里的这一条。你本机各 Agent 目录下的源文件不会被删，也不会被改。</p>
+        <p>仅移除 Clab 中的副本。各 Agent 继续使用自己的源文件。</p>
         <p className="mt-2">
           当前有 {item.sourceCount} 个来源指向它 —— 下次点「导入」会重新读回来。
         </p>

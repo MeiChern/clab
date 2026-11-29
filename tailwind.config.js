@@ -7,6 +7,10 @@ export default {
   darkMode: 'class',
   theme: {
     extend: {
+      fontFamily: {
+        sans: ['var(--font-ui)'],
+        mono: ['var(--font-mono)'],
+      },
       colors: {
         background: 'var(--td-bg-color-page)',
         foreground: 'var(--td-text-color-primary)',

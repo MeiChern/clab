@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 
 interface RemarkDialogProps {
   open: boolean;
+  field?: 'title' | 'section';
   /** 原显示名，作为输入框的提示与占位 */
   name: string;
   /** 当前备注（空 = 还没写过） */
@@ -25,7 +26,7 @@ interface RemarkDialogProps {
  *   3. **清空即删除**。留空保存等于「不要备注了」，回到原名 ——
  *      不给「空备注」这种半状态，否则显示逻辑要多一条分支。
  */
-export function RemarkDialog({ open, name, value, onSave, onCancel }: RemarkDialogProps) {
+export function RemarkDialog({ open, field, name, value, onSave, onCancel }: RemarkDialogProps) {
   const [draft, setDraft] = useState(value);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -60,7 +61,10 @@ export function RemarkDialog({ open, name, value, onSave, onCancel }: RemarkDial
 
   if (!open) return null;
 
-  const submit = () => onSave(draft);
+  const label = field === 'title' ? '会话名称' : field === 'section' ? '分区名称' : '备注';
+  const title = field === 'title' ? '重命名会话' : field === 'section' ? '新建分区' : '修改备注';
+  const cannotSave = !!field && !draft.trim();
+  const submit = () => { if (!cannotSave) onSave(draft.trim()); };
 
   return createPortal(
     <div
@@ -82,11 +86,13 @@ export function RemarkDialog({ open, name, value, onSave, onCancel }: RemarkDial
           className="text-title-lg font-semibold"
           style={{ color: 'var(--td-text-color-primary)' }}
         >
-          修改备注
+          {title}
         </h2>
-        <p className="mt-1 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
-          原名：{name}。备注只在本机生效，留空保存即恢复原名。
-        </p>
+        {!field && (
+          <p className="mt-1 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
+            原名：{name}。备注只在本机生效，留空保存即恢复原名。
+          </p>
+        )}
 
         <input
           ref={inputRef}
@@ -99,10 +105,10 @@ export function RemarkDialog({ open, name, value, onSave, onCancel }: RemarkDial
               submit();
             }
           }}
-          placeholder={name}
-          aria-label="备注"
+          placeholder={field ? label : name}
+          aria-label={label}
           data-remark-input
-          maxLength={24}
+          maxLength={field === 'title' ? 120 : field === 'section' ? 40 : 24}
           /* A115 续：.tc-input —— 聚焦态由 --tc-focus-shadow 抬起来，
              不再是一圈 10% 墨的静态描边。底色从 --td-bg-color-component
              换成 container：备注框压在弹窗里，两者只差一档，用 component
@@ -121,8 +127,9 @@ export function RemarkDialog({ open, name, value, onSave, onCancel }: RemarkDial
           <button
             type="button"
             onClick={submit}
+            disabled={cannotSave}
             data-remark-save
-            className="px-3.5 py-1.5 text-body"
+            className="px-3.5 py-1.5 text-body disabled:opacity-50"
             style={{
               borderRadius: 'var(--td-radius-default)',
               backgroundColor: 'var(--td-brand-color)',

@@ -10,11 +10,7 @@
  *
  * 三组断言，每组都守一个**具体的失效方式**：
  *
- *   [1] 标题栏高度 —— 守的是「又被加回去」。88px 那个值是为了让并排两栏的
- *       标题落在同一条水平线上（见 PanelHeader 文件头），设置是浮层、没有
- *       对齐对象，所以单独压到 60px。断言同时钉住「栏级仍是 88px」——
- *       否则将来有人图省事直接改 --panel-header-height，消息列表和资料页
- *       会跟着矮下去，而那种退化在截图里几乎看不出来。
+ *   [1] 设置顶部只留操作，关闭键避开圆角，通用标题栏高度保持原有尺寸。
  *
  *   [2] 选中项字重 —— 守的是「加粗悄悄回来」。A115 曾给选中项加一档
  *       font-semibold，A116 用户明确要求撤掉。断言「选中项与未选中项字重
@@ -163,8 +159,8 @@ const PRIMARY_PROBE = `(() => {
   return c;
 })()`;
 
-// ============= [1] 设置页标题栏高度 =============
-console.log('\n[1] 设置页标题栏：压到 60px，关闭键不骑圆角');
+// ============= [1] 设置页顶部 =============
+console.log('\n[1] 设置页顶部：只留操作，关闭键避开圆角');
 {
   const { ctx, page, errors } = await newPage();
   await page.goto(base + '/settings', { waitUntil: 'networkidle' });
@@ -178,6 +174,7 @@ console.log('\n[1] 设置页标题栏：压到 60px，关闭键不骑圆角');
     const hb = r(header), pb = r(panel), cb = r(close);
     return {
       headerH: hb ? Math.round(hb.height) : null,
+      headerText: header?.innerText.trim(),
       // 关闭键相对弹窗的「距顶 / 距右」——A114 实测过的落点是 (11, 16)
       closeTop: cb && pb ? Math.round(cb.top - pb.top) : null,
       closeRight: cb && pb ? Math.round(pb.right - cb.right) : null,
@@ -186,9 +183,9 @@ console.log('\n[1] 设置页标题栏：压到 60px，关闭键不骑圆角');
     };
   });
 
-  // 60px 是新令牌的值；留 2px 容差（边框/取整）
-  ok(m.headerH !== null && m.headerH <= 62, '设置标题栏高度 ≤ 62px（原 88px）', `实测 ${m.headerH}px`);
-  ok(m.headerH !== null && m.headerH >= 56, '设置标题栏不至于压扁（≥ 56px）', `实测 ${m.headerH}px`);
+  ok(m.headerText === '', '顶部不显示重复的设置标题');
+  ok(m.headerH !== null && m.headerH <= 44, '顶部操作栏高度 ≤ 44px', `实测 ${m.headerH}px`);
+  ok(m.closeSize !== null && m.closeSize >= 28, '关闭按钮宽度 ≥ 28px', `实测 ${m.closeSize}px`);
 
   // 关闭键不能压到弹窗圆角上：距顶/距右都必须大于圆角半径的一半
   ok(m.closeTop !== null && m.closeTop >= 8, '关闭键距弹窗顶 ≥ 8px（不骑 16px 圆角）', `实测 ${m.closeTop}px`);

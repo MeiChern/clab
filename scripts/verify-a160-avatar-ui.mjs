@@ -163,7 +163,7 @@ async function openDetail(page, id = 'workbuddy') {
   await page.goto(base + '/', { waitUntil: 'networkidle' });
   await page.locator('nav button[aria-label="通讯录"]').click();
   await page.waitForTimeout(600);
-  const row = page.locator(`[data-agent-row="${id}"]`).first();
+  const row = page.locator(`[data-agent-profile="${id}"]`).first();
   await row.waitFor({ state: 'visible', timeout: 8000 });
   await row.click();
   await page.waitForTimeout(700);
@@ -232,7 +232,7 @@ console.log('\n[1]-[4] Agent Logo：入口、上传、全界面生效、恢复�
   ok(listSrc === UPLOADED, '通讯录列表同步换成新 Logo', String(listSrc));
 
   // 恢复默认
-  await page.locator('[data-agent-row="workbuddy"]').first().click();
+  await page.locator('[data-agent-profile="workbuddy"]').first().click();
   await page.waitForTimeout(600);
   await page.locator('[data-agent-logo-reset]').click();
   await page.waitForTimeout(700);

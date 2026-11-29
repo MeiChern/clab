@@ -1,16 +1,6 @@
-/**
- * S2：群聊任务黑板条（工作记忆的 UI 视图）。
- *
- * 位置：消息区顶部、常驻（shrink-0），折叠时一行摘要，展开显示
- * 目标 / 已定决策 / 未决问题 / 成员近况。
- *
- * 为什么不是右侧栏：成员栏已经占了 236px，再开一栏会把消息区挤扁；
- * 黑板是「当前任务状态」，应该是**一眼可见的横条**，而不是需要点开的抽屉。
- * 轮询 5s 刷新：黑板由服务端每轮编排后更新，前端不需要额外的 SSE 协议。
- */
-
-import { useCallback, useEffect, useState } from 'react';
-import { Archive, ChevronDown, ChevronRight, ClipboardList, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Archive, ChevronRight, ClipboardList, RefreshCw } from 'lucide-react';
+import { isResearchGreeting } from '../../shared/research-queue';
 import { api } from '../api';
 
 interface GroupState {
@@ -26,148 +16,111 @@ interface GroupState {
   archived_at: string | null;
 }
 
-export function BlackboardBar({ sessionId }: { sessionId: string }) {
+export function BlackboardBar({ sessionId, research, running, latestMessageId }: {
+  sessionId: string; research?: boolean; running: boolean; latestMessageId?: string;
+}) {
   const [state, setState] = useState<GroupState | null>(null);
-  const [open, setOpen] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [loading, setLoading] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [archiveMsg, setArchiveMsg] = useState<string | null>(null);
+  const request = useRef<AbortController>();
 
   const load = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
     try {
-      const r = await api.get(`/api/blackboard?sessionId=${encodeURIComponent(sessionId)}`);
+      const r = await api.get(`/api/blackboard?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store', signal: controller.signal });
+      if (!r.ok) throw new Error('无法读取黑板');
       const j = await r.json();
-      if (r.ok) setState((j.state as GroupState | null) ?? null);
+      if (controller.signal.aborted) return;
+      const next = (j.state as GroupState | null) ?? null;
+      setState(research && next?.plan && isResearchGreeting(next.plan) ? null : next);
+      setLoadError(false);
     } catch {
-      /* 黑板读失败不影响消息区 */
+      if (!controller.signal.aborted) setLoadError(true);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [sessionId]);
+  }, [research, sessionId]);
 
   useEffect(() => {
     void load();
-    const t = setInterval(() => void load(), 5000);
-    return () => clearInterval(t);
-  }, [load]);
+    const timer = running ? setInterval(() => void load(), 5000) : undefined;
+    return () => {
+      clearInterval(timer);
+      request.current?.abort();
+    };
+  }, [load, running, latestMessageId]);
+
+  async function archive() {
+    setArchiving(true);
+    setArchiveMsg(null);
+    try {
+      const response = await api.post('/api/blackboard/archive', {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '归档失败');
+      setArchiveMsg(result.alreadyArchived ? '此前已归档' : `已归档 ${result.created ?? 0} 条到记忆候选（待审批）`);
+      await load();
+    } catch (error) {
+      setArchiveMsg(error instanceof Error ? error.message : '归档失败');
+    } finally {
+      setArchiving(false);
+    }
+  }
 
   if (!state) return null;
-
-  const doneCount = state.progress.filter(p => p.status === 'done').length;
-  const summary = [
-    `任务黑板 v${state.version}`,
-    state.plan ? `目标：${state.plan}` : '',
-    state.progress.length ? `进度 ${doneCount}/${state.progress.length}` : '',
-    state.decisions.length ? `决策 ${state.decisions.length}` : '',
-    state.open_questions.length ? `未决 ${state.open_questions.length}` : '',
-    state.stall_count >= 1 ? `⚠ 停滞 ${state.stall_count} 轮` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const done = state.progress.filter(item => item.status === 'done').length;
 
   return (
-    <div
-      className="tc-glass sticky top-0 z-10 shrink-0 border-b px-3 py-1.5"
-      style={{ borderColor: 'var(--tc-divider)', borderRadius: 'var(--tc-column-radius)' }}
-      data-blackboard-bar
-    >
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setOpen(v => !v)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-          title={open ? '收起任务黑板' : '展开任务黑板'}
-        >
-          {open ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
+    <details data-blackboard-bar className="mx-auto mt-2 w-full max-w-[800px] border-t border-[var(--tc-divider)] pt-1">
+      <summary className="group-setting-row">
+        <ClipboardList size={16} aria-hidden="true" />
+        <span>任务进度与决定</span>
+        <small>{loadError ? '读取失败' : state.progress.length ? `${done}/${state.progress.length}` : undefined}</small>
+        <ChevronRight size={14} aria-hidden="true" className="group-setting-chevron" />
+      </summary>
+      <div className="group-setting-content space-y-3">
+        {loadError && <p role="status">无法读取最新进度。</p>}
+        {state && (
+          <>
+            {state.plan && <Section title="当前目标" items={[state.plan]} empty="" />}
+            <Section
+              title="成员进度"
+              items={state.progress.map(p =>
+                `${p.agentId} · ${PROGRESS_LABEL[p.status]}${p.summary ? ` · ${p.summary}` : ''}`
+              )}
+              empty="暂无"
+            />
+            <Section title="已定决策" items={state.decisions} empty="暂无" />
+            <Section title="未决问题" items={state.open_questions} empty="暂无" />
+            <Section title="成员近况" items={state.notes} empty="暂无" />
+            {state.stall_count > 0 && <p>停滞 ${state.stall_count} 轮</p>}
+          </>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {state?.archived_at ? <span>已归档到记忆</span> : state && (
+            <button type="button" className="tc-btn-secondary" disabled={archiving} onClick={() => void archive()}>
+              <Archive size={13} aria-hidden="true" />{archiving ? '归档中…' : '归档到记忆'}
+            </button>
           )}
-          <ClipboardList className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
-          <span
-            className="truncate text-caption"
-            style={{ color: 'var(--td-text-color-secondary)' }}
-          >
-            {summary}
-          </span>
-        </button>
-        {state.archived_at ? (
-          <span className="shrink-0 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            已归档到记忆
-          </span>
-        ) : (
-          <button
-            type="button"
-            disabled={archiving}
-            onClick={async () => {
-              setArchiving(true);
-              setArchiveMsg(null);
-              try {
-                const r = await api.post('/api/blackboard/archive', {
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ sessionId }),
-                });
-                const j = await r.json();
-                if (r.ok) {
-                  setArchiveMsg(
-                    j.alreadyArchived
-                      ? '此前已归档'
-                      : `已归档 ${j.created ?? 0} 条到记忆候选（待审批）`
-                  );
-                  await load();
-                } else {
-                  setArchiveMsg(j?.error || '归档失败');
-                }
-              } catch (e) {
-                setArchiveMsg(e instanceof Error ? e.message : '归档失败');
-              } finally {
-                setArchiving(false);
-              }
-            }}
-            className="flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-caption hover:bg-[var(--tc-hover-chrome)]"
-            style={{ color: 'var(--td-text-color-secondary)' }}
-            title="把黑板里的决策/未决问题转成记忆候选（需在记忆治理台审批）"
-          >
-            <Archive className="h-3 w-3" />
-            {archiving ? '归档中…' : '归档到记忆'}
+          <button type="button" className="tc-icon-btn size-7" title="刷新黑板" aria-label="刷新黑板"
+            disabled={loading} onClick={() => void load()}>
+            <RefreshCw size={13} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />
           </button>
-        )}
-        {archiveMsg && (
-          <span className="shrink-0 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            {archiveMsg}
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={() => void load()}
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded hover:bg-[var(--tc-hover-chrome)]"
-          title="刷新黑板"
-        >
-          <RefreshCw
-            className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`}
-            style={{ color: 'var(--td-text-color-placeholder)' }}
-          />
-        </button>
-      </div>
-
-      {open && (
-        <div className="mt-2 grid gap-2 pb-1 text-caption md:grid-cols-2 lg:grid-cols-4">
-          <Section
-            title="成员进度"
-            items={state.progress.map(p =>
-              `${p.agentId} · ${p.status === 'done' ? '完成' : p.status === 'failed' ? '失败' : p.status}${p.summary ? ` — ${p.summary}` : ''}`
-            )}
-            empty="（暂无）"
-          />
-          <Section title="已定决策" items={state.decisions} empty="（暂无）" />
-          <Section title="未决问题" items={state.open_questions} empty="（暂无）" />
-          <Section title="成员近况" items={state.notes} empty="（暂无）" />
         </div>
-      )}
-    </div>
+        {archiveMsg && <p role="status">{archiveMsg}</p>}
+      </div>
+    </details>
   );
 }
+
+const PROGRESS_LABEL = { pending: '待处理', running: '运行中', done: '完成', failed: '失败' };
 
 function Section({ title, items, empty }: { title: string; items: string[]; empty: string }) {
   return (

@@ -22,7 +22,7 @@ export interface UserProfile {
   avatar: string;
   /**
    * A160：上传的图片头像（`/api/avatars/<file>`），空串 = 没上传。
-   * 优先级：图片 > 预设 > 昵称首字 > 「我」。移除图片后回到预设，
+   * 优先级：图片 > 预设 > 默认螃蟹头像。移除图片后回到预设，
    * 所以这里**不会**把 avatar 清掉。
    */
   avatarImage: string;
@@ -41,7 +41,7 @@ export interface AvatarPreset {
 }
 
 /**
- * 12 个预设。
+ * 群头像预设，也用于显示已保存的旧版个人头像。
  *
  * 取 emoji 而不是「图标 + 颜色」的组合，原因有三个：
  *   1. 系统渲染，任何 DPI 下都不糊，不需要 @2x/@3x 位图；
@@ -69,14 +69,6 @@ export const AVATAR_PRESETS: AvatarPreset[] = [
 export function avatarPresetOf(id: string | undefined): AvatarPreset | undefined {
   if (!id) return undefined;
   return AVATAR_PRESETS.find(p => p.id === id);
-}
-
-/** 取昵称首字符。全角/半角都只取一个 —— 用一个码元就够，别切出半个 emoji */
-export function initialOf(name: string): string {
-  const trimmed = name.trim();
-  if (!trimmed) return '?';
-  // 用 Array.from 而不是 [0]：代理对（emoji）会被 [0] 切出半个代理
-  return Array.from(trimmed)[0];
 }
 
 // ── 模块级快照（useSyncExternalStore 要求「每次写入换新对象」）─────────────

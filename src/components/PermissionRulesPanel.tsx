@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Button, Input, Select, MessagePlugin } from 'tdesign-react';
+import { Button, Input, MessagePlugin } from 'tdesign-react';
+import { EnumSelect } from './EnumSelect';
 import { Plus, Trash2 } from 'lucide-react';
 import { useTranslation, type MessageKey } from '../i18n';
 import { InfoHint } from './InfoHint';
@@ -144,14 +145,9 @@ export function PermissionRulesPanel() {
               placeholder={t('settings.permission.matchPlaceholder')}
               style={{ width: en ? 250 : 220 }}
             />
-            <Select
-              value={rule.decision}
-              onChange={v => patch(i, { decision: v as PermissionRule['decision'] })}
-              style={{ width: en ? 110 : 100 }}
-            >
-              <Select.Option value="deny">{t(DECISION_KEY.deny)}</Select.Option>
-              <Select.Option value="allow">{t(DECISION_KEY.allow)}</Select.Option>
-            </Select>
+            <EnumSelect<PermissionRule['decision']> label={t('settings.permission.title')} size="compact"
+              value={rule.decision} onChange={decision => patch(i, { decision })}
+              options={[{ value: 'deny', label: t(DECISION_KEY.deny) }, { value: 'allow', label: t(DECISION_KEY.allow) }]} />
             <Input
               value={rule.note ?? ''}
               onChange={v => patch(i, { note: v })}

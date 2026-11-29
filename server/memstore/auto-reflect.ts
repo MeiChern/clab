@@ -2,7 +2,7 @@
  * 自动反思（S4）：会话收尾后，把本轮对话蒸馏成记忆候选。
  *
  * 之前反思只能手动点按钮；这里在「单聊/群聊一轮完成」后按会话防抖调度：
- *   1. 先 importOwn() 把本应用会话同步进账本（ChatMem 索引也依赖它）；
+ *   1. 先把当前会话同步进 Clab 会话账本；
  *   2. 再对**这一个会话**跑 reflector（候选带证据，仍需治理台审批）。
  *
  * 边界：
@@ -30,7 +30,7 @@ export function scheduleAutoReflect(sessionId: string): void {
   const t = setTimeout(() => {
     timers.delete(sessionId);
     try {
-      importOwn();
+      importOwn(sessionId);
       const summary = reflect({ convKey: `own:${sessionId}` });
       if (summary.candidates > 0 || summary.conflicts > 0) {
         console.log(

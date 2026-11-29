@@ -21,6 +21,8 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FILE = path.join(ROOT, 'src/components/SettingsPage.tsx');
+const ENUM = fs.readFileSync(path.join(ROOT, 'src/components/EnumSelect.tsx'), 'utf8');
+const STYLES = fs.readFileSync(path.join(ROOT, 'src/settings-select.css'), 'utf8');
 
 const PROBE = process.argv.includes('--probe=revert');
 
@@ -44,16 +46,15 @@ if (PROBE) {
   src = src
     .replace(/labelKey: 'chat\.permission\.default', descKey: 'chat\.permission\.defaultDesc'/, "label: 'default', descKey: 'chat.permission.defaultDesc'")
     .replace(/labelKey: 'chat\.permission\.bypass',\n\s*descKey: 'chat\.permission\.bypassDesc',\n\s*danger: true,/, "label: 'bypassPermissions', descKey: 'chat.permission.bypassDesc',")
-    .replace(/label=\{t\(mode\.labelKey\)\}/g, 'label={mode.label}')
-    .replace(/\{t\(mode\.labelKey\)\}/g, '{mode.label}')
-    .replace(/mode\.danger\s*\?\s*'var\(--tc-status-danger\)'\s*:\s*'var\(--td-text-color-(?:primary|placeholder)\)'/g, "'var(--td-success-color)'");
+    .replace(/label: t\(mode\.labelKey\)/g, 'label: mode.label')
+    .replace(/tone: mode\.danger \? 'danger' : undefined/g, 'tone: undefined');
 }
 
 /** 只取「权限模式下拉」这一段渲染代码，避免别处的 success 绿造成假红。 */
 function dropdownBody(s) {
   const start = s.indexOf('PERMISSION_MODES.map');
   if (start < 0) return '';
-  const end = s.indexOf('</Select>', start);
+  const end = s.indexOf('/>', start);
   return s.slice(start, end > start ? end : start + 1200);
 }
 
@@ -68,11 +69,12 @@ function contract(s) {
       !/label:\s*'default'/.test(s),
     bypassMarkedDanger: /value:\s*'bypassPermissions'[\s\S]{0,160}danger:\s*true/.test(s),
     // 渲染用 t(labelKey) 出中文，而非 mode.label 英文
-    renderUsesI18n: /label=\{t\(mode\.labelKey\)\}/.test(s) &&
-      /\{t\(mode\.labelKey\)\}/.test(s),
+    renderUsesI18n: /label: t\(mode\.labelKey\), hint: t\(mode\.descKey\)/.test(dd),
     noSuccessGreen: dd.length > 0 && !/var\(--td-success-color\)/.test(dd),
-    dangerColorApplied: (dd.match(/var\(--tc-status-danger\)/g) ?? []).length >= 2,
-    dataMarker: /data-permission-mode=\{mode\.value\}/.test(s),
+    dangerColorApplied: /tone: mode\.danger \? 'danger' : undefined/.test(dd) &&
+      /data-tone=\{option\.tone\}/.test(ENUM) &&
+      /\.clab-select__option\[data-tone='danger'\][^{}]+\.clab-select__option-hint\s*\{\s*color: var\(--tc-status-danger\)/.test(STYLES),
+    dataMarker: /optionAttrs=\{value => \(\{ 'data-permission-mode': value \}\)\}/.test(dd),
   };
 }
 

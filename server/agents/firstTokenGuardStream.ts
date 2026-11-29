@@ -1,79 +1,78 @@
 /**
- * 全通道首字护栏（SOLUTION-PLAN 步骤 1.1c / C3）。
- *
- * 把已有的 FirstTokenGuard（原本只有 SDK 通道 A214 用）推广到 registry.stream()
- * 返回的任意 AsyncIterable——这是每个 agent 每个回合的唯一消费入口，
- * 包一层即可全通道生效，不必改任何适配器、不改 turn-runner、不改投影器。
- *
- * ## 语义（刻意只守一段）
- * 只守「拿到第一个事件」之前。首字到达即 disarm，此后直接透传——
- * 工具调用之间的长间隔是合法的（联网/长命令可达数分钟），按间隔守会误杀正常轮次。
- * 这与 firstTokenGuard.ts 的原始边界一致，也是 AUDIT.md 的明确要求。
- *
- * ## 失败动作
- * 首字前超时 → throw 一条人话错误。turn-runner 的既有 catch 会发 error 事件、
- * 随后的 projector.finish() 会补 run_end ——「超时必发 run_end + 可见错误」
- * 由这条现成链路保证，护栏不自己造事件（避免双重收尾）。
- *
- * ## 与 SDK 内置护栏的关系
- * SDK 适配器内部已有一层 120s FirstTokenGuard（A214）。两层的计时都从回合开始、
- * 都取同一个默认值：SDK 通道若内部超时会先 throw 并结束 iterable，外层 race
- * 因 iterator.next() settle 而退出，不会重复报错；没有内层护栏的通道
- * （CLI / ACP / HTTP）由本层兜底。阈值只搬家不改值（resolveFirstTokenTimeoutMs）。
+ * 全通道首字护栏。初始化、用量和原始协议事件继续透传。
+ * 正文、思考、工具、审批或完成状态到达后解除计时，保留合法的长任务间隔。
+ * 超时交给既有的聊天收尾链路，统一下发错误和 run_end。
  */
 import type { AgentEvent } from './types.js';
-import { FirstTokenGuard } from './adapters/firstTokenGuard.js';
+import { FIRST_TOKEN_TIMEOUT, FirstTokenGuard } from './adapters/firstTokenGuard.js';
+import { linkAbort } from './channel.js';
 
-/** 中性措辞：推广到所有通道，不限定「模型 / SDK」 */
+const CANCELLED = Symbol('first-response-cancelled');
+
+function hasResponse(event: AgentEvent): boolean {
+  switch (event.type) {
+    case 'text':
+      return !!event.content.trim();
+    case 'thinking':
+      return event.redacted === true || !!event.content.trim();
+    case 'tool':
+    case 'tool_output':
+    case 'tool_result':
+    case 'artifact':
+    case 'permission_request':
+    case 'done':
+    case 'error':
+      return true;
+    default:
+      return false;
+  }
+}
 export function guardTimeoutMessage(ms: number): string {
-  return (
-    `对方 ${Math.round(ms / 1000)} 秒没有任何响应，已停止等待。` +
-    `常见原因：服务无响应、排队中或已挂起；可直接重发。`
-  );
+  return `回复超时：等待 ${Math.round(ms / 1000)} 秒仍未收到回复或任务进展，已停止等待。可直接重发。`;
 }
 
-/**
- * 包一层首字护栏。返回值仍是 AsyncIterable<AgentEvent>，调用方无感。
- * timeoutMs 省略时用 FirstTokenGuard 的默认值（120s，可环境变量覆盖）。
- */
 export function withFirstTokenGuard(
-  source: AsyncIterable<AgentEvent>,
-  timeoutMs?: number,
+  open: (signal: AbortSignal) => AsyncIterable<AgentEvent>,
+  { signal, timeoutMs }: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): AsyncIterable<AgentEvent> {
-  const guard = new FirstTokenGuard(timeoutMs);
-
   return {
     async *[Symbol.asyncIterator]() {
-      const it = source[Symbol.asyncIterator]();
-      let gotFirst = false;
+      if (signal?.aborted) return;
+      const guard = new FirstTokenGuard(timeoutMs);
+      const controller = new AbortController();
+      const adapterSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      let unlinkAbort = () => {};
+      const cancelled = new Promise<typeof CANCELLED>(resolve => {
+        unlinkAbort = linkAbort(signal, () => resolve(CANCELLED));
+      });
+      let it: AsyncIterator<AgentEvent> | undefined;
+      let waiting = true;
+      let completed = false;
       try {
-        // 第一段：首字前 race（护栏生效）
-        while (!gotFirst) {
-          const step = await Promise.race([
-            it.next().then(value => ({ value, timedOut: false })),
-            guard.timeout.then(() => ({ value: null, timedOut: true })),
-          ] as const);
-          if (step.timedOut) {
-            throw new Error(guardTimeoutMessage(guard.ms));
-          }
-          // timedOut=false 分支的 value 是 IteratorResult<AgentEvent>；TS 对联合
-          // 字段访问不收窄到具体分支，这里显式断言（该分支 value 必非 null）。
-          const first = step.value!;
-          if (first.done) return;
-          gotFirst = true;
-          guard.disarm();
-          yield first.value;
-        }
-        // 第二段：首字后纯透传，不再守间隔（长工具间隔合法）
+        it = open(adapterSignal)[Symbol.asyncIterator]();
         for (;;) {
-          const { value, done } = await it.next();
-          if (done) return;
-          yield value;
+          const step = await (waiting ? Promise.race([it.next(), guard.timeout, cancelled]) : it.next());
+          if (step === CANCELLED || (waiting && signal?.aborted)) return;
+          if (step === FIRST_TOKEN_TIMEOUT) throw new Error(guardTimeoutMessage(guard.ms));
+          if (step.done) {
+            completed = true;
+            return;
+          }
+          if (waiting && hasResponse(step.value)) {
+            waiting = false;
+            guard.disarm();
+            unlinkAbort();
+          }
+          yield step.value;
         }
       } finally {
         guard.disarm();
-        // 提前退出（用户停止 / abort）时把底层迭代器的资源收掉
-        void it.return?.();
+        unlinkAbort();
+        if (!completed) {
+          // Cancel the adapter's pending read while preserving the caller's timeout error status.
+          controller.abort();
+          void Promise.resolve().then(() => it?.return?.()).catch(() => {});
+        }
       }
     },
   };

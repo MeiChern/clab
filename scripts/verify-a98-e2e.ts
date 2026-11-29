@@ -189,6 +189,13 @@ async function main() {
     ok(hitNone.length === 0, '不带 cwd 搜不到任何项目内容', String(hitNone.length));
     ok(hitA.every((h: any) => h.scope !== ''), '命中项带作用域标记', hitA[0]?.scope);
 
+    const skill = await send('PUT', '/api/memory/skills/a98-test', { body: '# 测试技能\npnpm pnpm pnpm', cwd: A });
+    ok(skill.status === 200, '检索夹具包含一个同关键词的技能');
+    const allHits = (await send('POST', '/api/memory/search', { query: 'pnpm', cwd: A })).json.hits;
+    ok(allHits.some((h: any) => h.kind === 'skill'), '默认检索仍能找到技能');
+    const memoryOnly = (await send('POST', '/api/memory/search', { query: 'pnpm', cwd: A, includeSkills: false, limit: 1 })).json.hits;
+    ok(memoryOnly.length === 1 && memoryOnly[0].kind === 'core', '仅搜记忆时在应用条数上限前排除技能');
+
     // ── 5. 换目录 = 换项目 ──────────────────────────────────────
     console.log('\n[5] 换目录');
     const patch = await send('PATCH', `/api/sessions/${sA2.id}`, { cwd: B });

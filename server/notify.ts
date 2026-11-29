@@ -28,6 +28,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import os from 'node:os';
 import { dataDirPath } from './paths.js';
+import { projectTaskConnectUrl } from './project-task-links.js';
 
 export type NotifyChannelKind = 'lark' | 'wecom' | 'dingtalk' | 'generic';
 
@@ -41,6 +42,8 @@ export interface NotifyConfig {
    * 配了反向代理的用户填自己的地址，例如 `https://clab.example.com`。
    */
   externalBaseUrl?: string;
+  workflowNotifications?: boolean;
+  workflowBaseUrl?: string;
 }
 
 const STORE_PATH = path.join(dataDirPath, 'notify-channels.json');
@@ -55,6 +58,9 @@ export function loadNotifyConfig(): NotifyConfig {
       url: typeof parsed.url === 'string' ? parsed.url : '',
       kind: isNotifyKind(parsed.kind) ? parsed.kind : 'lark',
       enabled: parsed.enabled === true,
+      workflowNotifications: parsed.workflowNotifications === true,
+      ...(typeof parsed.workflowBaseUrl === 'string' && parsed.workflowBaseUrl.trim()
+        ? { workflowBaseUrl: parsed.workflowBaseUrl.trim() } : {}),
       ...(typeof parsed.externalBaseUrl === 'string' && parsed.externalBaseUrl.trim()
         ? { externalBaseUrl: parsed.externalBaseUrl.trim() }
         : {}),
@@ -193,18 +199,28 @@ function cardText(p: RemoteApprovalPayload, allowUrl: string, denyUrl: string): 
   return lines.filter(Boolean).join('\n');
 }
 
-function wrapForKind(kind: NotifyChannelKind, text: string): unknown {
+function wrapForKind(kind: NotifyChannelKind, text: string, event = 'permission_request'): unknown {
   switch (kind) {
     case 'lark':
       return { msg_type: 'text', content: { text } };
     case 'wecom':
       return { msgtype: 'markdown', markdown: { content: text } };
     case 'dingtalk':
-      return { msgtype: 'markdown', markdown: { title: 'Clab 审批请求', text } };
+      return { msgtype: 'markdown', markdown: { title: event === 'permission_request' ? 'Clab 审批请求' : 'Clab 任务更新', text } };
     case 'generic':
     default:
-      return { event: 'permission_request', text };
+      return { event, text };
   }
+}
+
+export function notifyWorkflowResult(sessionId: string, title: string, status: string, taskId?: string): void {
+  const config = loadNotifyConfig();
+  if (!config.workflowNotifications || !config.url) return;
+  const origin = config.workflowBaseUrl?.replace(/\/+$/, '');
+  const link = taskId ? projectTaskConnectUrl(taskId) : origin ? `${origin}/remote/chat/${encodeURIComponent(sessionId)}` : '';
+  const action = taskId ? '回到原任务' : '继续原会话';
+  const text = [`【Clab】${title.slice(0, 150)} · ${status}`, link ? `${action}：${link}` : '打开 Clab 查看结果'].join('\n');
+  void postJson(config.url, wrapForKind(config.kind, text, 'workflow_result'));
 }
 
 /** 外发一条审批请求。config 未启用 / 无 url = 静默跳过 */

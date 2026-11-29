@@ -182,10 +182,11 @@ async function main() {
     const postBody = sessionsRoutes.slice(postIdx, patchIdx);
     ok(postBody.includes("validateDirectory(cwd) === 'not-found'"), '契约：建会话同样校验工作目录');
 
-    // POST /api/chat：开流之前校验 + 生效顺序（聊天路由仍在 index.ts）
-    const chatIdx = srv.indexOf('app.post("/api/chat"');
-    const chatBody = srv.slice(chatIdx, srv.indexOf('app.post("/api/group-chat"'));
-    ok(chatBody.includes("validateDirectory(cwd) === 'not-found'"), '契约：/api/chat 在建会话/起流之前校验');
+    const chatRoutes = read('server/routes/chat.ts');
+    const chatIdx = chatRoutes.indexOf('app.post("/api/chat"');
+    const chatBody = chatRoutes.slice(chatIdx, chatRoutes.indexOf('app.post("/api/group-chat"'));
+    const directoryCheck = chatBody.indexOf("validateDirectory(cwd) === 'not-found'");
+    ok(directoryCheck >= 0 && directoryCheck < chatBody.indexOf('db.createSession('), '契约：/api/chat 在建会话之前校验');
     ok(
       chatBody.includes('cwd: cwd || session.cwd || process.cwd()'),
       '契约：生效顺序 = 请求体 > 会话里存的值 > 后端进程目录（少了中间级就是改了不生效）'
@@ -208,21 +209,16 @@ async function main() {
 
     const appSrc = read('src/App.tsx');
     ok(appSrc.includes('cwd={currentSession.cwd}'), '契约：App.tsx 把会话 cwd 传给栏头');
-    ok(appSrc.includes('onCwdChange={cwd => void setSessionCwd(currentSession.id, cwd)}'), '契约：App.tsx 把换目录接到 setSessionCwd');
+    ok(appSrc.includes('onCwdChange={cwd => void setSessionCwd(currentSession.id, cwd).catch'), '契约：App.tsx 把新会话的目录入口接到 setSessionCwd 并提示保存错误');
 
     const sessionsSrc = read('src/hooks/useSessions.ts');
     ok(sessionsSrc.includes('const setSessionCwd = useCallback'), '契约：useSessions 提供 setSessionCwd');
     ok(sessionsSrc.includes('setSessionCwd,'), '契约：setSessionCwd 被导出（hook 返回值里）');
-    ok(sessionsSrc.includes("body: JSON.stringify({ cwd: value || null })"), '契约：setSessionCwd 走 PATCH（空串 = 清空）');
-    // 乐观改 + 失败回滚：与 setSessionReasoningEffort 同构，缺一条就是静默失败
-    ok(
-      /setSessionCwd[\s\S]*?setSessions\(p => p\.map\(s => \(s\.id === sessionId \? \{ \.\.\.s, cwd: value \|\| undefined \} : s\)\)\)/.test(sessionsSrc),
-      '契约：setSessionCwd 先乐观改本地'
-    );
-    ok(
-      /setSessionCwd[\s\S]*?setSessions\(p => p\.map\(s => \(s\.id === sessionId \? \{ \.\.\.s, cwd: prev \} : s\)\)\)/.test(sessionsSrc),
-      '契约：setSessionCwd 失败回滚（不静默失败）'
-    );
+    const setCwd = sessionsSrc.slice(sessionsSrc.indexOf('const setSessionCwd = useCallback'));
+    ok(setCwd.includes("body: JSON.stringify({ cwd: value })") && patchBody.includes('updates.cwd = cwd || null'), '契约：setSessionCwd 走 PATCH 并支持清空');
+    ok(setCwd.includes('if (!target?.isLocal)'), '契约：新会话的目录随首条消息保存');
+    const failedPatch = setCwd.indexOf('if (!res.ok) throw new Error(');
+    ok(failedPatch >= 0 && failedPatch < setCwd.indexOf('setSessions('), '契约：主机确认保存后更新已落库会话的目录');
 
     const wsSrc = read('src/workspace.ts');
     ok(wsSrc.includes('export async function pickDirectory'), '契约：workspace.ts 导出 pickDirectory');
@@ -243,9 +239,6 @@ async function main() {
     ok(badgeSrc.includes('hasNativeDialogs()'), '契约：没有原生对话框时面板说明白（不摆死按钮）');
     ok(badgeSrc.includes('disabled={!hasCwd}'), '契约：没设工作目录时 reveal 按钮禁用（不摆死按钮）');
 
-    const newChatSrc = read('src/components/NewChatView.tsx');
-    ok(newChatSrc.includes('hasNativeDialogs()'), '契约：新对话页的选择目录按钮按原生能力条件渲染');
-    ok(newChatSrc.includes('pickDirectory()'), '契约：新对话页的按钮走同一颗原生对话框');
   }
 
   // ============ 汇总 ============

@@ -48,7 +48,9 @@ import { listProviderModels, testProvider } from '../agents/providerTest.js';
 import { probeAccount } from '../agents/accountProbe.js';
 import { probeCapabilities } from '../agents/capability-probe.js';
 import { getVerdicts, mergeOfficialExtras, probeModels, readOfficialModels } from '../agents/modelAvailability.js';
+import { qoderModelSettings } from '../agents/qoder-models.js';
 import { readAgentConfigModels } from '../agents/agentConfigModels.js';
+import { boundProvider } from '../shared-providers.js';
 import { reconcileWorkbuddyResumeTokens } from '../agents/wbRootEpoch.js';
 import { loginFlowStatus, startLoginFlow } from '../agents/loginFlow.js';
 import { verifyCredential } from '../credential-verify.js';
@@ -436,6 +438,14 @@ function agentModelsProvenance(source: string, note: string): Provenance {
 app.get("/api/agents/:agentId/models", async (req, res) => {
   try {
     const agentId = req.params.agentId;
+    const shared = boundProvider(agentId);
+    if (shared) {
+      const note = '在设置 → 登录配置 → 共享模型配置中更改模型。';
+      return res.json({ models: [{ modelId: shared.model, name: shared.model, providerName: shared.name }],
+        configured: [], defaultModel: shared.model, selectable: false, source: 'agent-config', note,
+        provenance: agentModelsProvenance('共享配置 · ' + shared.name, note) });
+    }
+    const definition = findDef(agentId);
     /**
      * A210：本机 CLI 配置里发现的自定义模型，以**平级字段**下发。
      *
@@ -465,7 +475,7 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     const configured = [
       ...baseConfigured,
       ...userRoutes.filter(route => !configuredIds.has(route.id)),
-    ];
+    ].filter(model => agentId !== 'qoder' || qoderModelSettings(model.id).enabled);
     const models = await registry.modelsFor(agentId);
     // 一并给出该 Agent 自己的默认模型：列表按 provider 分组后，第一条
     // 不再等于「默认模型」（opencode 的默认是 zai/glm-4.7，而列表第一条
@@ -474,7 +484,7 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     // 两级来源：定义表里写死的（opencode）优先，其次是 CLI **自己声明的**
     // （codex 的 `~/.codex/config.toml`）。都没有就不给，前端退化成列表第一条。
     const defaultModel =
-      findDef(agentId)?.defaultModel ?? (await getDefaultModelForAgent(agentId));
+      definition?.defaultModel ?? (await getDefaultModelForAgent(agentId));
 
     // 目录为空时，再问一次「这个 Agent 自己的配置里写了什么」。
     //
@@ -525,6 +535,10 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       }
     }
 
+    if (agentId === 'qoder') {
+      list = list.map(model => ({ ...model, ...qoderModelSettings(model.modelId) }));
+    }
+
     /* P3：合并完仍然没有清单，但它真的接受 `--model` → 退回手动输入。
        判据仍来自 buildArgs 自己（agentAcceptsModel），不是一张手写表。 */
     if (list.length === 0 && agentAcceptsModel(agentId)) {
@@ -552,7 +566,12 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       unverified,
       provenance:
         list.length > 0
-          ? (getCatalogSummary().provenance ??
+          ? (definition?.http && definition.models?.length
+              ? agentModelsProvenance(
+                  definition.descriptor.install?.url ?? "Clab 模型配置",
+                  "预设模型，账号可用范围由服务方决定"
+                )
+              : getCatalogSummary().provenance ??
               agentModelsProvenance("模型目录尚未加载", "先去「设置 → 模型清单」刷新一次"))
           : agentModelsProvenance(
               "本机没有可用的模型清单",
@@ -767,7 +786,8 @@ app.post("/api/agents/:agentId/models/probe", async (req, res) => {
         .map(m => m.modelId)
         .filter(id => {
           const rec = verdicts[id];
-          return !rec || rec.verdict === "unknown";
+          return (!rec || rec.verdict === "unknown") &&
+            (agentId !== 'qoder' || qoderModelSettings(id).enabled);
         })
         .slice(0, 8);
     }
@@ -776,6 +796,9 @@ app.post("/api/agents/:agentId/models/probe", async (req, res) => {
     }
     if (ids.length > 8) {
       return res.status(400).json({ error: "一次最多标定 8 个模型（每条最长 60s）" });
+    }
+    if (agentId === 'qoder' && ids.some(id => !qoderModelSettings(id).enabled)) {
+      return res.status(400).json({ error: '请先在「管理模型」中开启要验证的 Qoder 模型。' });
     }
 
     const results = await probeModels(agentId, ids);
@@ -796,6 +819,9 @@ app.post("/api/agents/:agentId/capabilities/probe", async (req, res) => {
     const body = (req.body ?? {}) as { model?: unknown; force?: unknown };
     const model =
       typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+    if (agentId === 'qoder' && !qoderModelSettings(model ?? 'Auto').enabled) {
+      return res.status(400).json({ error: '请先在「管理模型」中开启要验证的 Qoder 模型。' });
+    }
     const outcome = await probeCapabilities(agentId, model, { force: body.force === true });
     if (!outcome.ok) {
       return res.status(400).json({ error: outcome.error, key: outcome.key, argv: outcome.argv });

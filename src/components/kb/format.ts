@@ -1,4 +1,18 @@
-import type { KbScope } from './types';
+import type { KbScope, NativeKbSource } from './types';
+
+// Historical replies may carry their original group names.
+export const NATIVE_SOURCE_LABEL: Record<NativeKbSource | 'onefind' | 'scansci', string> = {
+  materials: '本机资料',
+  papers: '论文库',
+  onefind: '本机资料',
+  scansci: '论文库',
+};
+
+export const BINDING_KIND_LABEL: Record<string, string> = {
+  papers: '论文原文', zotero: 'Zotero', folder: '文档目录', obsidian: 'Obsidian 笔记库',
+  notion: 'Notion', endnote: 'EndNote', mendeley: 'Mendeley', citavi: 'Citavi',
+  'paper-archive': '已有论文证据库',
+};
 
 export const KB_SCOPE_ORDER: KbScope[] = ['session', 'workspace', 'project', 'all'];
 

@@ -15,7 +15,7 @@
 | `claude.svg` | Claude Code | Anthropic |
 | `hermes.svg` | Hermes | Nous Research |
 | `cursor.svg` | Cursor | Cursor |
-| `qoder.svg` | Qoder | Alibaba |
+| `qoder.png` | Qoder | Alibaba |
 | `doubao.svg` | 豆包 | ByteDance |
 | `zcode.svg` | ZCode | 智谱 (Z.AI) |
 | `kimicode.svg` | Kimi | Moonshot |
@@ -23,9 +23,15 @@
 | `antigravity.png` | Antigravity CLI | Google |
 | `trae.svg` | Trae | ByteDance |
 
+`src/assets/brand-logos/` 下的模型服务和 Agent 品牌图标来自厂商官网或官方仓库。每个图标的来源见 [图标来源清单](./src/assets/brand-logos/sources.json)。
+
 所有产品名称、标识与商标归各自所有者。本项目与上述公司**均无隶属、合作或背书关系**。
 
 如果你是某项商标的权利人，认为这里的用法不当，请开一个 issue 或通过 [SECURITY.md](./SECURITY.md) 里的渠道联系，我们会调整或移除对应素材。
+
+## 扩展图标
+
+`src/assets/extension-logos/scansci-pdf.webp` 来自 [ScanSci PDF](https://github.com/Rimagination/scansci-pdf) 自带的品牌素材，用于标识对应的 MCP 服务。权利归原作者，图标不适用本仓库的 MIT 许可。
 
 ## 项目自身标识
 

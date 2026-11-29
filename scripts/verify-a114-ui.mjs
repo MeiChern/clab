@@ -328,21 +328,15 @@ try {
     if (!btn || !panel) return null;
     const b = btn.getBoundingClientRect();
     const p = panel.getBoundingClientRect();
-    // 按钮自身有 translate(9px,-8px)，getBoundingClientRect 拿到的是**变换后**
-    // 的位置，所以这里量的就是用户眼里看到的那一处
     return { fromTop: Math.round(b.top - p.top), fromRight: Math.round(p.right - b.right) };
   });
   if (!m) {
     failures.push('拿不到设置弹窗或关闭按钮');
     console.log('  ❌ 拿不到设置弹窗或关闭按钮');
   } else {
-    // 目标 (12, 16)：弹窗圆角 16px，收进这个位置才落在弧线的顺势处。
-    // 原来是 (22, 25) —— 与标题行对齐，结果是悬在标题旁边、离圆角还有一段。
-    // A116 把设置页标题栏从 88px 压到 60px 之后，关闭键的 translate 从
-    // (9px,-8px) 改成 (9px,0)，实测落点由 14 变成 12（A116 只看了截图和
-    // 自己的探针，没跑本脚本，这条期望就一直停在 14）。
-    const topOk = m.fromTop === 12;
-    const rightOk = m.fromRight === 16;
+    // 顶部操作栏内距 12 / 16px，弹窗边框另占 1px。
+    const topOk = Math.abs(m.fromTop - 12) <= 1;
+    const rightOk = Math.abs(m.fromRight - 16) <= 1;
     if (!topOk || !rightOk) failures.push(`关闭按钮位置不对：距顶 ${m.fromTop}px、距右 ${m.fromRight}px（期望 12 / 16）`);
     console.log(topOk && rightOk
       ? `  ✓ 关闭按钮收进弹窗圆角  [距顶 ${m.fromTop}px / 距右 ${m.fromRight}px]`
@@ -353,10 +347,8 @@ try {
   console.log('  ⚠️ 关闭按钮用例异常：' + String(e).slice(0, 160));
 }
 
-// ── G2. 通讯录「+」→ 设置页厂商编辑器（A129 合并入口）─────────────────
+// ── G2. 在设置里添加模型厂商 ─────────────────
 try {
-  // 通讯录是**左侧导航的一项**（NavRail 的 'contacts'），不是路由 ——
-  // 直接 goto('/contacts') 只会落到默认的「聊天」栏。
   await page.goto(base + '/', { waitUntil: 'networkidle' });
   await page.waitForTimeout(1500);
   await page.locator('button[aria-label="通讯录"]').click();
@@ -365,19 +357,11 @@ try {
   await page.locator('button[aria-label="添加"]').click();
   await page.waitForTimeout(250);
   const menuItem = page.locator('[data-contacts-add-provider]');
-  const hasItem = (await menuItem.count()) === 1;
-  if (!hasItem) failures.push('「+」菜单里没有「添加模型厂商」项');
-  console.log(hasItem ? '  ✓ 「+」菜单有「添加模型厂商」项' : '  ❌ 「+」菜单缺「添加模型厂商」项');
+  const hasItem = (await menuItem.count()) > 0;
+  if (hasItem) failures.push('通讯录「+」菜单仍提供模型厂商入口');
+  console.log(hasItem ? '  ❌ 通讯录里仍有模型厂商入口' : '  ✓ 通讯录添加菜单只提供 Agent 操作');
 
-  await menuItem.click();
-  await page.waitForTimeout(1200);
-  const inLogin =
-    page.url().includes('/settings') &&
-    page.url().includes('section=login') &&
-    page.url().includes('provider=add');
-  if (!inLogin) failures.push(`点菜单项后没落到设置页登录配置：${page.url()}`);
-  console.log(inLogin ? '  ✓ 跳到设置页登录配置（带 provider=add）' : `  ❌ 跳转错误 [${page.url()}]`);
-
+  await page.goto(base + '/settings?section=login', { waitUntil: 'networkidle' });
   const section = page.locator('[data-provider-section]');
   // 登录配置有好几段，厂商编辑器在下面：滚到它再断言可见
   await section.scrollIntoViewIfNeeded().catch(() => {});
@@ -390,12 +374,12 @@ try {
   if (!rowOk) failures.push('已保存的厂商没列出来');
   console.log(rowOk ? '  ✓ 已保存厂商在列表里' : '  ❌ 已保存厂商没显示');
 
-  // 从通讯录过来时表单应已自动展开，不该让用户再找一次「添加厂商」
+  await section.locator('[data-provider-add]').click();
   const editor = page.locator('[data-provider-editor]');
   await page.waitForTimeout(400);
   const opened = (await editor.count()) === 1;
-  if (!opened) failures.push('从通讯录进来后厂商表单没自动打开');
-  console.log(opened ? '  ✓ 厂商表单自动打开' : '  ❌ 表单没自动打开');
+  if (!opened) failures.push('设置里的添加模型厂商按钮未打开表单');
+  console.log(opened ? '  ✓ 在设置里打开厂商表单' : '  ❌ 表单未打开');
 
   if (opened) {
     const fieldCount = await page.locator('[data-provider-field]').count();

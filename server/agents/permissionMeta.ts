@@ -27,6 +27,8 @@
  * 一条待授权最多活 5 分钟（SDK/CLI 的超时兜底），512 条远超任何真实并发。
  */
 
+import type { PermissionOption } from '../../shared/permissions.js';
+
 export interface PendingPermissionMeta {
   requestId: string;
   agentId: string;
@@ -44,6 +46,8 @@ export interface PendingPermissionMeta {
    * 这里只是搬运。
    */
   inputSummary?: string;
+  options?: readonly PermissionOption[];
+  expiresAt?: number;
 }
 
 const MAX_ENTRIES = 512;
@@ -97,6 +101,10 @@ export function takePendingPermissionMeta(requestId: string): PendingPermissionM
 export function peekPendingPermissionMeta(requestId: string): PendingPermissionMeta | undefined {
   const key = requestId?.trim();
   return key ? pending.get(key) : undefined;
+}
+
+export function listPendingPermissionMeta(now = Date.now()): PendingPermissionMeta[] {
+  return [...pending.values()].filter(meta => now < (meta.expiresAt ?? meta.at + 5 * 60_000));
 }
 
 /** 测试钩子（照 registry / permissionStore 的先例） */

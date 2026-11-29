@@ -14,20 +14,25 @@ Clab — 随安装包分发的第三方组件许可清单
 改为首次使用时从 npm 镜像按需下载；它们的「来源」字段如实标注，
 仍列出是因为清单宁多勿少（多列不违规，漏列才丢署名）。
 
-不在此列的：vite / tailwindcss / electron-builder / tsx / playwright-core 等
+不在此列的：vite / tailwindcss / electron-builder / tsx 等
 纯构建与测试工具 —— 它们只在开发机上运行，产物里没有它们的代码。
 
 另有一类容易漏的：某个包里自带一整套独立组件（有自己的 package.json 与
 许可字段），打包时跟着父包一起进安装包。它们列在各自父包的「内嵌子包」下，
 许可与署名按**它自己的**声明算，不能只记父包。
 
-组件数：274　许可分布：MIT × 231 · BSD-2-Clause × 12 · Apache-2.0 × 11 · ISC × 9 · BSD-3-Clause × 6 · SEE LICENSE IN README.md × 1 · SEE LICENSE IN LICENSE.md × 1 · (MPL-2.0 OR Apache-2.0) × 1 · Unlicense × 1 · 0BSD × 1
+组件数：336　许可分布：MIT × 278 · Apache-2.0 × 15 · BSD-3-Clause × 12 · BSD-2-Clause × 12 · ISC × 11 · 0BSD × 3 · SEE LICENSE IN README.md × 1 · SEE LICENSE IN LICENSE.md × 1 · (MPL-2.0 OR Apache-2.0) × 1 · Unlicense × 1 · MPL-2.0 × 1
 
 许可全文：各组件在自己的 npm 包里随附 LICENSE 文件，npm 公开源可下载。
 本项目不修改这些组件的源码（`patches/node-pty+1.1.0.patch` 仅调整本地构建参数，
 不改变其许可条款）。
 
 ──────────────────────────────────────────────────────────────────────────────
+
+@a2a-js/sdk 1.3.0
+  许可：Apache-2.0
+  版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
+  来源：后端依赖（原样进 app.asar）
 
 @agentclientprotocol/sdk 1.9.0
   许可：Apache-2.0
@@ -169,6 +174,11 @@ Clab — 随安装包分发的第三方组件许可清单
   版权：Copyright (c) 2024 Anthropic, PBC
   来源：后端依赖（原样进 app.asar）
 
+@noble/hashes 1.8.0
+  许可：MIT
+  版权：Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+  来源：后端依赖（原样进 app.asar）
+
 @openai/codex 0.166.0
   许可：Apache-2.0
   版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
@@ -187,6 +197,66 @@ Clab — 随安装包分发的第三方组件许可清单
 @opentelemetry/api 1.10.0
   许可：Apache-2.0
   版权：（该包未随附独立版权行；包元数据 author：OpenTelemetry Authors）
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-cms 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-csr 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-ecc 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-pfx 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-pkcs8 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-pkcs9 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-rsa 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-schema 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-x509 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/asn1-x509-attr 2.11.1
+  许可：MIT
+  版权：Copyright (c) 2020
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/utils 2.0.3
+  许可：MIT
+  版权：Copyright (c) 2017-2026 Peculiar Ventures, LLC
+  来源：后端依赖（原样进 app.asar）
+
+@peculiar/x509 1.14.3
+  许可：MIT
+  版权：Copyright (c) Peculiar Ventures. All rights reserved.
   来源：后端依赖（原样进 app.asar）
 
 @popperjs/core 2.11.8
@@ -242,6 +312,21 @@ Clab — 随安装包分发的第三方组件许可清单
   版权：Copyright (c) 2020 Nathan Rajlich
   来源：前端打包（Vite 内联进 dist）
 
+@types/node 22.20.5
+  许可：MIT
+  版权：Copyright (c) Microsoft Corporation.
+  来源：后端依赖（原样进 app.asar）
+
+@types/web-push 3.6.4
+  许可：MIT
+  版权：Copyright (c) Microsoft Corporation.
+  来源：后端依赖（原样进 app.asar）
+
+@xmldom/xmldom 0.8.15
+  许可：MIT
+  版权：Copyright 2019 - present Christopher J. Brody and other contributors, as listed in: https://github.com/xmldom/
+  来源：后端依赖（原样进 app.asar）
+
 @xterm/addon-fit 0.11.0
   许可：MIT
   版权：Copyright (c) 2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
@@ -292,6 +377,11 @@ agent-base 6.0.2
   版权：（该包未随附独立版权行；包元数据 author：Nathan Rajlich <nathan@tootallnate.net> (http://n8.io/)）
   来源：前端打包（Vite 内联进 dist）
 
+agent-base 9.0.0
+  许可：MIT
+  版权：Copyright (c) 2013 Nathan Rajlich <nathan@tootallnate.net>
+  来源：后端依赖（原样进 app.asar）
+
 ajv 8.20.0
   许可：MIT
   版权：Copyright (c) 2015-2021 Evgeny Poberezkin
@@ -307,10 +397,30 @@ array-flatten 1.1.1
   版权：Copyright (c) 2014 Blake Embrey (hello@blakeembrey.com)
   来源：后端依赖（原样进 app.asar）
 
+asn1.js 5.4.1
+  许可：MIT
+  版权：Copyright (c) 2017 Fedor Indutny
+  来源：后端依赖（原样进 app.asar）
+
+asn1js 3.0.10
+  许可：BSD-3-Clause
+  版权：Copyright (c) 2014, GMO GlobalSign
+  来源：后端依赖（原样进 app.asar）
+
 asynckit 0.4.0
   许可：MIT
   版权：Copyright (c) 2016 Alex Indigo
   来源：前端打包（Vite 内联进 dist）
+
+bluebird 3.7.2
+  许可：MIT
+  版权：Copyright (c) 2013-2018 Petka Antonov
+  来源：后端依赖（原样进 app.asar）
+
+bn.js 4.12.5
+  许可：MIT
+  版权：Copyright Fedor Indutny, 2015.
+  来源：后端依赖（原样进 app.asar）
 
 body-parser 1.20.8
   许可：MIT
@@ -327,9 +437,19 @@ browser-process-hrtime 1.0.0
   版权：Copyright 2014 kumavis
   来源：前端打包（Vite 内联进 dist）
 
+buffer-equal-constant-time 1.0.1
+  许可：BSD-3-Clause
+  版权：Copyright (c) 2013, GoInstant Inc., a salesforce.com company
+  来源：后端依赖（原样进 app.asar）
+
 bytes 3.1.2
   许可：MIT
   版权：Copyright (c) 2012-2014 TJ Holowaychuk <tj@vision-media.ca>
+  来源：后端依赖（原样进 app.asar）
+
+bytestreamjs 2.0.1
+  许可：BSD-3-Clause
+  版权：Copyright (c) 2016-2022, Peculiar Ventures
   来源：后端依赖（原样进 app.asar）
 
 call-bind-apply-helpers 1.0.2
@@ -360,6 +480,11 @@ clsx 2.1.1
 combined-stream 1.0.8
   许可：MIT
   版权：Copyright (c) 2011 Debuggable Limited <felix@debuggable.com>
+  来源：前端打包（Vite 内联进 dist）
+
+commander 8.3.0
+  许可：MIT
+  版权：Copyright (c) 2011 TJ Holowaychuk <tj@vision-media.ca>
   来源：前端打包（Vite 内联进 dist）
 
 construct-style-sheets-polyfill 3.0.1
@@ -405,6 +530,11 @@ cookie-signature 1.0.7
 cookie-signature 1.2.2
   许可：MIT
   版权：Copyright (c) 2012–2024 LearnBoost <tj@learnboost.com> and other contributors;
+  来源：后端依赖（原样进 app.asar）
+
+core-util-is 1.0.3
+  许可：MIT
+  版权：Copyright Node.js contributors. All rights reserved.
   来源：后端依赖（原样进 app.asar）
 
 cors 2.8.6
@@ -487,6 +617,11 @@ destroy 1.2.0
   版权：Copyright (c) 2014 Jonathan Ong me@jongleberry.com
   来源：后端依赖（原样进 app.asar）
 
+diff 9.0.0
+  许可：BSD-3-Clause
+  版权：Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com>
+  来源：后端依赖（原样进 app.asar）
+
 dom-helpers 5.2.1
   许可：MIT
   版权：Copyright (c) 2015 Jason Quense
@@ -495,12 +630,12 @@ dom-helpers 5.2.1
 dom-serializer 2.0.0
   许可：MIT
   版权：Copyright (c) 2014 The cheeriojs contributors
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
 
 domelementtype 2.3.0
   许可：BSD-2-Clause
   版权：Copyright (c) Felix Böhm
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
 
 domexception 4.0.0
   许可：MIT
@@ -510,7 +645,7 @@ domexception 4.0.0
 domhandler 5.0.3
   许可：BSD-2-Clause
   版权：Copyright (c) Felix Böhm
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
 
 dompurify 3.4.17
   许可：(MPL-2.0 OR Apache-2.0)
@@ -520,11 +655,21 @@ dompurify 3.4.17
 domutils 3.2.2
   许可：BSD-2-Clause
   版权：Copyright (c) Felix Böhm
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
 
 dunder-proto 1.0.1
   许可：MIT
   版权：Copyright (c) 2024 ECMAScript Shims
+  来源：后端依赖（原样进 app.asar）
+
+duplexer2 0.1.4
+  许可：BSD-3-Clause
+  版权：Copyright (c) 2013, Deoxxa Development
+  来源：后端依赖（原样进 app.asar）
+
+ecdsa-sig-formatter 1.0.11
+  许可：Apache-2.0
+  版权：（该包未随附独立版权行；包元数据 author：D2L Corporation）
   来源：后端依赖（原样进 app.asar）
 
 ee-first 1.1.1
@@ -545,12 +690,12 @@ encodeurl 2.0.0
 entities 4.5.0
   许可：BSD-2-Clause
   版权：Copyright (c) Felix Böhm
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
 
 entities 7.0.1
   许可：BSD-2-Clause
   版权：Copyright (c) Felix Böhm
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
 
 es-define-property 1.0.1
   许可：MIT
@@ -672,6 +817,11 @@ fresh 2.0.0
   版权：Copyright (c) 2012 TJ Holowaychuk <tj@vision-media.ca>
   来源：后端依赖（原样进 app.asar）
 
+fs-extra 11.3.1
+  许可：MIT
+  版权：Copyright (c) 2011-2024 JP Richardson
+  来源：后端依赖（原样进 app.asar）
+
 function-bind 1.1.2
   许可：MIT
   版权：Copyright (c) 2013 Raynos.
@@ -690,6 +840,11 @@ get-proto 1.0.1
 gopd 1.2.0
   许可：MIT
   版权：Copyright (c) 2022 Jordan Harband
+  来源：后端依赖（原样进 app.asar）
+
+graceful-fs 4.2.11
+  许可：ISC
+  版权：Copyright (c) 2011-2022 Isaac Z. Schlueter, Ben Noordhuis, and Contributors
   来源：后端依赖（原样进 app.asar）
 
 has-symbols 1.1.0
@@ -725,7 +880,12 @@ html-encoding-sniffer 3.0.0
 htmlparser2 10.1.0
   许可：MIT
   版权：Copyright 2010, 2011, Chris Winberry <chris@winberry.net>. All rights reserved.
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
+
+http_ece 1.2.1
+  许可：MIT
+  版权：（该包未随附独立版权行；包元数据 author：Martin Thomson）
+  来源：后端依赖（原样进 app.asar）
 
 http-errors 2.0.1
   许可：MIT
@@ -741,6 +901,11 @@ https-proxy-agent 5.0.1
   许可：MIT
   版权：（该包未随附独立版权行；包元数据 author：Nathan Rajlich <nathan@tootallnate.net> (http://n8.io/)）
   来源：前端打包（Vite 内联进 dist）
+
+https-proxy-agent 9.1.0
+  许可：MIT
+  版权：Copyright (c) 2013 Nathan Rajlich <nathan@tootallnate.net>
+  来源：后端依赖（原样进 app.asar）
 
 iconv-lite 0.4.24
   许可：MIT
@@ -787,6 +952,11 @@ is-promise 4.0.0
   版权：Copyright (c) 2014 Forbes Lindesay
   来源：后端依赖（原样进 app.asar）
 
+isarray 1.0.0
+  许可：MIT
+  版权：（该包未随附独立版权行；包元数据 author：Julian Gruber）
+  来源：后端依赖（原样进 app.asar）
+
 isexe 2.0.0
   许可：ISC
   版权：Copyright (c) Isaac Z. Schlueter and Contributors
@@ -822,6 +992,26 @@ json-schema-typed 8.0.2
   版权：（该包未随附独立版权行；包元数据 author：Remy Rylan）
   来源：后端依赖（原样进 app.asar）
 
+jsonfile 6.2.1
+  许可：MIT
+  版权：Copyright (c) 2012-2015, JP Richardson <jprichardson@gmail.com>
+  来源：后端依赖（原样进 app.asar）
+
+jwa 2.0.1
+  许可：MIT
+  版权：Copyright (c) 2013 Brian J. Brennan
+  来源：后端依赖（原样进 app.asar）
+
+jws 4.0.1
+  许可：MIT
+  版权：Copyright (c) 2013 Brian J. Brennan
+  来源：后端依赖（原样进 app.asar）
+
+katex 0.16.47
+  许可：MIT
+  版权：Copyright (c) 2013-2020 Khan Academy and other contributors
+  来源：前端打包（Vite 内联进 dist）
+
 lodash-es 4.18.1
   许可：MIT
   版权：Copyright OpenJS Foundation and other contributors <https://openjsf.org/>
@@ -835,6 +1025,11 @@ loose-envify 1.4.0
 lucide-react 0.563.0
   许可：ISC
   版权：Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2026 as part of Feather (MIT). All other copy
+  来源：前端打包（Vite 内联进 dist）
+
+marked 16.4.2
+  许可：MIT
+  版权：（该包未随附独立版权行；包元数据 author：Christopher Jeffrey）
   来源：前端打包（Vite 内联进 dist）
 
 math-intrinsics 1.1.0
@@ -892,6 +1087,11 @@ mime-types 3.0.2
   版权：Copyright (c) 2014 Jonathan Ong <me@jongleberry.com>
   来源：后端依赖（原样进 app.asar）
 
+minimalistic-assert 1.0.1
+  许可：ISC
+  版权：Copyright 2015 Calvin Metcalf
+  来源：后端依赖（原样进 app.asar）
+
 mitt 3.0.1
   许可：MIT
   版权：Copyright (c) 2021 Jason Miller
@@ -920,6 +1120,11 @@ negotiator 1.1.0
 node-addon-api 7.1.1
   许可：MIT
   版权：Copyright (c) 2017 [Node.js API collaborators](https://github.com/nodejs/node-addon-api#collaborators)
+  来源：后端依赖（原样进 app.asar）
+
+node-int64 0.4.0
+  许可：MIT
+  版权：Copyright (c) 2014 Robert Kieffer
   来源：后端依赖（原样进 app.asar）
 
 node-pty 1.1.0
@@ -997,6 +1202,21 @@ pkce-challenge 5.0.1
   版权：Copyright (c) 2019
   来源：后端依赖（原样进 app.asar）
 
+pkijs 3.4.1
+  许可：BSD-3-Clause
+  版权：Copyright (c) 2014, GlobalSign
+  来源：后端依赖（原样进 app.asar）
+
+playwright-core 1.64.1
+  许可：Apache-2.0
+  版权：Copyright (c) Microsoft Corporation
+  来源：后端依赖（原样进 app.asar）
+
+process-nextick-args 2.0.1
+  许可：MIT
+  版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
+  来源：后端依赖（原样进 app.asar）
+
 prop-types 15.8.1
   许可：MIT
   版权：Copyright (c) 2013-present, Facebook, Inc.
@@ -1005,6 +1225,11 @@ prop-types 15.8.1
 proxy-addr 2.0.8
   许可：MIT
   版权：Copyright (c) 2014-2016 Douglas Christopher Wilson
+  来源：后端依赖（原样进 app.asar）
+
+proxy-agent-negotiate 1.1.0
+  许可：MIT
+  版权：（该包未随附独立版权行；包元数据 author：Nathan Rajlich <nathan@tootallnate.net> (http://n8.io/)）
   来源：后端依赖（原样进 app.asar）
 
 psl 1.15.0
@@ -1016,6 +1241,16 @@ punycode 2.3.1
   许可：MIT
   版权：（该包未随附独立版权行；包元数据 author：Mathias Bynens）
   来源：前端打包（Vite 内联进 dist）
+
+pvtsutils 1.3.6
+  许可：MIT
+  版权：Copyright (c) 2017-2024 Peculiar Ventures, LLC
+  来源：后端依赖（原样进 app.asar）
+
+pvutils 1.2.0
+  许可：MIT
+  版权：Copyright (c) 2016-2019, Peculiar Ventures
+  来源：后端依赖（原样进 app.asar）
 
 qs 6.16.1
   许可：BSD-3-Clause
@@ -1092,6 +1327,16 @@ reactive-signal 2.0.1
   版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
   来源：前端打包（Vite 内联进 dist）
 
+readable-stream 2.3.8
+  许可：MIT
+  版权：Copyright Node.js contributors. All rights reserved.
+  来源：后端依赖（原样进 app.asar）
+
+reflect-metadata 0.2.2
+  许可：Apache-2.0
+  版权：（该包未随附独立版权行；包元数据 author：Ron Buckton）
+  来源：后端依赖（原样进 app.asar）
+
 regenerator-runtime 0.14.1
   许可：MIT
   版权：Copyright (c) 2014-present, Facebook, Inc.
@@ -1110,6 +1355,11 @@ requires-port 1.0.0
 router 2.2.0
   许可：MIT
   版权：Copyright (c) 2013 Roman Shtylman
+  来源：后端依赖（原样进 app.asar）
+
+safe-buffer 5.1.2
+  许可：MIT
+  版权：Copyright (c) Feross Aboukhadijeh
   来源：后端依赖（原样进 app.asar）
 
 safe-buffer 5.2.1
@@ -1131,6 +1381,11 @@ scheduler 0.23.2
   许可：MIT
   版权：Copyright (c) Facebook, Inc. and its affiliates.
   来源：前端打包（Vite 内联进 dist）
+
+selfsigned 5.5.0
+  许可：MIT
+  版权：Copyright (c) 2013 José F. Romaniello
+  来源：后端依赖（原样进 app.asar）
 
 send 0.19.2
   许可：MIT
@@ -1207,6 +1462,11 @@ statuses 2.0.2
   版权：Copyright (c) 2014 Jonathan Ong <me@jongleberry.com>
   来源：后端依赖（原样进 app.asar）
 
+string_decoder 1.1.1
+  许可：MIT
+  版权：Copyright Node.js contributors. All rights reserved.
+  来源：后端依赖（原样进 app.asar）
+
 style-mod 4.1.4
   许可：MIT
   版权：Copyright (C) 2018 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
@@ -1257,10 +1517,25 @@ ts-algebra 2.0.0
   版权：Copyright (c) 2020 Thomas Aribart
   来源：后端依赖（原样进 app.asar）
 
+tslib 1.14.1
+  许可：0BSD
+  版权：Copyright (c) Microsoft Corporation.
+  来源：后端依赖（原样进 app.asar）
+
 tslib 2.3.1
   许可：0BSD
   版权：Copyright (c) Microsoft Corporation.
   来源：前端打包（Vite 内联进 dist）
+
+tslib 2.8.1
+  许可：0BSD
+  版权：Copyright (c) Microsoft Corporation.
+  来源：后端依赖（原样进 app.asar）
+
+tsyringe 4.10.0
+  许可：MIT
+  版权：Copyright (c) Microsoft Corporation. All rights reserved.
+  来源：后端依赖（原样进 app.asar）
 
 type-is 1.6.18
   许可：MIT
@@ -1277,20 +1552,50 @@ typescript 5.9.3
   版权：（该包未随附独立版权行；包元数据 author：Microsoft Corp.）
   来源：后端依赖（原样进 app.asar）
 
+undici-types 6.21.0
+  许可：MIT
+  版权：Copyright (c) Matteo Collina and Undici contributors
+  来源：后端依赖（原样进 app.asar）
+
 universalify 0.2.0
   许可：MIT
   版权：Copyright (c) 2017, Ryan Zimmerman <opensrc@ryanzim.com>
   来源：前端打包（Vite 内联进 dist）
+
+universalify 2.0.1
+  许可：MIT
+  版权：Copyright (c) 2017, Ryan Zimmerman <opensrc@ryanzim.com>
+  来源：后端依赖（原样进 app.asar）
+
+unpdf 2.2.3
+  许可：MIT
+  版权：Copyright (c) 2023-PRESENT Johann Schopplich
+  来源：后端依赖（原样进 app.asar）
 
 unpipe 1.0.0
   许可：MIT
   版权：Copyright (c) 2015 Douglas Christopher Wilson <doug@somethingdoug.com>
   来源：后端依赖（原样进 app.asar）
 
+unzipper 0.12.5
+  许可：MIT
+  版权：Copyright (c) 2012 - 2013 Near Infinity Corporation
+  来源：后端依赖（原样进 app.asar）
+
+uqr 0.1.3
+  许可：MIT
+  版权：Copyright (c) Project Nayuki
+  来源：后端依赖（原样进 app.asar）
+
 url-parse 1.5.10
   许可：MIT
   版权：Copyright (c) 2015 Unshift.io, Arnout Kazemier, the Contributors.
   来源：前端打包（Vite 内联进 dist）
+
+util-deprecate 1.0.2
+  许可：MIT
+  版权：Copyright (c) 2014 Nathan Rajlich <nathan@tootallnate.net>
+  来源：后端依赖（原样进 app.asar）
 
 utils-merge 1.0.1
   许可：MIT
@@ -1337,6 +1642,11 @@ weakmap-polyfill 2.0.4
   版权：Copyright (c) 2015-2021 polygonplanet
   来源：前端打包（Vite 内联进 dist）
 
+web-push 4.0.0
+  许可：MPL-2.0
+  版权：Copyright 2015 Marco Castelluccio
+  来源：后端依赖（原样进 app.asar）
+
 webidl-conversions 7.0.0
   许可：BSD-2-Clause
   版权：Copyright (c) 2014, Domenic Denicola
@@ -1372,10 +1682,10 @@ wrappy 1.0.2
   版权：Copyright (c) Isaac Z. Schlueter and Contributors
   来源：后端依赖（原样进 app.asar）
 
-ws 8.22.0
+ws 8.23.1
   许可：MIT
   版权：Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
 
 xml-name-validator 4.0.0
   许可：Apache-2.0

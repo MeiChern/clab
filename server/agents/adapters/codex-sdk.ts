@@ -24,8 +24,7 @@
  *   - **没有**「本会话始终允许」与逐次门禁回调，这一点不假装支持。
  *
  * A176：`@openai/codex-sdk` 没有 MCP 注入面（ThreadOptions 里没有
- * `mcpServers`），所以 Codex SDK **不接 `kb.search` 工具**，只享受首轮
- * 知识库自动注入。不要在 prompt 里宣称它能调用 kb.search。
+ * `mcpServers`），所以知识库结果由宿主按本轮用户请求提供。
  *
  * ## 二进制
  *
@@ -58,6 +57,7 @@ function loadSdk(): Promise<CodexSdkModule> {
 import { AsyncQueue, linkAbort } from '../channel.js';
 import { toUnpackedPath } from '../sdkRuntime.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
+import { findExecutable, resolveAnyLaunchTarget, runCapture } from '../probe.js';
 import { createCodexLineageMapper } from '../definitions.js';
 import { codexSandboxFor } from '../permissions.js';
 import {
@@ -67,6 +67,8 @@ import {
 } from '../credentialStatus.js';
 import { recoveryHintFor } from '../recovery.js';
 import { withAnswerLanguagePrefix } from '../../answer-language.js';
+import { boundProvider } from '../../shared-providers.js';
+import { codexTurnReceipt } from '../codexTurnReceipt.js';
 import type {
   AgentDescriptor,
   AgentEvent,
@@ -104,9 +106,13 @@ function bundledBinary(): string | null {
     return fs.existsSync(p) ? p : null;
   }
 
+  return npmCodexBinary(require) ?? resolveVendorComponentBinary('codex');
+}
+
+function npmCodexBinary(requireFrom: NodeJS.Require): string | null {
   const exe = process.platform === 'win32' ? 'codex.exe' : 'codex';
   try {
-    const codexPkgJson = require.resolve('@openai/codex/package.json');
+    const codexPkgJson = requireFrom.resolve('@openai/codex/package.json');
     const parent = path.dirname(path.dirname(codexPkgJson)); // node_modules/@openai
     for (const name of fs.readdirSync(parent)) {
       if (!name.startsWith('codex-')) continue;
@@ -122,8 +128,92 @@ function bundledBinary(): string | null {
   } catch {
     // 打包态布局不同就往下走按需下载目录，不猜 node_modules 里的路径
   }
-  // 瘦身批次 2：平台包不再随安装包分发，用户点「下载」后落在 <dataDir>/vendor/codex/
-  return resolveVendorComponentBinary('codex');
+  return null;
+}
+
+class CodexRuntimeLookupError extends Error {
+  constructor(message: string, readonly probeState: 'timeout' | 'probe-failed' = 'probe-failed') {
+    super(message);
+  }
+}
+
+export function createCodexBinaryResolver({
+  platform = process.platform,
+  findBundled = bundledBinary,
+  find = findExecutable,
+  run = runCapture,
+} = {}) {
+  let desktopBinary: string | null = null;
+  let desktopLookup: Promise<string | null> | undefined;
+
+  return async function resolve(): Promise<string | null> {
+    const bundled = findBundled();
+    if (bundled) return bundled;
+    if (process.env.CLAB_CODEX_SDK_BIN) throw new CodexRuntimeLookupError('无法读取指定的 Codex 运行组件');
+    if (platform !== 'win32') return find('codex');
+    const native = find('codex.exe');
+    if (native) return native;
+
+    // The SDK needs the native binary behind npm's Windows shim.
+    const shim = find('codex');
+    const entry = shim && resolveAnyLaunchTarget(shim).prefixArgs[0];
+    const npmBinary = entry && path.isAbsolute(entry) ? npmCodexBinary(createRequire(entry)) : null;
+    if (npmBinary) return npmBinary;
+
+    // The Microsoft Store executable may be absent from Clab's PATH.
+    if (desktopBinary && find(desktopBinary)) return desktopBinary;
+    desktopLookup ??= run(resolveAnyLaunchTarget('powershell.exe'), [
+      '-NoProfile', '-NonInteractive', '-Command',
+      'Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | Sort-Object Version -Descending | Select-Object -First 1 -ExpandProperty InstallLocation',
+    ], { timeoutMs: 4000 }).then(result => {
+      if (result.timedOut) throw new CodexRuntimeLookupError('查询 Microsoft Store 版 Codex 超时', 'timeout');
+      if (result.code !== 0 || result.stderr.trim()) {
+        throw new CodexRuntimeLookupError('无法查询 Microsoft Store 版 Codex 的安装状态');
+      }
+      const root = result.stdout.trim();
+      if (!root) return null;
+
+      const binary = find(path.join(root, 'app', 'resources', 'codex.exe'));
+      if (!binary) throw new CodexRuntimeLookupError('已检测到 Microsoft Store 版 Codex，但无法定位运行组件');
+      desktopBinary = binary;
+      return binary;
+    }).finally(() => { desktopLookup = undefined; });
+    return desktopLookup;
+  };
+}
+
+/** The same native executable drives the status probe, chat and quota reads. */
+export const resolveCodexBinary = createCodexBinaryResolver();
+
+type SharedCodexProvider = NonNullable<ReturnType<typeof boundProvider>>;
+const providerKeyEnv = 'CLAB_CODEX_PROVIDER_API_KEY';
+
+function sharedConfigOverrides(provider: SharedCodexProvider): string[] {
+  // Replace the entire provider table so a similarly named user configuration
+  // cannot add credential headers or redirect this binding elsewhere.
+  return [
+    'model_provider="clab_shared"',
+    'model_providers.clab_shared={name="Clab", wire_api="responses", requires_openai_auth=false, env_key="'
+      + providerKeyEnv + '", base_url=' + JSON.stringify(provider.baseUrl) + '}',
+  ];
+}
+
+function codexChildEnv(provider: SharedCodexProvider) {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY'].includes(key.toUpperCase())) env[key] = value;
+  }
+  env[providerKeyEnv] = provider.key;
+  return env;
+}
+
+function currentCredential(): Pick<AgentStatus, 'availability' | 'message' | 'probeState' | 'statusSummary' | 'statusDetail'> {
+  const shared = boundProvider('codex');
+  if (shared || process.env.OPENAI_API_KEY) {
+    const summary = shared ? `已绑定共享配置「${shared.name}」` : '已通过环境变量配置凭据';
+    return { availability: 'ready', message: summary + '（未校验）', statusSummary: summary, statusDetail: '未校验' };
+  }
+  return resolveCodexCredential(inspectCodexCredentials());
 }
 
 /**
@@ -182,13 +272,26 @@ export class CodexSdkAdapter implements AgentProvider {
   private status: AgentStatus | null = null;
   private active = new Map<string, { abort: () => void }>();
 
-  constructor(def: AgentDefinition) {
+  constructor(def: AgentDefinition, private readonly locateBinary = resolveCodexBinary) {
     this.descriptor = def.descriptor;
   }
 
   async probe(): Promise<AgentStatus> {
     const now = new Date().toISOString();
-    const binary = bundledBinary();
+    let binary: string | null;
+    try {
+      binary = await this.locateBinary();
+    } catch (err) {
+      if (!(err instanceof CodexRuntimeLookupError)) throw err;
+      this.status = {
+        availability: 'unknown',
+        installed: false,
+        message: err.message,
+        probeState: err.probeState,
+        probedAt: now,
+      };
+      return this.status;
+    }
     if (!binary) {
       this.status = {
         availability: 'not-installed',
@@ -199,14 +302,7 @@ export class CodexSdkAdapter implements AgentProvider {
       return this.status;
     }
     this.status = {
-      ...(process.env.OPENAI_API_KEY
-        ? {
-            availability: 'ready' as const,
-            message: '已通过环境变量配置凭据（未校验）',
-            statusSummary: '已通过环境变量配置凭据',
-            statusDetail: '未校验',
-          }
-        : resolveCodexCredential(inspectCodexCredentials())),
+      ...currentCredential(),
       installed: true,
       binaryPath: binary,
       probedAt: now,
@@ -223,16 +319,7 @@ export class CodexSdkAdapter implements AgentProvider {
   refreshCredential(): AgentStatus | null {
     if (!this.status?.installed) return null;
     const now = new Date().toISOString();
-    const envConfigured = Boolean(process.env.OPENAI_API_KEY);
-    const resolved: Pick<AgentStatus, 'availability' | 'message' | 'probeState' | 'statusSummary' | 'statusDetail'> =
-      envConfigured
-        ? {
-            availability: 'ready',
-            message: '已通过环境变量配置凭据（未校验）',
-            statusSummary: '已通过环境变量配置凭据',
-            statusDetail: '未校验',
-          }
-        : resolveCodexCredential(inspectCodexCredentials());
+    const resolved = currentCredential();
     const next: AgentStatus = {
       ...this.status,
       availability: resolved.availability,
@@ -243,7 +330,7 @@ export class CodexSdkAdapter implements AgentProvider {
     };
     if (resolved.probeState) next.probeState = resolved.probeState;
     else delete next.probeState;
-    if (!envConfigured) {
+    if (!resolved.statusSummary) {
       delete next.statusSummary;
       delete next.statusDetail;
     }
@@ -253,7 +340,76 @@ export class CodexSdkAdapter implements AgentProvider {
     return next;
   }
 
+  private async *sendIsolatedReview(ctx: SendContext, shared?: SharedCodexProvider): AsyncIterable<AgentEvent> {
+    const binary = findExecutable(process.platform === 'win32' ? 'codex.exe' : 'codex') ?? await this.locateBinary();
+    if (!binary || !ctx.model || (!shared && !/^(?:gpt-|o[134](?:-|$))/.test(ctx.model))) {
+      yield { type: 'error', message: '独立审阅需要支持临时会话的 Codex，以及已绑定的 Responses 模型或可识别的 OpenAI 模型。' };
+      return;
+    }
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-isolated-review-'));
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    this.active.set(ctx.sessionId, { abort });
+    const unlink = linkAbort(ctx.signal, abort);
+    const started = Date.now();
+    try {
+      if (controller.signal.aborted) return;
+      const result = await runCapture(resolveAnyLaunchTarget(binary), [
+        'exec', '--json', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check', '-s', 'read-only',
+        '-c', 'approval_policy="never"', '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"',
+        ...(shared ? sharedConfigOverrides(shared).flatMap(value => ['-c', value]) : ['-c', 'model_provider="openai"']),
+        '-c', 'mcp_servers={}', '-m', ctx.model, '-c', 'model_reasoning_effort="low"',
+        '--disable', 'shell_tool', '--disable', 'view_image', '--disable', 'image_generation',
+        '--disable', 'apps', '--disable', 'plugins', '--disable', 'remote_plugin', '--disable', 'memories',
+        '--disable', 'skill_search', '--disable', 'tool_suggest', '-',
+      ], { cwd, input: ctx.prompt, timeoutMs: 150_000, signal: controller.signal,
+        env: shared ? { OPENAI_API_KEY: undefined, CODEX_API_KEY: undefined, OPENAI_BASE_URL: undefined, [providerKeyEnv]: shared.key }
+          : { OPENAI_BASE_URL: undefined } });
+      if (controller.signal.aborted) return;
+      if (result.code !== 0) {
+        let detail = '';
+        for (const line of result.stdout.split(/\r?\n/)) {
+          try {
+            const event = JSON.parse(line) as ThreadEvent;
+            if (event.type === 'turn.failed') detail = event.error.message;
+            else if (event.type === 'error') detail = event.message;
+          } catch { /* Other diagnostics may be plain text. */ }
+        }
+        if (shared && detail) detail = detail.replaceAll(shared.key, '[redacted]');
+        yield { type: 'error', message: result.timedOut ? 'Codex 独立审阅超时。' : detail || 'Codex 独立审阅未完成，请检查连接和运行组件。' };
+        return;
+      }
+      const events = result.stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line) as ThreadEvent);
+      const items = events.flatMap(event => event.type === 'item.completed' ? [event.item] : []);
+      if (items.some(item => item.type !== 'agent_message' && item.type !== 'reasoning' && item.type !== 'error')) {
+        yield { type: 'error', message: 'Codex 返回了工具活动，无法确认本路隔离审阅。' };
+        return;
+      }
+      const reply = items.filter(item => item.type === 'agent_message').at(-1)?.text;
+      if (!reply?.trim()) {
+        yield { type: 'error', message: 'Codex 没有返回审阅正文。' };
+        return;
+      }
+      yield { type: 'init', sessionId: ctx.sessionId, model: ctx.model, source: 'native' };
+      yield { type: 'text', content: reply };
+      yield { type: 'done', durationMs: Date.now() - started };
+    } finally {
+      unlink();
+      this.active.delete(ctx.sessionId);
+      try { fs.rmdirSync(cwd); } catch { /* Some CLI versions create local state. */ }
+    }
+  }
+
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
+    const shared = boundProvider('codex');
+    if (shared) ctx = { ...ctx, model: shared.model };
+    yield { type: 'init', sessionId: ctx.sessionId, source: 'native', receipt: shared
+      ? { source: 'shared', providerName: shared.name, providerHost: new URL(shared.baseUrl).host, requestedModel: shared.model }
+      : { source: 'agent', requestedModel: ctx.model } };
+    if (ctx.isolatedReview) {
+      yield* this.sendIsolatedReview(ctx, shared);
+      return;
+    }
     const queue = new AsyncQueue<AgentEvent>();
     const sessionId = ctx.sessionId;
     let aborted = false;
@@ -272,12 +428,22 @@ export class CodexSdkAdapter implements AgentProvider {
     let doneSent = false;
     // 每轮新建映射器：累积文本的游标不能跨会话串味
     const mapper = createCodexLineageMapper('Codex');
+    let threadId: string | undefined;
+    const emitNativeReceipt = () => {
+      if (!threadId) return;
+      const receipt = codexTurnReceipt(threadId, started, !shared && !ctx.resumeToken);
+      if (receipt) queue.push({ type: 'init', sessionId, receipt });
+    };
 
     void (async () => {
       let tokens = 0;
       try {
         const { Codex } = await loadSdk();
-        const codex = new Codex(bundledPathOption());
+        const binary = await this.locateBinary();
+        const codex = new Codex({
+          ...(binary ? { codexPathOverride: binary } : {}),
+          ...(shared ? { configOverrides: sharedConfigOverrides(shared), env: codexChildEnv(shared) } : {}),
+        });
         // 续接时**不传** sandboxMode：`codex exec resume` 没有这个选项，
         // 传了只会让续接失败；沿用创建会话时的沙箱（与 CLI 通道一致）。
         const threadOptions: ThreadOptions = {
@@ -285,6 +451,9 @@ export class CodexSdkAdapter implements AgentProvider {
           // headless 没人能应答审批；沙箱才是真正的约束
           approvalPolicy: 'never',
           skipGitRepoCheck: true,
+          ...(ctx.conversationOnly
+            ? { webSearchMode: 'disabled' as const, networkAccessEnabled: false }
+            : ctx.liveWebSearch ? { webSearchMode: 'live' as const } : {}),
           ...(ctx.model ? { model: ctx.model } : {}),
           ...(ctx.reasoningEffort
             ? { modelReasoningEffort: ctx.reasoningEffort as ThreadOptions['modelReasoningEffort'] }
@@ -308,6 +477,7 @@ export class CodexSdkAdapter implements AgentProvider {
         for await (const event of events) {
           if (aborted) break;
           if (event.type === 'thread.started') {
+            threadId = event.thread_id;
             queue.push({
               type: 'init',
               sessionId: ctx.sessionId,
@@ -335,6 +505,7 @@ export class CodexSdkAdapter implements AgentProvider {
             // **在这里推**，不等事件流排干。实测网关拖着不关流时，正文已
             // 显示、计时还在虚跑 10 秒+。turn 之后的事件（如果有）丢弃。
             doneSent = true;
+            emitNativeReceipt();
             queue.push({
               type: 'done',
               durationMs: Date.now() - started,
@@ -343,6 +514,11 @@ export class CodexSdkAdapter implements AgentProvider {
             break;
           }
           // 未知事件走原生旁路，保证「不折损」
+          if (shared && (event.type === 'error' || event.type === 'turn.failed')) {
+            const error = event.type === 'turn.failed' ? event.error : event;
+            queue.push({ type: 'error', message: error.message.replaceAll(shared.key, '[redacted]') });
+            continue;
+          }
           const mapped = mapper(event as unknown);
           if (Array.isArray(mapped)) {
             for (const ev of mapped) queue.push(ev);
@@ -361,24 +537,19 @@ export class CodexSdkAdapter implements AgentProvider {
           }
         }
 
-        if (!aborted) {
-          queue.push({
-            type: 'done',
-            durationMs: Date.now() - started,
-            ...(tokens > 0 ? { tokens } : {}),
-          });
-        }
       } catch (err) {
         if (!aborted) {
+          const message = (err as Error)?.message || String(err);
           queue.push({
             type: 'error',
-            message: (err as Error)?.message || String(err),
+            message: shared ? message.replaceAll(shared.key, '[redacted]') : message,
           });
         }
       } finally {
         // P5 修1：done 已在 turn.completed 语义结束时推过（doneSent），
         // 这里只为「流异常结束且没到过 turn.completed」的路径兜底。
         if (!aborted && !doneSent) {
+          emitNativeReceipt();
           queue.push({ type: 'done', durationMs: Date.now() - started });
         }
         queue.close();
@@ -404,12 +575,6 @@ export class CodexSdkAdapter implements AgentProvider {
     for (const entry of this.active.values()) entry.abort();
     this.active.clear();
   }
-}
-
-/** SDK 构造参数：有桩二进制时指过去，否则让它自己解析平台包 */
-function bundledPathOption(): { codexPathOverride?: string } {
-  const binary = bundledBinary();
-  return binary ? { codexPathOverride: binary } : {};
 }
 
 export { bundledBinary };

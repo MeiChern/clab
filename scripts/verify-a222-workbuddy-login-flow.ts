@@ -278,6 +278,7 @@ function contract(f: Files) {
     settledReprobe:
       /configureLoginFlowHooks\(\{/.test(f.index) &&
       /registry\.probeOne\(agentId, true\)/.test(hookBody(f.index)) &&
+      /recheckUpdatedCredentials\(agentId\)/.test(hookBody(f.index)) &&
       /invalidateWorkbuddyProfile\(\)/.test(hookBody(f.index)),
     loginRoutes:
       indexStart >= 0 && indexStatus > indexStart && indexGeneric > indexStatus &&
@@ -337,7 +338,7 @@ function mutate(name: ProbeName): [Files, keyof ReturnType<typeof contract>] {
       return [f, 'checkLoginBudget'];
     case 'no-reprobe':
       f.index = f.index.replace(
-        'if (ok) void registry.probeOne(agentId, true).catch(() => {});',
+        'if (ok) void registry.probeOne(agentId, true).then(() => recheckUpdatedCredentials(agentId)).catch(() => {});',
         'if (ok) void 0;'
       );
       return [f, 'settledReprobe'];

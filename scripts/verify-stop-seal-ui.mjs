@@ -6,8 +6,7 @@
  * 用户报「点了停止，`⟳ 思考中 已用 144s 47 字` 还在转」（旧形态；2026-11-22
  * 后同一件事在过程流里表现为「处理中 144 秒 / 深度思考中」）。要复现它，夹具必须
  * 做到一件事：**服务端开一个 thinking 块之后既不发 block_close、也不发 run_end**，
- * 把 SSE 挂住；然后由用户亲手点界面上的停止键掐断它。这正是 `handleStop`
- * 之后的真实序列 —— 服务端 `finish()` 补发的 closes 已经没人收了。
+ * 把 SSE 挂住。用户点击暂停后，夹具只回 run_end，验证缺少 closes 时前端仍会收口。
  *
  * 所以这里不用 `page.route` 一次性 fulfill 响应，而是自己起一个 HTTP 服务，
  * 用 `res.write()` 写完三帧后不 `res.end()`。
@@ -28,7 +27,8 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_WEB_DIR || join(ROOT, 'dist');
+const SESSION_ID = 's1';
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -49,7 +49,7 @@ const AGENTS = [
 const MODELS = [{ modelId: 'stub-model', name: 'Stub Model', description: '' }];
 const SESSIONS = [
   {
-    id: 's1', title: '停止收尾验证', agent_id: 'workbuddy', model: 'stub-model',
+    id: SESSION_ID, title: '停止收尾验证', agent_id: 'workbuddy', model: 'stub-model',
     kind: 'direct', agent_ids: null, orchestration: null, created_at: new Date().toISOString(),
   },
 ];
@@ -73,6 +73,8 @@ function ok(cond, name, extra = '') {
 let stopCalls = 0;
 let chatConnections = 0;
 let chatAborts = 0;
+const chatResponses = new Set();
+let pausedReplies = [];
 const pageErrors = [];
 
 const server = createServer(async (req, res) => {
@@ -88,7 +90,7 @@ const server = createServer(async (req, res) => {
       for await (const _ of req) { /* drain */ }
       const started = Date.now() - 144_000;
       const frames = [
-        { type: 'run_start', seq: 1, runId: 'r-stop-1', sessionId: 's1', messageId: 'm2', agentId: 'workbuddy', model: 'stub-model' },
+        { type: 'run_start', seq: 1, runId: 'r-stop-1', sessionId: SESSION_ID, messageId: 'm2', agentId: 'workbuddy', model: 'stub-model' },
         {
           type: 'block_open', seq: 2, runId: 'r-stop-1',
           block: { id: 'b1', type: 'thinking', text: '', state: 'streaming', format: 'raw', startedAt: started },
@@ -102,7 +104,8 @@ const server = createServer(async (req, res) => {
         Connection: 'keep-alive',
       });
       for (const f of frames) res.write(`data: ${JSON.stringify(f)}\n\n`);
-      res.on('close', () => { chatAborts++; });
+      chatResponses.add(res);
+      res.on('close', () => { chatAborts++; chatResponses.delete(res); });
       // 刻意不 res.end()：没有 block_close，也没有 run_end
       return;
     }
@@ -110,12 +113,31 @@ const server = createServer(async (req, res) => {
       stopCalls++;
       return json({ ok: true });
     }
+    if (p === '/api/runs/r-stop-1/pause') {
+      stopCalls++;
+      const completedAt = Date.now();
+      SESSIONS[0].paused_message_id = 'm1';
+      pausedReplies = [
+        { id: 'm1', role: 'user', content: '继续', created_at: new Date(completedAt - 144_000).toISOString() },
+        { id: 'm2', role: 'assistant', content: '', author_agent_id: 'workbuddy', created_at: new Date(completedAt).toISOString(),
+          blocks: [{ id: 'b1', type: 'thinking', text: THINK_TEXT, state: 'interrupted', format: 'raw',
+            startedAt: completedAt - 144_000, endedAt: completedAt }] },
+      ];
+      for (const response of chatResponses) {
+        response.end('data: ' + JSON.stringify({ type: 'run_end', runId: 'r-stop-1', seq: 4,
+          status: 'aborted', pausedMessageId: 'm1' }) + '\n\n');
+      }
+      return json({ ok: true });
+    }
     if (p === '/api/runs/active') return json({ runs: [] });
     if (p === '/api/agents/probe') return json({ agents: AGENTS });
     if (/\/api\/agents(\?|$)/.test(p)) return json({ agents: AGENTS });
     if (/\/api\/models/.test(p)) return json({ models: MODELS });
+    if (p === '/api/agents/workbuddy/models') return json({ models: MODELS, defaultModel: MODELS[0].modelId });
+    if (p === `/api/sessions/${SESSION_ID}/forwards`) return json({ forwards: [] });
     if (/\/api\/sessions\/[^/]+$/.test(p)) {
-      return json({ session: SESSIONS[0], messages: [] });
+      return json({ session: SESSIONS[0], messages: [{ id: 'fixture-history', role: 'assistant',
+        content: '夹具会话已打开。', author_agent_id: 'workbuddy', created_at: SESSIONS[0].created_at }, ...pausedReplies] });
     }
     if (/\/api\/sessions/.test(p)) return json({ sessions: SESSIONS });
     if (p === '/api/permission-response') return json({ ok: true });
@@ -175,7 +197,7 @@ const FLOW_PROBE = `(() => {
     text: [clockEl?.textContent, pill].filter(Boolean).join(' · ').trim(),
     live: flow.getAttribute('data-flow-state') === 'running',
     runningRow: row.getAttribute('data-flow-row-state') === 'running',
-    bodyLen: String(row.querySelector('.pf-think-note')?.textContent || '').trim().length,
+    bodyLen: String(row.querySelector('.pf-think-note t-chat-md-content')?.shadowRoot?.querySelector('p')?.textContent || '').trim().length,
   }];
 })()`;
 
@@ -187,22 +209,6 @@ const SENDER_PROBE = `(() => {
   const cls = pool.map(e => String(e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className || ''));
   return { hasShadow: !!sr, buttons: pool.length, hasStopEl: cls.some(c => /stop/i.test(c)) || (sr ? [...sr.querySelectorAll('*')].some(e => /stop/i.test(String(e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className || ''))) : false) };
 })()`;
-
-async function clickSenderButton(page) {
-  const h = await page.evaluateHandle(`(() => {
-    const host = document.querySelector('t-chat-sender');
-    const sr = host && host.shadowRoot;
-    if (!sr) return null;
-    const cands = [...sr.querySelectorAll('button, [class*="button"]')].filter(e => {
-      const r = e.getBoundingClientRect();
-      return r.width > 8 && r.height > 8;
-    });
-    return cands.length ? cands[cands.length - 1] : null;
-  })()`);
-  const el = h.asElement();
-  if (!el) throw new Error('找不到可点的 sender 按钮');
-  await el.click({ timeout: 8000 });
-}
 
 /** 「已经收干净」的复合判据；[1] 反向探针与 [2] 正样本共用同一个函数 */
 async function sealedState(page, sampleGapMs = 1300) {
@@ -238,15 +244,31 @@ const browser = await chromium.launch({ executablePath: exe, headless: true });
 async function newStage() {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await ctx.newPage();
+  page.setDefaultTimeout(8000);
   page.on('pageerror', e => pageErrors.push(String(e)));
-  await page.goto(`${base}/chat/s1`, { waitUntil: 'domcontentloaded' });
-  await page.locator('t-chat-sender textarea').first().waitFor({ timeout: 25000 });
+  await page.goto(`${base}/chat/${SESSION_ID}`, { waitUntil: 'domcontentloaded' });
+  try {
+    await page.getByText('夹具会话已打开。', { exact: true }).waitFor({ timeout: 10000 });
+  } catch (error) {
+    console.error('页面未进入会话:', page.url(), (await page.locator('body').innerText()).slice(0, 450), pageErrors);
+    await browser.close();
+    server.close();
+    throw error;
+  }
   return { ctx, page };
 }
 
 async function startTurn(page) {
-  await page.locator('t-chat-sender textarea').first().fill('继续');
-  await clickSenderButton(page);
+  const textarea = page.locator('t-chat-sender textarea');
+  try {
+    await textarea.fill('继续');
+    await textarea.press('Enter');
+  } catch (error) {
+    console.error('测试输入框未就绪:', page.url(), (await page.locator('body').textContent()).slice(0, 2400), pageErrors);
+    await browser.close();
+    server.close();
+    throw error;
+  }
   const t0 = Date.now();
   let seen = false;
   while (Date.now() - t0 < 15000) {
@@ -279,21 +301,19 @@ console.log('\n[2] 用户点停止后的收口');
   const started = await startTurn(page);
   ok(started, '[2] 停止前确实在转（与 [1] 同一个探针）', started ? '已见思考中' : '没渲染出来');
 
-  let stopReady = false;
-  const t0 = Date.now();
-  while (Date.now() - t0 < 10000) {
-    const st = await page.evaluate(SENDER_PROBE);
-    if (st.hasStopEl) { stopReady = true; break; }
-    await page.waitForTimeout(150);
-  }
-  ok(stopReady, '[2] 输入框已进入可停止态（点的是停止键，不是发送键）');
+  const pause = page.getByRole('button', { name: '暂停任务', exact: true });
+  await pause.waitFor();
+  ok(true, '[2] 输入框已进入可暂停状态');
 
   const stopBefore = stopCalls;
-  await clickSenderButton(page);
+  await pause.click();
+  await page.getByRole('button', { name: '继续任务', exact: true }).waitFor();
   await page.waitForTimeout(400);
   // 过程流在回合结束后会把思考正文折起来（旧 details 是 DOM 里仍在、只是
   // 视觉收起；新 pf-think-note 是展开才渲染）。展开同一行再取样，才能守住
   // 「数据没被停止抹掉」这条肯定式，而不是把折叠误判成丢数据。
+  const summary = page.locator('[data-flow-summary][aria-expanded="false"]').first();
+  if (await summary.count()) await summary.click();
   const thinkHead = page.locator('[data-flow-row-kind="thinking"] .pf-step-head[data-clickable="1"]');
   if (await thinkHead.count()) await thinkHead.first().click();
   await page.waitForTimeout(200);

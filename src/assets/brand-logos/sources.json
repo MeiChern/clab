@@ -1,0 +1,162 @@
+{
+  "aliyun": {
+    "file": "aliyun.png",
+    "source": "https://img.alicdn.com/imgextra/i1/O1CN01Es0c28049TL083Vo_!!6000000002263-2-tps-64-64.png"
+  },
+  "anthropic": {
+    "file": "anthropic.ico",
+    "source": "https://claude.ai/favicon.ico"
+  },
+  "baidu": {
+    "file": "baidu.ico",
+    "source": "https://bce.bdstatic.com/img/newfavicon.ico"
+  },
+  "cerebras": {
+    "file": "cerebras.png",
+    "source": "https://cdn.sanity.io/images/e4qjo92p/production/e7a55ae5ab7e2c4fdfd4e66a51f628d1f2f44207-967x967.png?w=512&h=512&fit=max&auto=format"
+  },
+  "codebuddy": {
+    "file": "codebuddy.svg",
+    "source": "https://download.codebuddy.cn/web/website/83dd563b5dca63a0481155ad7d02b2e59064ac39/assets/logo.svg"
+  },
+  "comate": {
+    "file": "comate.ico",
+    "source": "https://comate.baidu.com/favicon.ico"
+  },
+  "deepinfra": {
+    "file": "deepinfra.png",
+    "source": "https://deepinfra.com/fav-192.png"
+  },
+  "deepseek": {
+    "file": "deepseek.svg",
+    "source": "https://api-docs.deepseek.com/img/logo.svg"
+  },
+  "devin": {
+    "file": "devin.svg",
+    "source": "https://devin.ai/favicon.svg"
+  },
+  "fireworks": {
+    "file": "fireworks.svg",
+    "source": "https://fireworks.ai/icon.svg?26fd47f5c5eddcac"
+  },
+  "github-copilot": {
+    "file": "github-copilot.svg",
+    "source": "https://raw.githubusercontent.com/primer/octicons/main/icons/copilot-24.svg"
+  },
+  "grok": {
+    "file": "grok.png",
+    "source": "https://x.ai/icon.png?icon.2jebtfdg6783w.png?dpl=0c0ac50f3a8cd1b1c0fd97673f29885397d81b96"
+  },
+  "groq": {
+    "file": "groq.svg",
+    "source": "https://groq.com/favicon.svg"
+  },
+  "huggingface": {
+    "file": "huggingface.svg",
+    "source": "https://huggingface.co/front/assets/huggingface_logo-noborder.svg"
+  },
+  "kimi": {
+    "file": "kimi.ico",
+    "source": "https://www.kimi.com/favicon.ico"
+  },
+  "kiro": {
+    "file": "kiro.svg",
+    "source": "https://kiro.dev/icon.svg?fe599162bb293ea0"
+  },
+  "meta": {
+    "file": "meta.ico",
+    "source": "https://dev.meta.ai/favicon.ico?favicon.0__pei86aoyzg.ico"
+  },
+  "mimo": {
+    "file": "mimo.png",
+    "source": "https://mimo.mi.com/favicon.png"
+  },
+  "minimax": {
+    "file": "minimax.ico",
+    "source": "https://www.minimax.io/favicon.ico"
+  },
+  "mistral": {
+    "file": "mistral.ico",
+    "source": "https://mistral.ai/favicon.ico"
+  },
+  "nebius": {
+    "file": "nebius.svg",
+    "source": "https://nebius.com/favicon/favicon.svg"
+  },
+  "nvidia": {
+    "file": "nvidia.ico",
+    "source": "https://build.nvidia.com/favicon.ico?favicon.40e0a499ra0f3.ico"
+  },
+  "openai": {
+    "file": "openai.svg",
+    "source": "https://platform.openai.com/favicon-platform.svg"
+  },
+  "openrouter": {
+    "file": "openrouter.png",
+    "source": "https://openrouter.ai/favicon/glyph.png"
+  },
+  "perplexity": {
+    "file": "perplexity.ico",
+    "source": "https://www.perplexity.ai/favicon.ico"
+  },
+  "qwen": {
+    "file": "qwen.png",
+    "source": "https://qwenlm.github.io/favicon.png"
+  },
+  "sambanova": {
+    "file": "sambanova.png",
+    "source": "https://sambanova.ai/hubfs/sambanova-favicon.png"
+  },
+  "siliconflow": {
+    "file": "siliconflow.png",
+    "source": "https://www.siliconflow.cn/favicon.ico"
+  },
+  "stepfun": {
+    "file": "stepfun.svg",
+    "source": "https://www.stepfun.com/step_favicon.svg"
+  },
+  "tencentcloud": {
+    "file": "tencentcloud.ico",
+    "source": "https://cloudcache.tencent-cloud.com/qcloud/favicon.ico"
+  },
+  "together": {
+    "file": "together.png",
+    "source": "https://cdn.prod.website-files.com/69654e88dce9154b5f1206dd/69a59cff65ed0f267dd2fbe8_touchicon.png"
+  },
+  "vercel": {
+    "file": "vercel.png",
+    "source": "https://assets.vercel.com/image/upload/q_auto/front/favicon/vercel/apple-touch-icon-256x256.png"
+  },
+  "zhipu": {
+    "file": "zhipu.png",
+    "source": "https://open.bigmodel.cn/static/images/favicon.png"
+  },
+  "ai21": {
+    "file": "ai21.png",
+    "source": "https://www.ai21.com/wp-content/uploads/2026/01/favicon.png"
+  },
+  "amazon": {
+    "file": "amazon.png",
+    "source": "https://a0.awsstatic.com/libra-css/images/site/touch-icon-ipad-144-smile.png"
+  },
+  "baichuan": {
+    "file": "baichuan.png",
+    "source": "https://www.baichuan-ai.com/favicon-32x32.png"
+  },
+  "cohere": {
+    "file": "cohere.png",
+    "source": "https://cohere.com/apple-touch-icon.png"
+  },
+  "liquid": {
+    "file": "liquid.png",
+    "source": "https://www.liquid.ai/icon.png?icon.2h77kbzw1i4d2.png"
+  },
+  "sensenova": {
+    "file": "sensenova.ico",
+    "source": "https://www.sensetime.com/assets/favicon.ico"
+  },
+  "yi": {
+    "file": "yi.svg",
+    "source": "https://www.lingyiwanwu.com/branding/favicon.0fef830a.svg"
+  }
+}

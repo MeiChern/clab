@@ -8,7 +8,7 @@
  *   [5] 自定义 Agent：去标题下说明、去 agent 描述行
  *   [6] 「创建 Agent」：文案、尺寸、不是虚线
  *   [7] 内置四助手不再彩色填充
- *   [8] 聊天空态只剩标题 + 打开通讯录（无图标 / 无说明 / 无箭头）
+ *   [8] 聊天空态显示小螃蟹线稿、标题和「打开通讯录」（无说明 / 无箭头）
  *   [9] 通讯录右侧栏无「本机共有…」小字
  *   [10] 通讯录 Tab 两等分居中
  *   [11] 控制台无错误
@@ -431,7 +431,7 @@ console.log('\n[5] 自定义 Agent：去小字');
 }
 
 // ============= [8][9] 空态 =============
-console.log('\n[8] 聊天空态：只留标题 + 打开通讯录');
+console.log('\n[8] 聊天空态：小螃蟹线稿、标题和打开通讯录');
 {
   const { ctx, page } = await newPage();
   await page.goto(base + '/', { waitUntil: 'networkidle' });
@@ -445,6 +445,7 @@ console.log('\n[8] 聊天空态：只留标题 + 打开通讯录');
       missing: false,
       text: (wrap?.innerText || '').trim(),
       imgs: wrap?.querySelectorAll('svg, img').length ?? 0,
+      hasCrab: Boolean(wrap?.querySelector('svg[data-clab-crab-outline]')),
       btnArrows: [...(wrap?.querySelectorAll('button') || [])].map(b => b.querySelectorAll('svg').length),
       paragraphs: wrap?.querySelectorAll('p').length ?? 0,
     };
@@ -455,7 +456,7 @@ console.log('\n[8] 聊天空态：只留标题 + 打开通讯录');
     ok(box.text.includes('打开通讯录'), '有「打开通讯录」按钮');
     ok(!box.text.includes('本机共有'), '没有「本机共有 N 个 Agent…」那段小字');
     ok(box.paragraphs === 0, '整块没有段落文字', `p=${box.paragraphs}`);
-    ok(box.imgs === 0, '没有图标/装饰图（只剩两个组件）', `svg=${box.imgs}`);
+    ok(box.imgs === 1 && box.hasCrab, '显示小螃蟹线稿', `svg=${box.imgs}`);
     ok(box.btnArrows.every(n => n === 0), '按钮里没有箭头', JSON.stringify(box.btnArrows));
   }
 

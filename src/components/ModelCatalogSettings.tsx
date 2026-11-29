@@ -3,6 +3,8 @@ import { Button, MessagePlugin } from 'tdesign-react';
 import { ChevronDown, RefreshCw } from 'lucide-react';
 import { useTranslation, type MessageKey, type Translate } from '../i18n';
 import { api } from '../api';
+import { AgentAvatar } from './AgentAvatar';
+import { ModelAvatar } from './ModelAvatar';
 
 /**
  * 「模型清单」设置分区。
@@ -298,6 +300,7 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
                   aria-expanded={isExpanded}
                   onClick={() => setExpanded(prev => (prev === row.id ? null : row.id))}
                 >
+                  <AgentAvatar id={row.id} name={row.label} tileSize={23} />
                   <span
                     className="w-24 shrink-0 truncate text-body"
                     style={{ color: 'var(--td-text-color-primary)' }}
@@ -364,6 +367,7 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
                               title={m.modelId}
                               data-catalog-model={m.modelId}
                             >
+                              <ModelAvatar id={m.modelId} name={m.name} size={18} />
                               <span className="truncate">{m.name}</span>
                               {m.verified === false && (
                                 <span

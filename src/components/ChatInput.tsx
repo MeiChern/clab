@@ -1,10 +1,14 @@
-import { useRef, useCallback, useEffect, useState } from 'react';
+import { useRef, useCallback, useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Select, Tooltip, MessagePlugin, ImageViewer } from 'tdesign-react';
 import { ChatSender } from '@tdesign-react/chat';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
+import { openKbPanel } from './kb/panelEvents';
+import { useComposerPicks, removeComposerPicks } from './kb/composerPicks';
+import './kb/composerPicks.css';
 import {
   Paperclip,
+  BookOpen,
   FileUp,
   FolderOpen,
   X,
@@ -13,7 +17,6 @@ import {
   FileText,
   // A62：思考强度下拉的前缀图标。与附件菜单同一套图标体系（lucide），
   // 和权限模式的 tdesign 图标粗细才一致。
-  Brain,
   // A113：输入框右键菜单的图标。仍走 lucide —— 与附件菜单同一套粗细。
   Undo2,
   Redo2,
@@ -23,16 +26,24 @@ import {
   TextCursorInput,
   Eraser,
   ChevronDown,
+  AtSign,
   Lock,
   Unlock,
   PencilLine,
   ListChecks,
   ExternalLink,
+  CornerDownRight,
+  ListPlus,
+  Pause,
+  Play,
+  Trash2,
 } from 'lucide-react';
 import { Model, PermissionMode, RegisteredAgent, AgentModelSource, CliConfiguredModel } from '../types';
-import { IMAGE_SIZES, IMAGE_MODELS } from '../imageOptions';
+import { imagePromptFromMessage } from '../imageOptions';
+import { localFilePath } from '../workspace';
 import { PermissionGapNotice } from './PermissionGapNotice';
 import { ModelSelectPopup } from './ModelSelectPopup';
+import { ModelAvatar } from './ModelAvatar';
 import { MENU_ITEM_SM_CLASS } from './menuItem';
 // A93：输入框字号对齐正文。CSS 穿不过 TDesign 的两层 shadow，只能往那层
 // shadow root 里注入样式表 —— 为什么以及踩过哪些坑，见该文件开头。
@@ -40,10 +51,18 @@ import { applySenderTypography } from '../senderTextarea';
 // 2026-11-20：输入框 URL 高亮（透明文字 + 镜像层）与光标处的 URL 识别。
 import { applySenderHighlight, findUrlAt } from '../senderHighlight';
 // A113：输入框右键菜单的执行体。穿透两层 shadow 找 textarea、下编辑命令。
-import { senderEdit } from '../senderEdit';
+import { findSenderTextarea, senderEdit } from '../senderEdit';
 import { useTranslation, type MessageKey } from '../i18n';
+import { api } from '../api';
+import {
+  CHAT_ATTACHMENT_ONLY_PROMPT, CHAT_ATTACHMENT_SEPARATOR, MAX_PASTED_IMAGE_BYTES, PASTED_IMAGE_EXTENSIONS,
+} from '../../shared/pasted-image';
+import { groupReplyTargets, type GroupReplyTarget } from '../../shared/group-addressing';
+import { ComposerMemberAvatar, GroupComposerMenu } from './GroupComposerMenu';
+import './group-composer.css';
 
 interface ChatInputProps {
+  knowledgeSessionId?: string;
   inputValue: string;
   selectedModel: string;
   models: Model[];
@@ -69,18 +88,29 @@ interface ChatInputProps {
    * 全部来自枚举，没有「未验证」这一态）。
    */
   onSelectUnverified?: (modelId: string) => Promise<{ ok: boolean; message?: string }>;
+  onSetModelEnabled?: (modelId: string, enabled: boolean) => Promise<void>;
   isLoading: boolean;
   permissionMode: PermissionMode;
-  onSend: (message: string) => void;
+  compactResearch?: boolean;
+  placeholder?: string;
+  draftControls?: ReactNode;
+  agentControls?: ReactNode;
+  agentSwitching?: boolean;
+  sendBlocked?: boolean;
+  draftExtras: ComposerDraftExtras;
+  onSend: (message: string, target?: GroupReplyTarget) => void | false;
   onStop: () => void;
+  onPause?: () => Promise<string | null>;
+  pausing?: boolean;
+  paused?: boolean;
+  onResume?: () => void;
+  onGuide?: (text: string, onAccepted: () => void) => Promise<void>;
+  guidanceSessionId?: string;
   onChange: (value: string) => void;
   onModelChange: (modelId: string) => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
   /**
-   * A62：当前模型的思考强度档位值。`''` = 用 CLI 自己的默认。
-   *
-   * 只在**当前选中的模型真的有档位表**时由调用方提供；没有档位表时
-   * 传 undefined，本组件据此不渲染这颗下拉（见 reasoningOfSelectedModel）。
+   * 会话的推理强度。`''` 表示使用当前模型的默认档位。
    */
   reasoningEffort?: string;
   /** A62：改档位。控件不渲染时不会被调用 */
@@ -90,6 +120,7 @@ interface ChatInputProps {
    * 「模型由 Agent 决定」—— 群聊没有单一模型，每个成员各自解析。
    */
   mentionMembers?: RegisteredAgent[];
+  materialOnly?: boolean;
   /** 群聊的补充提示（如「指定模式下只会唤醒被 @ 的成员」） */
   mentionHint?: string;
   /**
@@ -97,21 +128,8 @@ interface ChatInputProps {
    *
    * 与 NewChatView 那条同源：权限模式选择器就在本组件底部，
    * 提示跟它同屏，用户切换后立刻能看到承诺有没有落空。
-   * 生图模式下权限选择器整个被换掉，这条也没有意义 —— 渲染时忽略。
    */
   permissionGap?: string | null;
-  /**
-   * P4-4：生图模式。
-   *
-   * 开启后输入区语义从「发消息」变成「描述 → 生成图像」：
-   * 占位符改写，底部的模型/权限选择器换成生图模型与尺寸 ——
-   * 权限模式对一次无状态 HTTP 调用毫无意义，留着只会让人以为它能控制什么。
-   */
-  imageMode?: boolean;
-  imageSize?: string;
-  imageModel?: string;
-  onImageSizeChange?: (size: string) => void;
-  onImageModelChange?: (model: string) => void;
   /**
    * A73：「添加模型」按钮。跳「设置 → 模型清单」去刷新枚举。
    *
@@ -161,10 +179,15 @@ interface Attachment {
   previewUrl?: string;
 }
 
+export interface ComposerDraftExtras {
+  attachments: Attachment[];
+  replySelection?: GroupReplyTarget & { modelLabel?: string };
+}
+
 const MAX_ATTACHMENTS = 10;
 
 /**
- * 输入区里五个可选弹层的名字。
+ * 输入区可选弹层的名字。
  *
  * 它们共用一个 `openSelect` —— 同一时刻只允许一个展开（反馈：
  * 「点另一个时前一个没有自动关闭」）。
@@ -178,7 +201,7 @@ const MAX_ATTACHMENTS = 10;
  * 所以改成受控：谁被打开就把名字写进 state，其余的一律 `popupVisible=false`。
  * 这样「互斥」由我们保证，不依赖事件是否能穿透 shadow 边界。
  */
-type OpenSelect = 'model' | 'permission' | 'reasoning' | 'imageModel' | 'imageSize';
+type OpenSelect = 'model' | 'permission';
 
 function kindOf(file: File): AttachmentKind {
   const t = file.type || '';
@@ -196,9 +219,7 @@ function formatSize(bytes: number): string {
 
 /** File → 磁盘绝对路径（拿不到就用文件名，绝不编造路径） */
 function filePathOf(file: File): string {
-  const bridge = (window as unknown as { clab?: { getFilePath?: (f: File) => string } }).clab;
-  const p = bridge?.getFilePath?.(file);
-  return p || file.name;
+  return localFilePath(file) || file.name;
 }
 
 function iconOf(kind: AttachmentKind) {
@@ -206,6 +227,14 @@ function iconOf(kind: AttachmentKind) {
   if (kind === 'video') return FileVideo;
   if (kind === 'folder') return FolderOpen;
   return FileText;
+}
+
+function attachmentButtonAction(action: () => void): Pick<ButtonHTMLAttributes<HTMLButtonElement>, 'onPointerUp' | 'onClick'> {
+  return {
+    // ChatSender's shadow DOM suppresses pointer-generated clicks on slotted buttons.
+    onPointerUp: event => { if (event.button === 0) action(); },
+    onClick: event => { if (event.detail === 0) action(); },
+  };
 }
 
 // 权限模式配置
@@ -253,80 +282,123 @@ const PERMISSION_MODE_CONFIG: Record<PermissionMode, {
   },
 };
 
-/** 尺寸说明与 `imageOptions.ts` 的 IMAGE_SIZE_LABELS 一一对应，只在界面层翻译 */
-const IMAGE_SIZE_KEY: Record<string, MessageKey> = {
-  '1024x1024': 'chat.imageSize.square',
-  '1344x768': 'chat.imageSize.landscape',
-  '768x1344': 'chat.imageSize.portrait',
-  '1440x720': 'chat.imageSize.wide',
-  '1024x1536': 'chat.imageSize.tall',
-};
-
-const IMAGE_MODEL_NOTE_KEY: Record<string, MessageKey> = {
-  'cogview-3-flash': 'chat.imageModel.free',
-  'cogview-4': 'chat.imageModel.quality',
-  'cogview-3-plus': 'chat.imageModel.quota',
-};
-
 export function ChatInput({
+  knowledgeSessionId,
   inputValue,
   selectedModel,
   models,
   modelSource,
   configuredModels,
   onSelectUnverified,
+  onSetModelEnabled,
   isLoading,
   permissionMode,
   reasoningEffort = '',
   onReasoningEffortChange,
   onSend,
   onStop,
+  onPause,
+  pausing = false,
+  paused = false,
+  onResume,
+  onGuide,
+  guidanceSessionId,
   onChange,
   onModelChange,
   onPermissionModeChange,
+  compactResearch = false,
+  placeholder,
   mentionMembers,
+  materialOnly = false,
   mentionHint,
   permissionGap,
-  imageMode = false,
-  imageSize,
-  imageModel,
-  onImageSizeChange,
-  onImageModelChange,
   onAddModel,
+  draftControls,
+  agentControls,
+  agentSwitching = false,
+  sendBlocked = false,
+  draftExtras,
 }: ChatInputProps) {
   const { t, locale } = useTranslation();
   const en = locale === 'en';
+  const knowledgePicks = useComposerPicks(knowledgeSessionId);
   const chatSenderRef = useRef<any>(null);
 
   const isGroup = !!mentionMembers;
+  const [replySelection, setReplySelection] = useState(draftExtras.replySelection);
+  const [replyMenu, setReplyMenu] = useState(false);
+  const [mention, setMention] = useState<{ start: number; end: number; query: string }>();
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const groupComposer = useRef<HTMLDivElement>(null);
+  const member = mentionMembers?.find(agent => agent.id === replySelection?.agentId);
+  const replyTarget = member && replySelection ? { agentId: member.id, modelId: replySelection.modelId } : undefined;
+  const mentionedMembers = mentionMembers && /[@＠]/.test(inputValue) ? groupReplyTargets(inputValue, mentionMembers) : [];
+  const mentionChoices = mention ? (mentionMembers ?? []).filter(agent =>
+    agent.id.toLowerCase().includes(mention.query) || agent.name.toLowerCase().includes(mention.query)) : [];
 
-  /**
-   * A62：当前选中模型的思考强度档位表。
-   *
-   * 三条派生规则，全都是为了「不摆假控件」：
-   * 1. 只认**当前选中的那个模型**（切模型就得重新判，不能拿上一个模型的档位表
-   *    给新模型用 —— 跨模型的档位值不通用）；
-   * 2. `models` 为空（模型由 Agent 决定）或群聊（没有单一模型）时一律 undefined；
-   * 3. 档位表为空数组也算没有。
-   *
-   * 返回 undefined 时下面那颗下拉整个不渲染 —— 没有档位信息的模型
-   * 不给用户一个选了也没用的选择器。
-   */
-  const reasoningOfSelectedModel =
-    !isGroup && selectedModel
-      ? models.find(m => m.modelId === selectedModel)?.reasoning
-      : undefined;
-  const reasoningLevels =
-    reasoningOfSelectedModel && reasoningOfSelectedModel.levels.length > 0
-      ? reasoningOfSelectedModel.levels
-      : null;
-  /**
-   * 下拉的展示值。档位表里没有的值一律显示成「默认」——
-   * 宁可显示成未设置，也不显示一个其实不在表里的档位（那是谎报）。
-   */
-  const reasoningActiveLabel = reasoningEffort
-    ? (reasoningLevels?.find(l => l.value === reasoningEffort)?.label ?? null)
-    : null;
+  useEffect(() => {
+    if (!replyMenu && !mention) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (groupComposer.current?.contains(event.target as Node)) return;
+      setReplyMenu(false);
+      setMention(undefined);
+    };
+    document.addEventListener('pointerdown', closeOutside, true);
+    return () => document.removeEventListener('pointerdown', closeOutside, true);
+  }, [replyMenu, mention]);
+
+  useEffect(() => {
+    if (!mention) return;
+    groupComposer.current?.querySelector('[role="option"][aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [mention, mentionIndex]);
+
+  function locateMention(value: string, caret: number) {
+    const mark = /(^|[^\w.+%@/\-])[@＠]([^\s@＠，。；：、？！,;:!?()[\]{}]*)$/.exec(value.slice(0, caret));
+    if (!mark) {
+      setMention(undefined);
+      return;
+    }
+    setReplyMenu(false);
+    setMentionIndex(0);
+    setMention({ start: caret - mark[2].length - 1, end: caret, query: mark[2].toLowerCase() });
+  }
+
+  function replaceComposerText(start: number, end: number, value: string) {
+    const next = inputValue.slice(0, start) + value + inputValue.slice(end);
+    onChange(next);
+    const textarea = findSenderTextarea();
+    if (textarea) {
+      textarea.focus();
+      requestAnimationFrame(() => textarea.setSelectionRange(start + value.length, start + value.length));
+    }
+    return next;
+  }
+
+  function insertMention(agent: RegisteredAgent) {
+    if (!mention) return;
+    replaceComposerText(mention.start, mention.end, `@${agent.name} `);
+    setMention(undefined);
+  }
+
+  function toggleMentionMenu() {
+    if (mention) { setMention(undefined); return; }
+    const textarea = findSenderTextarea();
+    const start = textarea?.selectionStart ?? inputValue.length;
+    const end = textarea?.selectionEnd ?? start;
+    const at = start && /[\w.+%@/\-]$/.test(inputValue.slice(0, start)) ? ' @' : '@';
+    const next = replaceComposerText(start, end, at);
+    locateMention(next, start + at.length);
+  }
+
+  function toggleGroupModelMenu() {
+    setMention(undefined);
+    setReplyMenu(value => !value);
+  }
+
+  const reasoning = !isGroup && onReasoningEffortChange && modelSource?.selectable !== false
+    ? models.find(m => m.modelId === selectedModel)?.reasoning
+    : undefined;
+  const activeEffort = reasoning?.levels.find(level => level.value === reasoningEffort);
 
   /** 当前展开的下拉（见 OpenSelect 注释：五个弹层互斥） */
   const [openSelect, setOpenSelect] = useState<OpenSelect | null>(null);
@@ -342,19 +414,44 @@ export function ChatInput({
    */
   const [permTipVisible, setPermTipVisible] = useState(false);
 
-  /**
-   * A73：模型选择浮层的触发器几何（视口坐标）。
-   *
-   * 之所以也存坐标而不只存布尔值：浮层要 portal 到 body 并贴在触发器上方，
-   * 而触发器的位置只有点下去那一刻的 `getBoundingClientRect()` 知道 ——
-   * 窗口缩放、输入区长高之后布尔值就指向了错的地方。
-   */
-  const [modelAnchor, setModelAnchor] = useState<{ left: number; top: number; width: number } | null>(
-    null
-  );
+  const modelTrigger = useRef<HTMLButtonElement>(null);
+  const [modelAnchor, setModelAnchor] = useState<DOMRect | null>(null);
+  const closeModelPopup = useCallback(() => setOpenSelect(null), []);
+
+  function toggleModelPopup() {
+    if (openSelect === 'model') {
+      closeModelPopup();
+    } else if (modelTrigger.current) {
+      setModelAnchor(modelTrigger.current.getBoundingClientRect());
+      setOpenSelect('model');
+    }
+  }
+
+  useEffect(() => {
+    if (openSelect !== 'model') return;
+    const update = () => {
+      if (modelTrigger.current) setModelAnchor(modelTrigger.current.getBoundingClientRect());
+    };
+    window.addEventListener('resize', update);
+    const observer = new ResizeObserver(update);
+    const sender = chatSenderRef.current as HTMLElement | null;
+    if (sender) observer.observe(sender);
+    if (modelTrigger.current) observer.observe(modelTrigger.current);
+    return () => {
+      window.removeEventListener('resize', update);
+      observer.disconnect();
+    };
+  }, [openSelect]);
 
   /* ── 附件（A35）── */
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [attachments, setAttachmentState] = useState(draftExtras.attachments);
+  const attachmentsRef = useRef(attachments);
+  const setAttachments = useCallback((update: (previous: Attachment[]) => Attachment[]) => {
+    const next = update(attachmentsRef.current);
+    attachmentsRef.current = next;
+    draftExtras.attachments = next;
+    setAttachmentState(next);
+  }, [draftExtras]);
   /**
    * 图片附件的点击预览（2026-11-20 用户拍板做成缩略卡 + 预览）。
    * TDesign ImageViewer 自带遮罩/Esc/缩放，不新造灯箱。
@@ -362,7 +459,7 @@ export function ChatInput({
   const [previewing, setPreviewing] = useState<string | null>(null);
   /**
    * 撤销 blob URL（缩略/预览的生命周期跟草稿走）。
-   * 移除 / 清空 / 发送三个出口各自撤销；卸载时兜底清剩余。
+   * 移除、清空和发送时撤销。切换会话时保留该会话草稿的预览。
    */
   const revokePreview = useCallback((a?: Attachment) => {
     if (a?.previewUrl) {
@@ -373,16 +470,14 @@ export function ChatInput({
       }
     }
   }, []);
-  const attachmentsRef = useRef<Attachment[]>([]);
-  useEffect(() => {
-    attachmentsRef.current = attachments;
-  }, [attachments]);
-  useEffect(
-    () => () => {
-      for (const a of attachmentsRef.current) revokePreview(a);
-    },
-    [revokePreview]
-  );
+  const removeAttachment = (path: string) => setAttachments(previous => {
+    revokePreview(previous.find(attachment => attachment.path === path));
+    return previous.filter(attachment => attachment.path !== path);
+  });
+  const clearAttachments = () => setAttachments(previous => {
+    previous.forEach(revokePreview);
+    return [];
+  });
   /**
    * 附件菜单。存的是**视口坐标**而不是布尔值 —— 菜单要 portal 到 body，
    * 原因见下面 attachMenu 的渲染处（ChatSender 里点不动）。
@@ -407,7 +502,23 @@ export function ChatInput({
     return () => document.removeEventListener('pointerdown', onDown);
   }, [attachMenu]);
 
-  const addAttachments = useCallback((files: FileList | null, fromDir = false) => {
+  const mergeAttachments = useCallback((picked: Attachment[]) => {
+    setAttachments(prev => {
+      const seen = new Set(prev.map(a => a.path));
+      const merged = [...prev];
+      for (const attachment of picked) {
+        if (merged.length >= MAX_ATTACHMENTS || seen.has(attachment.path)) {
+          revokePreview(attachment);
+          continue;
+        }
+        seen.add(attachment.path);
+        merged.push(attachment);
+      }
+      return merged;
+    });
+  }, [revokePreview, setAttachments]);
+
+  const addAttachments = useCallback((files: readonly File[] | FileList | null, fromDir = false) => {
     if (!files || files.length === 0) return;
     const picked: Attachment[] = [];
 
@@ -439,34 +550,19 @@ export function ChatInput({
       }
     }
 
-    setAttachments(prev => {
-      const seen = new Set(prev.map(a => a.path));
-      const merged = [...prev];
-      for (const a of picked) {
-        if (merged.length >= MAX_ATTACHMENTS) break;
-        if (seen.has(a.path)) continue;
-        seen.add(a.path);
-        merged.push(a);
-      }
-      return merged;
-    });
-  }, [t]);
+    mergeAttachments(picked);
+  }, [mergeAttachments, t]);
 
-  /* ── A93：粘贴剪贴板里的图片 ──
-   *
-   * 附件链路传的是**路径**（见 withAttachments：消息正文里拼 `- <绝对路径>`），
-   * 而剪贴板图片只有一个 Blob、没有路径 —— 所以先交给主进程落成临时文件，
-   * 再当普通附件挂上（`clab:save-pasted-image`，见 electron/main.ts）。
-   *
-   * 三件必须做对的事：
-   *  1. **只在真有图片时才 preventDefault**。纯文字粘贴必须保持浏览器默认行为，
-   *     否则用户在输入框里粘贴一段文字会没反应。
-   *  2. 监听挂在 `t-chat-sender` 宿主上而不是 React 的 onPaste —— 输入框在
-   *     两层 shadow 里，paste 是 composed 事件，冒泡到宿主最稳（与附件菜单
-   *     绕开宿主拦截的思路一致）。
-   *  3. 失败要说话。落盘失败（非桌面端 / 超限 / 写盘失败）时给一行提示，
-   *     否则用户会以为「粘贴没反应」，然后反复粘同一张图。 */
+  // Save an image on the host before giving the Agent and the message history a path to it.
   const [pasteNote, setPasteNote] = useState<string | null>(null);
+  const [pendingPastes, setPendingPastes] = useState(0);
+  const pasteLifetime = useRef<AbortController>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    pasteLifetime.current = controller;
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     if (!pasteNote) return;
@@ -474,76 +570,78 @@ export function ChatInput({
     return () => window.clearTimeout(t);
   }, [pasteNote]);
 
-  const pasteImages = useCallback(async (files: File[]) => {
-    const bridge = (
-      window as unknown as {
-        clab?: { savePastedImage?: (bytes: Uint8Array, ext: string) => Promise<string | null> };
-      }
-    ).clab;
-    if (!bridge?.savePastedImage) {
-      setPasteNote(t('chat.input.pasteUnsupported'));
+  const addImageAttachments = useCallback(async (files: File[], fromClipboard = false) => {
+    const signal = pasteLifetime.current?.signal;
+    if (!signal || signal.aborted) return;
+    const available = MAX_ATTACHMENTS - attachmentsRef.current.length;
+    if (!available) {
+      setPasteNote(t('chat.input.pasteLimit'));
       return;
     }
 
+    setPasteNote(files.length > available ? t('chat.input.pasteLimit') : null);
+    setPendingPastes(count => count + 1);
     const picked: Attachment[] = [];
-    for (const f of files) {
-      if (picked.length >= MAX_ATTACHMENTS) break;
-      // image/jpeg → jpg；其余按子类型直接当扩展名，主进程另有白名单
-      const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-      let path: string | null = null;
-      try {
-        path = await bridge.savePastedImage(new Uint8Array(await f.arrayBuffer()), ext);
-      } catch {
-        path = null;
+    try {
+      for (const file of files.slice(0, available)) {
+        if (signal.aborted) break;
+        const ext = PASTED_IMAGE_EXTENSIONS.get(file.type);
+        if (!ext || file.size > MAX_PASTED_IMAGE_BYTES) {
+          setPasteNote(t(ext ? 'chat.input.pasteTooLarge' : 'chat.input.pasteUnsupportedFormat'));
+          continue;
+        }
+        try {
+          const response = await api.post('/api/chat/pasted-image', {
+            headers: { 'Content-Type': file.type },
+            body: file,
+            signal,
+          });
+          const path = response.ok ? (await response.json()).path : null;
+          if (signal.aborted) break;
+          if (typeof path !== 'string' || !path) throw new Error('Image not saved');
+          picked.push({
+            path,
+            name: fromClipboard && (!file.name || file.name === 'image.png')
+              ? t('chat.input.pastedImageName', { ext }) : file.name,
+            size: file.size,
+            kind: 'image',
+            previewUrl: URL.createObjectURL(file),
+          });
+        } catch {
+          if (!signal.aborted) setPasteNote(t(fromClipboard ? 'chat.input.pasteSaveFailed' : 'chat.input.attachImageSaveFailed'));
+        }
       }
-      if (!path) {
-        setPasteNote(t('chat.input.pasteSaveFailed'));
-        continue;
+      if (signal.aborted) {
+        picked.forEach(revokePreview);
+      } else if (picked.length) {
+        mergeAttachments(picked);
       }
-      picked.push({
-        path,
-        name: f.name && f.name !== 'image.png' ? f.name : t('chat.input.pastedImageName', { ext }),
-        size: f.size,
-        kind: 'image',
-        previewUrl: URL.createObjectURL(f),
-      });
+    } finally {
+      if (!signal.aborted) setPendingPastes(count => count - 1);
     }
-    if (picked.length === 0) return;
-
-    setAttachments(prev => {
-      const seen = new Set(prev.map(a => a.path));
-      const merged = [...prev];
-      for (const a of picked) {
-        if (merged.length >= MAX_ATTACHMENTS) break;
-        if (seen.has(a.path)) continue;
-        seen.add(a.path);
-        merged.push(a);
-      }
-      return merged;
-    });
-  }, [t]);
+  }, [mergeAttachments, revokePreview, t]);
 
   useEffect(() => {
     const el = chatSenderRef.current as HTMLElement | null;
     if (!el?.addEventListener) return;
     const onPaste = (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      const files: File[] = [];
-      for (const it of Array.from(items)) {
-        if (it.kind === 'file' && it.type.startsWith('image/')) {
-          const f = it.getAsFile();
-          if (f) files.push(f);
+      if (materialOnly) return;
+      const files = Array.from(e.clipboardData?.files ?? []).filter(file => file.type.startsWith('image/'));
+      if (!files.length) {
+        for (const item of Array.from(e.clipboardData?.items ?? [])) {
+          if (item.kind !== 'file' || !item.type.startsWith('image/')) continue;
+          const file = item.getAsFile();
+          if (file) files.push(file);
         }
       }
       // 没有图片 → 不拦，纯文字粘贴走默认行为
       if (files.length === 0) return;
       e.preventDefault();
-      void pasteImages(files);
+      void addImageAttachments(files, true);
     };
     el.addEventListener('paste', onPaste);
     return () => el.removeEventListener('paste', onPaste);
-  }, [pasteImages]);
+  }, [materialOnly, addImageAttachments]);
 
   // A93：输入框字号 16px → 15px（与正文 md_p 一致）。
   // 为什么只能这么做、为什么 CSS 的三条路都不通，见 src/senderTextarea.ts。
@@ -591,16 +689,16 @@ export function ChatInput({
   }, []);
 
   const runEdit = useCallback(async (action: Parameters<typeof senderEdit>[0]) => {
-    const r = await senderEdit(action);
+    const r = await senderEdit(action, files => addImageAttachments(files, true));
     if (!r.ok && r.note) MessagePlugin.warning(r.note);
-  }, []);
+  }, [addImageAttachments]);
 
   /** 把附件路径拼进消息正文：Agent 拿到的是可直接读的绝对路径 */
   const withAttachments = useCallback(
     (text: string) => {
       if (attachments.length === 0) return text;
       const lines = attachments.map(a => `- ${a.path}`).join('\n');
-      return `${text || '请查看以下附件'}\n\n[附件]\n${lines}`;
+      return `${text || CHAT_ATTACHMENT_ONLY_PROMPT}${CHAT_ATTACHMENT_SEPARATOR}${lines}`;
     },
     [attachments]
   );
@@ -622,96 +720,94 @@ export function ChatInput({
    * 那是一句假话：应用明明能把模型名传下去，只是不知道有哪些可选。
    * 所以这里多一档：有输入框、能填、填完先标定一次。
    */
-  const manualModel = !!modelSource?.manual && !isGroup && !imageMode;
+  const manualModel = !!modelSource?.manual && !isGroup;
 
   /**
    * 是否必须选中模型才能发送。
    * 只有当该 Agent 确实提供**可选**模型列表时才成立；自管模型的 Agent
    * （models 为空）与只读清单（zcode）都不应因为没有 selectedModel 就被禁言。
-   * 群聊同理：没有单一模型可选。生图模式也不适用 —— 它压根不用文本模型。
+   * 群聊与单次生图命令都无需选择文本模型。
    */
-  const modelRequired = !isGroup && !imageMode && canPickModel;
+  const modelRequired = !draftControls && !isGroup && canPickModel && imagePromptFromMessage(inputValue) === undefined;
+  const modelSelected = Boolean(selectedModel) &&
+    !models.some(model => model.modelId === selectedModel && model.enabled === false);
+  const pauseControls = isLoading && !!onPause;
+  const guidanceKey = guidanceSessionId ? `clab.queuedGuidance.${guidanceSessionId}` : undefined;
+  const [guidance, setGuidance] = useState(() => {
+    try { return guidanceKey ? localStorage.getItem(guidanceKey) ?? '' : ''; }
+    catch { return ''; }
+  });
+  const [guiding, setGuiding] = useState(false);
+  const saveGuidance = useCallback((text: string) => {
+    setGuidance(text);
+    if (!guidanceKey) return;
+    try {
+      if (text) localStorage.setItem(guidanceKey, text);
+      else localStorage.removeItem(guidanceKey);
+    } catch { /* The draft is still available for this view. */ }
+  }, [guidanceKey]);
+  const guidanceReady = pauseControls && !pausing && !guiding && !sendBlocked && !pendingPastes &&
+    (!!inputValue.trim() || attachments.length > 0);
+  const modelUnavailable = canPickModel && !modelSelected;
 
-  /**
-   * 匹配「@某个成员」的正则工厂。
-   *
-   * 名字和 id 都认 —— 后端 `extractMentioned` 两者都认，前端的高亮/取消
-   * 也必须一致，否则「用 id @ 过一次」的文本点不掉。
-   */
-  const mentionRe = (member: { id: string; name: string }, flags = 'i') => {
-    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    // 名字与 id 相同时只留一个分支，避免 `(?:a|a)` 这种无意义的分组
-    const alts = member.id === member.name ? [member.name] : [member.name, member.id];
-    return new RegExp(`@\\s*(?:${alts.map(esc).join('|')})(?![\\w-])`, flags);
-  };
-
-  /**
-   * 点成员 chip：**已 @ 就取消，没 @ 就插入**。
-   *
-   * ## 为什么必须能取消
-   *
-   * 早先只能插入，点错了只能回到输入框里手动删那几个字符 —— 而 chip 本身
-   * 是高亮的，看起来就像个开关（按下去了要能弹起来）。用户点第二下没有
-   * 任何反应，只会以为按钮坏了。
-   *
-   * ## 插入为什么追加到末尾
-   *
-   * ChatSender 的 textarea 在 shadow DOM 里，拿不到可靠的光标位置，硬插会
-   * 把文字打到用户预料之外的地方。追加是可预期的，且后端只做正则匹配、
-   * 不关心位置。
-   *
-   * ## 删除时的空白处理
-   *
-   * 只删 `@名字` 会在中间留下两个连续空格（`甲 @乙 丙` → `甲  丙`）。
-   * 顺手把 `@名字` 后面那个空格一起吃掉，再把连续空格并成一个。
-   */
-  const toggleMention = useCallback(
-    (member: { id: string; name: string }) => {
-      if (mentionRe(member).test(inputValue)) {
-        const stripped = inputValue
-          .replace(mentionRe(member, 'gi'), ' ')
-          .replace(/[ \t]{2,}/g, ' ')
-          .trim();
-        onChange(stripped);
-        return;
-      }
-      const at = `@${member.name} `;
-      const base = inputValue.length && !inputValue.endsWith(' ') ? `${inputValue} ` : inputValue;
-      onChange(`${base}${at}`);
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [inputValue, onChange]
-  );
+  async function sendGuidance() {
+    if (!onGuide || !guidance || guiding) return;
+    setGuiding(true);
+    let accepted = false;
+    try {
+      await onGuide(guidance, () => {
+        accepted = true;
+        saveGuidance('');
+        setGuiding(false);
+      });
+    } finally {
+      if (!accepted) setGuiding(false);
+    }
+  }
 
   const handleSend = useCallback((e: any) => {
-    const content = e?.detail?.message || e?.detail || e?.message || inputValue;
+    if (sendBlocked || pendingPastes || pausing || guiding) return;
+    const content = e?.detail?.value || e?.detail?.message || e?.detail || e?.message || inputValue;
     const text = (typeof content === 'string' && content.trim()) || inputValue.trim();
     // A35：只挂了附件、没写正文时也要能发出去
-    const hasSomething = !!text || attachments.length > 0;
-    if (hasSomething && (!modelRequired || selectedModel)) {
-      onSend(withAttachments(text));
-      setAttachments(prev => {
+    const hasSomething = !!text || (!materialOnly && attachments.length > 0);
+    if (hasSomething && (pauseControls || !modelRequired || modelSelected)) {
+      if (pauseControls) {
+        saveGuidance([guidance, withAttachments(text)].filter(Boolean).join('\n\n'));
+        onChange('');
+      } else if (onSend(materialOnly ? inputValue : withAttachments(text), materialOnly ? undefined : replyTarget) === false) return;
+      setMention(undefined);
+      setReplyMenu(false);
+      if (!materialOnly) setAttachments(prev => {
         for (const a of prev) revokePreview(a);
         return [];
       });
     }
-  }, [inputValue, selectedModel, modelRequired, onSend, attachments, withAttachments]);
+  }, [inputValue, modelSelected, modelRequired, onSend, attachments, materialOnly, pendingPastes, revokePreview, sendBlocked, setAttachments, withAttachments, replyTarget, pausing, guiding, pauseControls, guidance, saveGuidance, onChange]);
 
-  const handleChange = useCallback((e: any) => {
-    const value = e?.detail ?? e ?? '';
-    onChange(typeof value === 'string' ? value : '');
-  }, [onChange]);
+  const handleChange = (e: any) => {
+    // The host can also receive a native change event on blur without a text payload.
+    const next = typeof e === 'string' ? e : e?.detail;
+    if (typeof next !== 'string') return;
+    onChange(next);
+    if (isGroup && !materialOnly) locateMention(next, findSenderTextarea()?.selectionStart ?? next.length);
+  };
 
   const currentModeConfig = PERMISSION_MODE_CONFIG[permissionMode];
+  const sendReady = !isLoading && !agentSwitching && !sendBlocked && !guiding && pendingPastes === 0 && (!modelRequired || modelSelected) &&
+    (Boolean(inputValue.trim()) || (!materialOnly && attachments.length > 0));
+  const showResume = paused && !sendReady;
+  const taskActionLabel = t(showResume ? 'chat.input.resumeTask' : pausing ? 'chat.input.pausing' : 'chat.input.pauseTask');
 
   /* A151：只读清单时按钮上不写模型名 —— 写了就等于说「现在用的是这个」，
      而那个值我们既没设也改不了。改成与下方徽标同一句话，语义一致。
      P3：手动模式下这个值**是**我们自己填的，所以照实写；没填才给提示语。 */
+  const selectedModelRecord = models.find(m => m.modelId === selectedModel && m.enabled !== false);
   const selectedModelName = manualModel
     ? selectedModel || t('chat.input.manualModel')
     : !canPickModel
       ? t('chat.input.modelByAgent')
-      : models.find(m => m.modelId === selectedModel)?.name
+      : selectedModelRecord?.name
         /* A213：configured（本机 CLI 配置 / 桌面端自定义模型）不在内置清单里，
            不查这组的话芯片会一直显示「选择模型」，用户会以为没选上。 */
         || configuredModels?.find(m => m.id === selectedModel)?.label
@@ -720,68 +816,71 @@ export function ChatInput({
 
   return (
     <div
-      className="tcv2-inputwrap px-4 pb-3 pt-2"
-      style={{
-        /* 2026-11-21 v2（定版四图）：整块常驻毛玻璃退役 —— 输入卡本体
-           （t-chat-sender 的 ::part(t-chat__input__content)）本来就是实底
-           卡（底色 + 16px 圆角 + 投影），wrapper 只做定位；半透明只留给
-           「按需出现的行」：附件行（下方 .tcv2-glassrow）、待发送排队行
-           （排队功能落地后同款）。底部锚定渐变见 index.css
-           .tcv2-inputwrap::before。 */
-      }}
+      className={`tc-chat-composer pb-3 pt-2 ${compactResearch ? 'px-6' : 'px-4'}`}
+      data-send-ready={sendReady ? '' : undefined}
     >
       {/* A215：内容列宽度与居中规则的唯一来源（.tc-chat-column，见 index.css）。
           流内的「上一轮指令未完成」状态条用的是同一个类，改宽度只改一处。 */}
-      <div className="tc-chat-column">
-        {/*
-          群聊成员条。
-          放在发送器**上方**而不是塞进 footer-prefix：成员是「这次要 @ 谁」，
-          属于内容前置信息，和「权限模式」这种会话级设置不是一层。
-          成员多时允许换行，不滚动 —— 换行是可预期的，横向滚动会藏人。
-        */}
-        {isGroup && (
-          <div className="mb-2 flex flex-wrap items-center gap-1.5">
-            <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {t('chat.input.mentionMembers')}
-            </span>
-            {mentionMembers!.map(m => {
-              // 已提过的成员高亮：告诉用户「这个人已经被叫上了」。
-              // 后端 extractMentioned 同时认 id 和展示名，这里也必须都认，
-              // 否则用户 @hermes 之后 chips 不高亮，会以为没生效。
-              const used = mentionRe(m).test(inputValue);
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => toggleMention(m)}
-                  // title 随状态变：点下去会发生什么，直接写在提示里。
-                  // （打靶脚本改用 data-mention-name 定位，不依赖这句文案。）
-                  title={used ? t('chat.input.mentionRemove', { name: m.name }) : t('chat.input.mentionAdd', { name: m.name })}
-                  aria-pressed={used}
-                  data-mention-name={m.name}
-                  className="flex items-center gap-1 rounded-full px-2 py-[3px] text-caption transition-opacity hover:opacity-80"
-                  style={{
-                    backgroundColor: used ? 'var(--td-brand-color-light)' : 'var(--td-bg-color-secondarycontainer)',
-                    color: used ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
-                  }}
-                >
-                  <span
-                    className="h-1.5 w-1.5 rounded-full"
-                    style={{ backgroundColor: used ? 'var(--td-brand-color)' : 'var(--td-text-color-placeholder)' }}
-                  />
-                  {m.name}
-                </button>
-              );
-            })}
+      <div className="tc-chat-column relative" ref={groupComposer}
+        onKeyDownCapture={event => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === 'Escape' && (mention || replyMenu)) {
+            event.stopPropagation();
+            event.preventDefault();
+            setMention(undefined);
+            setReplyMenu(false);
+            return;
+          }
+          if (!mention || !event.nativeEvent.composedPath().some(node => node instanceof HTMLTextAreaElement)) return;
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
+            setMention(undefined);
+            return;
+          }
+          if (!['Enter', 'Tab', 'ArrowDown', 'ArrowUp'].includes(event.key) || event.shiftKey || event.ctrlKey || event.metaKey) return;
+          if (event.key === 'Tab' && !mentionChoices.length) { setMention(undefined); return; }
+          event.preventDefault();
+          event.stopPropagation();
+          if (!mentionChoices.length) return;
+          if (event.key === 'Enter' || event.key === 'Tab') insertMention(mentionChoices[mentionIndex] ?? mentionChoices[0]);
+          else setMentionIndex(index => (index + (event.key === 'ArrowDown' ? 1 : -1) + mentionChoices.length) % mentionChoices.length);
+        }}>
+        {mention && <div className="group-composer-menu group-composer-mentions" data-composer-mentions>
+          <div className="group-composer-menu-heading">{en ? 'Mention a group member' : '提及群成员'}</div>
+          <div className="group-composer-menu-scroll" role="listbox" aria-label={en ? 'Group members' : '可提及的群成员'}>
+            {mentionChoices.map((agent, index) => <button type="button" role="option" className="group-composer-option"
+              aria-selected={index === mentionIndex} data-mention-name={agent.name} key={agent.id}
+              onPointerDown={event => event.preventDefault()} onClick={() => insertMention(agent)}>
+              <ComposerMemberAvatar member={agent} /><span>{agent.name}</span>
+            </button>)}
           </div>
-        )}
+          {!mentionChoices.length && <p className="group-composer-menu-heading" role="status">{en ? 'No matching members' : '没有匹配的群成员'}</p>}
+        </div>}
+        {!materialOnly && replyMenu && mentionMembers && <div className="group-composer-menu group-composer-models" data-group-model-menu
+          role="dialog" aria-label={en ? 'Choose who replies' : '指定回复成员和模型'}>
+          <GroupComposerMenu members={mentionMembers} selection={replyTarget} onSelect={(next, modelLabel) => {
+            draftExtras.replySelection = next && { ...next, modelLabel };
+            setReplySelection(draftExtras.replySelection);
+            setReplyMenu(false);
+            findSenderTextarea()?.focus();
+          }} />
+        </div>}
+        <PermissionGapNotice message={permissionGap} testId="live-permission-gap" />
 
-        {/* 权限强制缺口：与底部的权限模式选择器同屏（生图模式没有权限选择器，不显示） */}
-        {!imageMode && (
-          <PermissionGapNotice message={permissionGap} testId="live-permission-gap" />
-        )}
+        {guidance && onGuide && <div className="mb-2 flex min-w-0 items-center gap-2 rounded-lg border border-[var(--td-component-stroke)] px-3 py-1.5 text-caption"
+          data-queued-guidance>
+          <CornerDownRight size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />
+          <span role="status" className="min-w-0 flex-1 truncate" title={guidance}>{guidance}</span>
+          <button type="button" className="tc-btn-secondary shrink-0" disabled={guiding || pausing || modelUnavailable || agentSwitching || sendBlocked || (isLoading && !pauseControls)}
+            title={pauseControls || paused ? t('chat.input.guideHint') : undefined} onClick={() => void sendGuidance()}>
+            {t(guiding ? 'chat.input.sendingGuidance' : pauseControls || paused ? 'chat.input.guide' : 'chat.input.sendGuidance')}
+          </button>
+          <button type="button" className="tc-icon-btn h-8 w-8 shrink-0" disabled={guiding}
+            title={t('chat.input.removeGuidance')} aria-label={t('chat.input.removeGuidance')} onClick={() => saveGuidance('')}>
+            <Trash2 size={14} aria-hidden="true" />
+          </button>
+        </div>}
 
-        {isGroup && mentionHint && (
+        {isGroup && !materialOnly && mentionHint && (
           <div
             className="mb-2 rounded-lg px-2.5 py-1.5 text-caption"
             style={{
@@ -793,9 +892,9 @@ export function ChatInput({
           </div>
         )}
 
-        {/* 粘贴失败提示（A93）：只在落盘失败时出现，4 秒后自己消失 */}
-        {pasteNote && (
+        {(pendingPastes > 0 || pasteNote) && (
           <div
+            role="status"
             className="mb-2 rounded-lg px-2.5 py-1.5 text-caption"
             style={{
               backgroundColor: 'var(--td-bg-color-secondarycontainer)',
@@ -803,130 +902,130 @@ export function ChatInput({
             }}
             data-paste-note
           >
-            {pasteNote}
+            {pendingPastes ? t('chat.input.pastePending') : pasteNote}
           </div>
         )}
 
-        {/* 附件条（A35）→ v2 玻璃行（2026-11-21 定版）：从输入卡内部搬出来，
-            成为输入卡上方**按需出现**的半透明行（毛玻璃 72% + blur12）——
-            只有粘贴/上传附件、图片时才存在，发完即撤。图片附件（有
-            previewUrl）保持缩略卡 —— 点击预览（ImageViewer）、悬停出删除钮；
-            文件/目录/视频保持原 chip。 */}
-        {attachments.length > 0 && (
-          <div
-            className="tcv2-glassrow mb-2 flex flex-wrap items-center gap-1.5 px-3 py-2"
-            data-attachments
-          >
-            {attachments.map(a => {
-              if (a.kind === 'image' && a.previewUrl) {
-                return (
-                  <span
-                    key={a.path}
-                    title={a.path}
-                    data-attachment={a.path}
-                    data-attachment-kind={a.kind}
-                    className="group relative h-14 w-14 overflow-hidden rounded-lg border"
-                    style={{ borderColor: 'var(--td-component-border)' }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setPreviewing(a.previewUrl ?? null)}
-                      title={t('chat.input.previewImage', { name: a.name })}
-                      aria-label={t('chat.input.previewImage', { name: a.name })}
-                      className="h-full w-full"
-                    >
-                      <img
-                        src={a.previewUrl}
-                        alt={a.name}
-                        className="h-full w-full object-cover"
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAttachments(prev => {
-                          revokePreview(prev.find(x => x.path === a.path));
-                          return prev.filter(x => x.path !== a.path);
-                        })
-                      }
-                      title={t('chat.input.removeAttachment')}
-                      aria-label={t('chat.input.removeAttachmentNamed', { name: a.name })}
-                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full transition-opacity hover:bg-[var(--tc-hover-chrome)] sm:opacity-0 sm:group-hover:opacity-100"
-                      style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}
-                    >
-                      <X size={10} />
-                    </button>
-                  </span>
-                );
-              }
-              const Icon = iconOf(a.kind);
-              return (
-                <span
-                  key={a.path}
-                  title={a.path}
-                  data-attachment={a.path}
-                  data-attachment-kind={a.kind}
-                  className="flex max-w-[260px] items-center gap-1.5 rounded-lg px-2 py-1 text-caption"
-                  style={{
-                    backgroundColor: 'var(--td-bg-color-secondarycontainer)',
-                    color: 'var(--td-text-color-secondary)',
-                  }}
-                >
-                  <Icon size={12} className="shrink-0" />
-                  <span className="min-w-0 truncate">{a.name}</span>
-                  {a.size > 0 && (
-                    <span className="shrink-0 tabular-nums opacity-60">{formatSize(a.size)}</span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setAttachments(prev => {
-                        revokePreview(prev.find(x => x.path === a.path));
-                        return prev.filter(x => x.path !== a.path);
-                      })
-                    }
-                    title={t('chat.input.removeAttachment')}
-                    aria-label={t('chat.input.removeAttachmentNamed', { name: a.name })}
-                    className="ml-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                  >
-                    <X size={10} />
-                  </button>
-                </span>
-              );
-            })}
-            <button
-              type="button"
-              onClick={() =>
-                setAttachments(prev => {
-                  for (const a of prev) revokePreview(a);
-                  return [];
-                })
-              }
-              className="text-caption underline-offset-2 hover:underline"
-              style={{ color: 'var(--td-text-color-placeholder)' }}
-              data-attach-clear
-            >
-              {t('chat.input.clear')}
-            </button>
-          </div>
-        )}
-
+        {!!knowledgeSessionId && knowledgePicks.length > 0 && <div className="kb-composer-excerpts" aria-label={en ? 'Sources for this question' : '本轮选用的资料'}>
+          <span>{en ? 'For this question' : '本轮资料'}</span>
+          {knowledgePicks.map(pick => <button key={pick.id} type="button" title={pick.title}
+            aria-label={en ? `Remove ${pick.title}` : `移除片段「${pick.title}」`}
+            onClick={() => removeComposerPicks(knowledgeSessionId, [pick.token])}>
+            <span>{pick.title}</span><X size={13} aria-hidden="true" /></button>)}
+        </div>}
         <ChatSender
           ref={chatSenderRef}
           value={inputValue}
-          placeholder={imageMode ? t('chat.input.imagePlaceholder') : t('chat.input.placeholder')}
-          disabled={modelRequired && !selectedModel}
-          loading={isLoading}
+          placeholder={pauseControls ? t('chat.input.guidancePlaceholder') : placeholder ?? t('chat.input.placeholder')}
+          disabled={agentSwitching || (!pauseControls && modelRequired && !modelSelected)}
+          sendBtnDisabled={!sendReady && !guidanceReady}
+          loading={isLoading && !pauseControls}
           autosize={{ minRows: 1, maxRows: 6 }}
           actions={['send']}
           onSend={handleSend}
           onStop={onStop}
           onChange={handleChange}
         >
+          {(pauseControls || showResume) && <div slot="actions" className="flex shrink-0 items-center gap-1">
+            {guidanceReady && <button type="button" className="tc-icon-btn size-[var(--td-comp-size-s)]"
+              title={t('chat.input.queueGuidance')} aria-label={t('chat.input.queueGuidance')}
+              {...attachmentButtonAction(() => handleSend(undefined))}><ListPlus size={17} aria-hidden="true" /></button>}
+            <button type="button" className="tc-btn-brand tc-chat-task-action"
+              disabled={showResume ? !onResume || modelUnavailable || agentSwitching || sendBlocked || guiding : pausing}
+              title={showResume ? `${t('chat.input.paused')} · ${taskActionLabel}` : taskActionLabel}
+              aria-label={taskActionLabel}
+              {...attachmentButtonAction(() => showResume ? onResume?.() : void onPause?.())}>
+              {showResume ? <Play size={16} aria-hidden="true" /> : <Pause size={16} aria-hidden="true" />}
+            </button>
+          </div>}
+          {!materialOnly && attachments.length > 0 && (
+            <div
+              slot="inner-header"
+              className="flex max-h-56 flex-wrap items-center gap-2 overflow-y-auto px-3 pb-2 pt-3"
+              data-attachments
+            >
+              {attachments.map(a => {
+                if (a.kind === 'image' && a.previewUrl) {
+                  return (
+                    <span
+                      key={a.path}
+                      title={a.path}
+                      data-attachment={a.path}
+                      data-attachment-kind={a.kind}
+                      className="group relative h-24 w-24 overflow-hidden rounded-xl border bg-[var(--td-bg-color-secondarycontainer)]"
+                      style={{ borderColor: 'var(--td-component-border)' }}
+                    >
+                      <button
+                        type="button"
+                        {...attachmentButtonAction(() => setPreviewing(a.previewUrl ?? null))}
+                        title={t('chat.input.previewImage', { name: a.name })}
+                        aria-label={t('chat.input.previewImage', { name: a.name })}
+                        className="h-full w-full"
+                      >
+                        <img
+                          src={a.previewUrl}
+                          alt={a.name}
+                          className="block h-full w-full object-contain"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        {...attachmentButtonAction(() => removeAttachment(a.path))}
+                        title={t('chat.input.removeAttachment')}
+                        aria-label={t('chat.input.removeAttachmentNamed', { name: a.name })}
+                        className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full shadow-sm hover:bg-[var(--tc-hover-chrome)]"
+                        style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}
+                      >
+                        <X size={10} />
+                      </button>
+                    </span>
+                  );
+                }
+                const Icon = iconOf(a.kind);
+                return (
+                  <span
+                    key={a.path}
+                    title={a.path}
+                    data-attachment={a.path}
+                    data-attachment-kind={a.kind}
+                    className="flex max-w-[260px] items-center gap-1.5 rounded-lg px-2 py-1 text-caption"
+                    style={{
+                      backgroundColor: 'var(--td-bg-color-secondarycontainer)',
+                      color: 'var(--td-text-color-secondary)',
+                    }}
+                  >
+                    <Icon size={12} className="shrink-0" />
+                    <span className="min-w-0 truncate">{a.name}</span>
+                    {a.size > 0 && (
+                      <span className="shrink-0 tabular-nums opacity-60">{formatSize(a.size)}</span>
+                    )}
+                    <button
+                      type="button"
+                      {...attachmentButtonAction(() => removeAttachment(a.path))}
+                      title={t('chat.input.removeAttachment')}
+                      aria-label={t('chat.input.removeAttachmentNamed', { name: a.name })}
+                      className="ml-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                );
+              })}
+              <button
+                type="button"
+                {...attachmentButtonAction(clearAttachments)}
+                className="text-caption underline-offset-2 hover:underline"
+                style={{ color: 'var(--td-text-color-placeholder)' }}
+                data-attach-clear
+              >
+                {t('chat.input.clear')}
+              </button>
+            </div>
+          )}
           {/* 模型选择器和权限模式选择器放在 footer-prefix 插槽 */}
           <div slot="footer-prefix" className="flex flex-wrap items-center gap-2">
             {/* 附件（A35）：放在最左 —— 与 IM 里「+」的位置一致，先选东西再打字 */}
-            <div ref={attachBoxRef} className="relative">
+            <div ref={attachBoxRef} className="relative" hidden={materialOnly}>
               <button
                 type="button"
                 /* 用 pointerdown 而不是 click 打开菜单：ChatSender 的宿主会在
@@ -971,7 +1070,7 @@ export function ChatInput({
               {/* 菜单 portal 到 body：留在 ChatSender 的 slot 里点不动
                   （同上，宿主把兼容性 mouse 事件吃掉了），而且浮层本来也
                   不该被输入区的圆角裁切。 */}
-              {attachMenu &&
+              {!materialOnly && attachMenu &&
                 createPortal(
                   <div
                     ref={attachMenuRef}
@@ -1027,7 +1126,10 @@ export function ChatInput({
                 hidden
                 accept="image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.json,.csv,.log,.zip"
                 onChange={e => {
-                  addAttachments(e.target.files);
+                  const files = Array.from(e.target.files ?? []);
+                  addAttachments(files.filter(file => !PASTED_IMAGE_EXTENSIONS.has(file.type)));
+                  const images = files.filter(file => PASTED_IMAGE_EXTENSIONS.has(file.type));
+                  if (images.length) void addImageAttachments(images);
                   e.target.value = '';
                 }}
                 data-attach-input="file"
@@ -1047,272 +1149,46 @@ export function ChatInput({
                 data-attach-input="folder"
               />
             </div>
+            {draftControls ?? agentControls}
+            {!!knowledgeSessionId && !materialOnly && <button type="button" data-kb-composer-search
+              className="group-composer-target clab-chip kb-composer-lookup" aria-haspopup="dialog"
+              {...attachmentButtonAction(() => openKbPanel({ view: 'search', sessionId: knowledgeSessionId }))}>
+              <BookOpen size={15} aria-hidden="true" /><span>{en ? 'Find sources' : '查资料'}</span>
+            </button>}
 
-            <div
+            {isGroup && !materialOnly && <>
+              <button type="button" className="tc-icon-btn h-8 w-8" aria-expanded={!!mention}
+                title={en ? 'Mention a member' : '提及群成员'} aria-label={en ? 'Mention a member' : '提及群成员'}
+                onPointerDown={event => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  toggleMentionMenu();
+                }} onClick={event => { if (event.detail === 0) toggleMentionMenu(); }}><AtSign size={16} /></button>
+              <button type="button" className="group-composer-target clab-chip"
+                aria-label={en ? 'Choose who replies' : '指定回复成员和模型'}
+                aria-haspopup="dialog" aria-expanded={replyMenu} data-group-model-trigger
+                onPointerDown={event => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  toggleGroupModelMenu();
+                }} onClick={event => { if (event.detail === 0) toggleGroupModelMenu(); }}>
+                {member && !mentionedMembers.length && <ComposerMemberAvatar member={member} />}
+                <span>{mentionedMembers.length
+                  ? mentionedMembers.length === 1
+                    ? `@${mentionedMembers[0].name}${mentionedMembers[0].id === member?.id && replySelection?.modelLabel ? ` · ${replySelection.modelLabel}` : ''}`
+                    : (en ? `@${mentionedMembers.length} members` : `@ ${mentionedMembers.length} 位成员`)
+                  : member ? `${member.name}${replySelection?.modelLabel ? ` · ${replySelection.modelLabel}` : ''}`
+                  : (en ? 'Follow group rules' : '按群规则回复')}</span>
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
+            </>}
+            {!isGroup && !compactResearch && <div
               className="h-5 w-px rounded-full"
               style={{ backgroundColor: 'var(--td-component-stroke)' }}
-            />
+            />}
 
-            {imageMode ? (
+            {!compactResearch && !materialOnly && (
               <>
-                {/* 生图模型：默认 CogView-3-Flash（本机实测唯一免费可用） */}
-                <Select
-                  value={imageModel}
-                  onChange={(value) => onImageModelChange?.(value as string)}
-                  placeholder={t('chat.input.imageModel')}
-                  size="medium"
-                  style={{ width: en ? 210 : 190 }}
-                  suffixIcon={<ChevronDown size={14} />}
-                  popupVisible={openSelect === 'imageModel'}
-                  onPopupVisibleChange={v => setOpenSelect(v ? 'imageModel' : null)}
-                  popupProps={{
-                    overlayClassName: 'image-model-select-popup',
-                    overlayInnerStyle: { width: en ? 280 : 250, padding: '6px 4px' },
-                  }}
-                >
-                  {IMAGE_MODELS.map(m => (
-                    <Select.Option key={m.id} value={m.id} label={m.name}>
-                      <div className="flex flex-col py-0.5">
-                        <span className="text-body font-medium leading-5">{m.name}</span>
-                        {m.note && (
-                          <span
-                            className="text-caption leading-4 truncate"
-                            style={{ color: 'var(--td-text-color-secondary)' }}
-                          >
-                            {t(IMAGE_MODEL_NOTE_KEY[m.id])}
-                          </span>
-                        )}
-                      </div>
-                    </Select.Option>
-                  ))}
-                </Select>
-
-                {/* 分隔线 */}
-                <div
-                  className="h-5 w-px rounded-full"
-                  style={{ backgroundColor: 'var(--td-component-stroke)' }}
-                />
-
-                {/* 尺寸：方形 / 横版 / 竖版对成图构图影响很大，必须可选 */}
-                <Select
-                  value={imageSize}
-                  onChange={(value) => onImageSizeChange?.(value as string)}
-                  placeholder={t('chat.input.imageSize')}
-                  size="medium"
-                  style={{ width: en ? 200 : 170 }}
-                  suffixIcon={<ChevronDown size={14} />}
-                  popupVisible={openSelect === 'imageSize'}
-                  onPopupVisibleChange={v => setOpenSelect(v ? 'imageSize' : null)}
-                  popupProps={{
-                    overlayClassName: 'image-size-select-popup',
-                    overlayInnerStyle: { width: en ? 230 : 200, padding: '6px 4px' },
-                  }}
-                >
-                  {IMAGE_SIZES.map(s => (
-                    <Select.Option key={s} value={s} label={t(IMAGE_SIZE_KEY[s])} />
-                  ))}
-                </Select>
-              </>
-            ) : (
-              <>
-            {/*
-              模型选择器。
-              注意：models 为空表示「该 Agent 自己管模型」——hermes 用自己
-              配置里的默认模型，opencode 之外有些 ACP Agent 也不上报列表。
-              这时不能把发送键也禁掉（否则 agent 明明在线却发不出消息），
-              改成显示一个不可点的说明徽标，诚实地告诉用户模型由 Agent 决定。
-            */}
-            {models.length > 0 || manualModel ? (
-              /* A73：换成自绘触发器 + ModelSelectPopup。
-                 原来是 TDesign <Select>，做不出截图里的标题栏、底部通栏和行内 ✓，
-                 详见 ModelSelectPopup 文件头。 */
-              <>
-                <button
-                  type="button"
-                  data-model-trigger
-                  aria-haspopup="dialog"
-                  aria-expanded={openSelect === 'model'}
-                  title={selectedModelName}
-                  onPointerDown={e => {
-                    // 别抢输入框焦点 —— 用户接着还要打字
-                    e.preventDefault();
-                    if (openSelect === 'model') {
-                      setOpenSelect(null);
-                      setModelAnchor(null);
-                      return;
-                    }
-                    const r = e.currentTarget.getBoundingClientRect();
-                    setOpenSelect('model');
-                    setModelAnchor({ left: r.left, top: r.top, width: r.width });
-                  }}
-                  onKeyDown={e => {
-                    if (e.key !== 'Enter' && e.key !== ' ') return;
-                    e.preventDefault();
-                    const r = e.currentTarget.getBoundingClientRect();
-                    setOpenSelect('model');
-                    setModelAnchor({ left: r.left, top: r.top, width: r.width });
-                  }}
-                  /* A74：字号从 text-caption(11px) 提到 text-body(13px)，与
-                     右侧两颗 Select 触发器、以及各自浮层里的选项行统一。
-                     三颗芯片同高 32 / 同圆角 8 / 同字号，差别只在内容。
-                     A75：底色交给 `.clab-chip`（见 index.css）—— 原来写的是
-                     Tailwind 的 hover:bg-[...]，非 important，被 TDesign 的
-                     `.t-select .t-input--medium` 一族压过去，于是三颗芯片里
-                     只有这颗 hover 不亮、展开后也不亮，并排一眼能看出来。 */
-                  /* A141：宽度从「固定 140px」改成「内容自适应 + 上限」。
-                     （⚠️ 注释里别写旧类名的字面量 —— Tailwind 的 JIT 扫描的是**文件全文**，
-                     注释里出现过的类名照样会生成一条没人用的 CSS 规则。实测：
-                     旧类名只在注释里出现，dist 的 CSS 里却仍有它。）
-                     实测固定 140 时，`Auto` 的名字只占 27.8px，剩下 112px 全是空气；
-                     而 `DeepSeek-V4.1-Flash (sg)` 只给到 96px，直接被截成
-                     「DeepSeek-V4.1-Flas…」—— 两头都不对。
-                     现在：短名自己收紧（`Auto` 62px / `Hy3` 57px），长名按内容展开，
-                     只有病态长的名字才省略，完整名称始终在 `title` 里（上面已挂），
-                     展开的弹层里也完整显示。
-                     为什么不按最长名固定宽度：那样每颗短名芯片都带着 140px 空白，
-                     而这一行并排还有权限、工具两颗芯片，空白会连成一片。
-                     为什么上限是 208：固定开销实测 34px（左右内边距 16 + gap 4 + 箭头 14），
-                     于是文本预算 174px。把 `data/model-catalog.json` 里 **137 个真实
-                     模型名**逐个塞进真实 DOM 量过（不是估算），最宽的是
-                     `DeepSeek V4 Flash Vision Exp` = 170.7px，第二 `Nemotron 3.5
-                     Lightning Free` = 165.4px —— 208 让**全部 137 个名字都不省略**，
-                     还余 3px 给字体回退差异。208 而不是 205：留一点余量，
-                     免得换了字体栈就掉回省略态。
-                     为什么不拉到 244 让任意长度都完整：芯片在窄窗口下会把
-                     权限下拉挤到换行，为不存在的名字牺牲整行平衡不划算。 */
-                  className="clab-chip flex h-8 max-w-[208px] min-w-[56px] shrink-0 items-center justify-between gap-1 rounded-lg px-2 text-body"
-                  style={{
-                    // A151：只读清单时文字用占位色 —— 它表达的是「本应用说了不算」，
-                    // 与真正选中了某个模型（主色）必须是两种视觉。
-                    color: selectedModel && (canPickModel || manualModel)
-                      ? 'var(--td-text-color-primary)'
-                      : 'var(--td-text-color-placeholder)',
-                  }}
-                >
-                  <span className="min-w-0 truncate">{selectedModelName}</span>
-                  {/* A74：箭头用二级色，与右侧两颗 Select 的箭头同色
-                      （原来继承正文色，比它们黑一档，并排时一眼看出是两套） */}
-                  <ChevronDown size={14} style={{ color: 'var(--td-text-color-secondary)' }} />
-                </button>
-                {openSelect === 'model' && modelAnchor && (
-                  <ModelSelectPopup
-                    models={models}
-                    value={selectedModel}
-                    configuredModels={configuredModels}
-                    readonly={!canPickModel && !manualModel}
-                    manual={manualModel}
-                    note={modelSource?.note}
-                    currentId={modelSource?.currentModel}
-                    onSelectUnverified={onSelectUnverified}
-                    onChange={v => {
-                      onModelChange(v);
-                      setOpenSelect(null);
-                      setModelAnchor(null);
-                    }}
-                    onClose={() => {
-                      setOpenSelect(null);
-                      setModelAnchor(null);
-                    }}
-                    onAddModel={() => {
-                      setOpenSelect(null);
-                      setModelAnchor(null);
-                      onAddModel?.();
-                    }}
-                    anchor={modelAnchor}
-                  />
-                )}
-              </>
-            ) : (
-              <span
-                className="flex items-center rounded-lg px-2.5 py-1.5 text-caption"
-                style={{
-                  backgroundColor: 'var(--td-bg-color-secondarycontainer)',
-                  color: 'var(--td-text-color-placeholder)',
-                }}
-                title={t('chat.input.modelByAgentHint')}
-              >
-                {t('chat.input.modelByAgent')}
-              </span>
-            )}
-            
-            {/* 分隔线 */}
-            <div
-              className="h-5 w-px rounded-full"
-              style={{ backgroundColor: 'var(--td-component-stroke)' }}
-            />
-
-            {/*
-              A62：思考强度选择器。**只在当前模型真有档位表时出现**。
-
-              放在模型选择器与权限模式之间：它跟模型是 1:1 的关系
-              （换模型就得重新判），跟权限模式是同一类「这一轮怎么跑」的开关。
-
-              第一项「默认」= 不显式传参、用 CLI 自己的默认（等价 config.toml
-              里那一行）。它不是"第 0 档"，而是一个独立的语义 —— 所以单独列出来，
-              不把 defaultLevel 塞进档位列表里（那会让用户以为它和一档一样可选、
-              一样会被显式传给 CLI）。
-            */}
-            {reasoningLevels && (
-              <div data-reasoning-select>
-                <Tooltip
-                  content={
-                    reasoningOfSelectedModel?.defaultLevel
-                      ? t('chat.input.reasoningDefaultLevel', { level: reasoningLevels.find(l => l.value === reasoningOfSelectedModel.defaultLevel)?.label ?? reasoningOfSelectedModel.defaultLevel })
-                      : t('chat.input.reasoningDefaultHint')
-                  }
-                  placement="top"
-                >
-                  <Select
-                    borderless
-                    className="clab-chip-select"
-                    value={reasoningEffort}
-                    onChange={(value) => onReasoningEffortChange?.(value as string)}
-                    size="medium"
-                    style={{ width: en ? 118 : 100 }}
-                    suffixIcon={<ChevronDown size={14} />}
-                    popupVisible={openSelect === 'reasoning'}
-                    onPopupVisibleChange={v => setOpenSelect(v ? 'reasoning' : null)}
-                    prefixIcon={<Brain size={14} />}
-                    popupProps={{
-                      overlayClassName: 'clab-choice-popup reasoning-select-popup',
-                      overlayInnerStyle: { width: en ? 210 : 180, padding: '6px 4px' }
-                    }}
-                  >
-                    <Select.Option value="" label={t('chat.input.default')}>
-                      <div className="flex items-center gap-2 py-0.5">
-                        <span className="text-body leading-5">{t('chat.input.default')}</span>
-                        <span
-                          className="text-caption leading-4"
-                          style={{ color: 'var(--td-text-color-placeholder)' }}
-                        >
-                          {t('chat.input.defaultOptionHint')}
-                        </span>
-                      </div>
-                    </Select.Option>
-                    {reasoningLevels.map(level => (
-                      <Select.Option
-                        key={level.value}
-                        value={level.value}
-                        label={level.label}
-                      >
-                        <div className="flex w-full min-w-0 flex-col py-0.5">
-                          <span className="text-body leading-5">{level.label}</span>
-                          {level.description && (
-                            <span
-                              className="text-caption leading-4 truncate"
-                              style={{ color: 'var(--td-text-color-secondary)' }}
-                            >
-                              {level.description}
-                            </span>
-                          )}
-                        </div>
-                      </Select.Option>
-                    ))}
-                  </Select>
-                </Tooltip>
-              </div>
-            )}
-
             {/* 权限模式选择器（外层壳带 data 属性，供 UI 测试定位；布局不变 —— 壳就是这一行的 flex 子项） */}
             <div data-permission-mode-select>
               {/* A141：菜单展开时**收起**这个 tooltip（受控，见 permTipVisible）。
@@ -1383,6 +1259,92 @@ export function ChatInput({
                 </Select>
               </Tooltip>
             </div>
+            {!isGroup && <div className="ml-auto flex min-w-0 max-w-full" data-composer-model>
+            {models.length > 0 || manualModel ? (
+              <>
+                <button
+                  type="button"
+                  ref={modelTrigger}
+                  data-model-trigger
+                  aria-haspopup="dialog"
+                  aria-expanded={openSelect === 'model'}
+                  disabled={agentSwitching}
+                  title={selectedModelName}
+                  onPointerDown={event => {
+                    if (event.button !== 0) return;
+                    event.preventDefault();
+                    toggleModelPopup();
+                  }}
+                  onKeyDown={event => {
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                    event.preventDefault();
+                    toggleModelPopup();
+                  }}
+                  className={`clab-chip flex h-8 min-w-0 items-center gap-1.5 rounded-lg px-2 text-body ${reasoning?.levels.length ? 'max-w-[min(284px,100%)]' : 'max-w-[min(232px,100%)]'}`}
+                  style={{
+                    color: selectedModel && (canPickModel || manualModel)
+                      ? 'var(--td-text-color-primary)'
+                      : 'var(--td-text-color-placeholder)',
+                  }}
+                >
+                  {selectedModel && (canPickModel || manualModel) && (
+                    <ModelAvatar id={selectedModel} name={selectedModelName} provider={selectedModelRecord?.providerName} size={17} />
+                  )}
+                  <span className="min-w-0 truncate">{selectedModelName}</span>
+                  {!!reasoning?.levels.length && (
+                    <span data-model-effort className="shrink-0 rounded px-1.5 py-0.5 text-caption text-[var(--td-text-color-secondary)] bg-[var(--tc-fill-hover)]">
+                      {activeEffort?.label ?? t('chat.input.default')}
+                    </span>
+                  )}
+                  <ChevronDown size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" />
+                </button>
+                {openSelect === 'model' && modelAnchor && (
+                  <ModelSelectPopup
+                    models={models}
+                    value={selectedModel}
+                    configuredModels={configuredModels}
+                    readonly={!canPickModel && !manualModel}
+                    manual={manualModel}
+                    note={modelSource?.note}
+                    currentId={modelSource?.currentModel}
+                    onSelectUnverified={onSelectUnverified}
+                    onSetModelEnabled={onSetModelEnabled}
+                    reasoning={reasoning?.levels.length && onReasoningEffortChange ? {
+                      ...reasoning,
+                      value: activeEffort?.value ?? '',
+                      onChange: onReasoningEffortChange,
+                    } : undefined}
+                    onChange={modelId => {
+                      const next = models.find(model => model.modelId === modelId)?.reasoning;
+                      if (modelId !== selectedModel && reasoningEffort && !next?.levels.some(level => level.value === reasoningEffort)) {
+                        onReasoningEffortChange?.('');
+                      }
+                      onModelChange(modelId);
+                      if (!reasoning?.levels.length && !next?.levels.length) closeModelPopup();
+                    }}
+                    onClose={closeModelPopup}
+                    onAddModel={() => {
+                      closeModelPopup();
+                      onAddModel?.();
+                    }}
+                    anchor={modelAnchor}
+                    triggerRef={modelTrigger}
+                  />
+                )}
+              </>
+            ) : (
+              <span
+                className="flex items-center rounded-lg px-2.5 py-1.5 text-caption"
+                style={{
+                  backgroundColor: 'var(--td-bg-color-secondarycontainer)',
+                  color: 'var(--td-text-color-placeholder)',
+                }}
+                title={t('chat.input.modelByAgentHint')}
+              >
+                {t('chat.input.modelByAgent')}
+              </span>
+            )}
+            </div>}
               </>
             )}
           </div>

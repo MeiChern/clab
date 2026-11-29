@@ -1,6 +1,7 @@
 import {
   useState,
   useEffect,
+  useLayoutEffect,
   useCallback,
   useMemo,
   useRef,
@@ -8,9 +9,10 @@ import {
   Suspense,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Routes, Route, useNavigate, useParams, useLocation } from 'react-router-dom';
+import { Routes, Route, Navigate, matchPath, useNavigate, useParams, useLocation } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
 import { MessagePlugin } from 'tdesign-react';
+import { t } from './i18n';
 
 import { useAgents } from './hooks/useAgents';
 import { useTheme } from './hooks/useTheme';
@@ -19,34 +21,46 @@ import { useSessions } from './hooks/useSessions';
 import { useModels } from './hooks/useModels';
 import { emitCredentialsChanged, subscribeCredentialChanges } from './lib/credentialEvents';
 import { useChat } from './hooks/useChat';
+import { useBackgroundTasks } from './hooks/useBackgroundTasks';
 import { useAgentRegistry } from './hooks/useAgentRegistry';
 import { useExtensions, useExtensionDetail } from './hooks/useExtensions';
 import { isAutoSessionTitle } from '../shared/session-title';
 import { asProvenance } from '../shared/provenance';
-import { getScenario } from './scenarios';
-import { exportSessionToMarkdown } from './utils/exportSession';
-import { type PermissionMode, type CustomAgent, type Session, type Model, type OrchestrationMode, type Project, type AgentModelSource, type ExtensionKind, type CliConfiguredModel } from './types';
+import { downloadSessionMarkdown, exportSessionToMarkdown, readLibraryConversationMarkdown, readSessionMarkdown } from './utils/exportSession';
+import { copyText } from './clipboard';
+import { agentEntryAction, type PermissionMode, type CustomAgent, type Session, type Model, type OrchestrationMode, type Project, type AgentModelSource, type AgentSetupSection, type ExtensionKind, type CliConfiguredModel } from './types';
 
 import { NavRail, type NavKey } from './components/NavRail';
+import { AttentionInbox, useAttentionInbox } from './components/AttentionInbox';
+import { ASSISTANT_MEMORY_SOURCE, ASSISTANT_SESSION_ID } from '../shared/assistant-session';
 import { KnowledgeBasePanel, readSavedKbScope } from './components/kb/KnowledgeBasePanel';
+import { citedKbIds, KB_PANEL_EVENT, type KbPanelRequest, type KbTrace } from './components/kb/panelEvents';
 import type { KbScope } from './components/kb/types';
 import { TitleBar } from './components/TitleBar';
 import { CursorGlow } from './components/CursorGlow';
 import { ConversationList, markSessionRead } from './components/ConversationList';
+import { chatFailureOf } from './utils/chatFailure';
+import { ScheduleDialog } from './components/ScheduleDialog';
+import { ConversationActions, type ConversationMenuTarget, type ConversationMenuTrigger,
+  type LocalConversation, type LocalConversationPatch } from './components/ConversationActions';
+import { HandoffDialog, type ForwardRecipient } from './components/HandoffDialog';
 import { ContactsPanel } from './components/ContactsPanel';
-import { ProjectPanel } from './components/ProjectPanel';
+import { DEFAULT_PROJECT_LIST_VIEW, ProjectPanel, type ProjectListView } from './components/ProjectPanel';
 import { ProjectDetail } from './components/ProjectDetail';
 import { ExtensionPanel } from './components/ExtensionPanel';
 import { ExtensionDetail } from './components/ExtensionDetail';
 import { LibraryListPanel, LibraryDetail } from './components/library/LibraryPanel';
-import { MemoryListPanel, MemoryDetail } from './components/memory/MemoryPanel';
-import { InsightsListPanel, InsightsDetail } from './components/insights/InsightsPanel';
+import { DEFAULT_MEMORY_VIEW, MemoryListPanel, MemoryDetail, validMemoryView } from './components/memory/MemoryPanel';
+import { InsightsListPanel, InsightsDetail, validInsightsView } from './components/insights/InsightsPanel';
 import { SidebarResizer } from './components/SidebarResizer';
 import { EmptyState } from './components/EmptyState';
+import { DetailEmptyState } from './components/DetailEmptyState';
+import { ClabCrabOutline } from './components/ClabCrabOutline';
 import { MessagesSquare, Search } from 'lucide-react';
 import { pickDirectory } from './workspace';
 import { AgentDetailPanel } from './components/AgentDetailPanel';
 import { ChatHeader } from './components/ChatHeader';
+import type { ComposerDraftExtras } from './components/ChatInput';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { SettingsPage } from './components/SettingsPage';
 import { setSessionTitleResolver } from './permissions/permissionStore';
@@ -56,7 +70,8 @@ import {
   openInSystemBrowser,
   WORKSPACE_OPEN_URL_EVENT,
 } from './answer/linkRouter';
-import type { Message } from './types';
+import type { Message, RegisteredAgent } from './types';
+import type { CreateGroup } from './components/NewGroupDialog';
 import { api } from './api';
 
 /**
@@ -75,12 +90,20 @@ import { api } from './api';
 const ChatPage = lazy(() =>
   import('./pages/ChatPage').then(m => ({ default: m.ChatPage }))
 );
+const ArchivedConversation = lazy(() =>
+  import('./pages/ChatPage').then(m => ({ default: m.ArchivedConversation }))
+);
+type LibraryChange = { key: string; conversation: LocalConversation | null };
 
 function App() {
   return (
     <Routes>
       <Route path="/" element={<AppContent />} />
       <Route path="/chat/:sessionId" element={<AppContent />} />
+      <Route path="/attention" element={<AppContent />} />
+      <Route path="/contacts" element={<AppContent />} />
+      <Route path="/chat/:sessionId?/history" element={<LegacyHistoryRedirect />} />
+      <Route path="/chat/:sessionId?/knowledge" element={<AppContent />} />
       {/* A119：项目视图的深链。`/projects` = 只开列表栏、没选项目；
           `/projects/:projectId` = 连详情一起打开。刷新与前进/后退都能还原。 */}
       <Route path="/projects" element={<AppContent />} />
@@ -91,13 +114,27 @@ function App() {
           （技能与 MCP 是两个命名空间，同名不冲突）。 */}
       <Route path="/extensions" element={<AppContent />} />
       <Route path="/extensions/:extKind/:extName" element={<AppContent />} />
-      {/* Clab v1：统一会话库与记忆面板的深链。 */}
-      <Route path="/library" element={<AppContent />} />
+      <Route path="/library" element={<LegacyHistoryRedirect />} />
       <Route path="/memory" element={<AppContent />} />
       <Route path="/insights" element={<AppContent />} />
       <Route path="/settings" element={<AppContent />} />
     </Routes>
   );
+}
+
+function LegacyHistoryRedirect() {
+  const { sessionId } = useParams();
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  const key = params.get('conversation');
+  let pathname = key ? '/' : sessionId ? `/chat/${encodeURIComponent(sessionId)}` : '/';
+  if (key?.startsWith('app:')) {
+    pathname = `/chat/${encodeURIComponent(key.slice(4))}`;
+    params.delete('conversation');
+  } else if (key?.startsWith('paper:')) {
+    pathname = '/chat/knowledge';
+  }
+  return <Navigate to={{ pathname, search: params.size ? `?${params}` : '' }} replace />;
 }
 
 function AppContent() {
@@ -118,6 +155,27 @@ function AppContent() {
   }>();
   const location = useLocation();
   const isSettingsPage = location.pathname === '/settings';
+  const settingsReturnRef = useRef({ pathname: '/', search: '', hash: '' });
+  const settingsReturnIndex = useRef<number | undefined>(undefined);
+  const viewLocation = isSettingsPage ? settingsReturnRef.current : location;
+  useLayoutEffect(() => {
+    if (!isSettingsPage) {
+      settingsReturnRef.current = location;
+      settingsReturnIndex.current = window.history.state?.idx;
+    }
+  }, [isSettingsPage, location]);
+  const isAttention = viewLocation.pathname === '/attention';
+  const section = viewLocation.pathname.split('/')[1];
+  const nav: NavKey =
+    section === 'attention' || section === 'contacts' || section === 'projects' ||
+    section === 'extensions' || section === 'memory' || section === 'insights' ? section : 'chats';
+  const attentionItems = useAttentionInbox();
+  const knowledgeRoute = matchPath('/chat/:sessionId?/knowledge', viewLocation.pathname);
+  const isKnowledgeSearch = !!knowledgeRoute;
+  const knowledgeSessionId = knowledgeRoute?.params.sessionId;
+  const closeKnowledgeSearch = useCallback(() => {
+    navigate(knowledgeSessionId ? `/chat/${encodeURIComponent(knowledgeSessionId)}` : '/');
+  }, [knowledgeSessionId, navigate]);
   /**
    * A119：当前是不是停在项目视图。
    *
@@ -134,30 +192,6 @@ function AppContent() {
   const isExtensionsPath =
     location.pathname === '/extensions' || location.pathname.startsWith('/extensions/');
 
-  /** Clab v1：会话库 / 记忆面板的深链判定（同项目/扩展栏的前缀口径）。 */
-  const isLibraryPath = location.pathname === '/library';
-  const isMemoryPath = location.pathname === '/memory';
-  const isInsightsPath = location.pathname === '/insights';
-
-  /**
-   * A117 起主导航只有状态、没有 URL，于是「切到项目栏再刷新」会掉回聊天视图。
-   * A119 补上深链后，初始值直接从 URL 还原 —— 用惰性初始化而不是挂载后再
-   * effect 改一遍，是为了避免首帧先渲染聊天栏、下一帧才换成项目栏的闪动。
-   */
-  const [nav, setNav] = useState<NavKey>(() =>
-    isProjectsPath
-      ? 'projects'
-      : isExtensionsPath
-        ? 'extensions'
-        : isLibraryPath
-          ? 'library'
-          : isMemoryPath
-            ? 'memory'
-            : isInsightsPath
-              ? 'insights'
-              : 'chats'
-  );
-
   /**
    * A117：项目视图的状态。
    *
@@ -172,14 +206,40 @@ function AppContent() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [projectListView, setProjectListView] = useState<ProjectListView>(DEFAULT_PROJECT_LIST_VIEW);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
     () => urlProjectId ?? null
   );
 
-  /** Clab v1：会话库 / 记忆面板 / 评估的选中项（null = 只看列表，窄屏退回单栏）。 */
-  const [librarySelected, setLibrarySelected] = useState<string | null>(null);
-  const [memorySelected, setMemorySelected] = useState<string | null>(null);
-  const [insightsSelected, setInsightsSelected] = useState<string | null>(null);
+  const viewParams = new URLSearchParams(viewLocation.search);
+  const linkedConversation = viewParams.get('conversation');
+  const knowledgeSelected = isKnowledgeSearch ? linkedConversation : null;
+  const chatArchiveKey = viewLocation.pathname === '/' ? linkedConversation : null;
+  const linkedProject = viewParams.get('project') ?? '';
+  const returnProjectId = viewParams.get('fromProject');
+  const returnMemoryView = validMemoryView(viewParams.get('fromMemory'));
+  const openProjectHistory = useCallback((project: Project, key?: string) => {
+    const params = new URLSearchParams({ project: project.path, fromProject: project.id });
+    if (key) params.set('conversation', key);
+    navigate(`/?${params}`);
+  }, [navigate]);
+
+  const openKnowledgeResult = useCallback((key: string | null) => {
+    if (key === knowledgeSelected) return;
+    const params = new URLSearchParams(viewLocation.search);
+    if (key) params.set('conversation', key);
+    else params.delete('conversation');
+    navigate({ pathname: viewLocation.pathname, search: params.size ? `?${params}` : '' });
+  }, [knowledgeSelected, navigate, viewLocation.pathname, viewLocation.search]);
+  const memorySelected = viewLocation.pathname === '/memory' ? validMemoryView(viewParams.get('view')) : null;
+  const openMemoryView = useCallback((key: string) => {
+    navigate(`/memory?${new URLSearchParams({ view: key })}`);
+  }, [navigate]);
+  const insightsSelected = nav === 'insights' ? validInsightsView(viewParams.get('view')) : null;
+  const openInsightsView = useCallback((key: string | null) => {
+    if (key === insightsSelected) return;
+    navigate(key ? `/insights?${new URLSearchParams({ view: key })}` : '/insights');
+  }, [insightsSelected, navigate]);
 
   const fetchProjects = useCallback(async () => {
     setProjectsLoading(true);
@@ -195,6 +255,9 @@ function AppContent() {
         createdAt: p.created_at,
         lastOpenedAt: p.last_opened_at,
         sessionCount: p.sessionCount ?? 0,
+        archiveCount: p.archiveCount ?? 0,
+        agents: p.agents ?? [],
+        managed: p.managed !== false,
         memory: p.memory ?? null,
       }));
       setProjects(list);
@@ -209,14 +272,26 @@ function AppContent() {
       setProjectsLoading(false);
     }
   }, []);
-  /**
-   * 正在查看资料的 Agent（通讯录点进去的二级页）。
-   *
-   * 用独立 state 而不是路由：资料页是「从通讯录临时点开看一眼」的浮层式
-   * 二级页，关掉就回到原处。走路由会污染浏览历史 —— 用户按浏览器后退
-   * 会退到上一个 Agent 的资料页，而不是离开通讯录。
-   */
-  const [detailAgentId, setDetailAgentId] = useState<string | null>(null);
+  const detailAgentId = nav === 'contacts' ? viewParams.get('agent') : null;
+  const setup = viewParams.get('setup');
+  const detailSetup = useMemo<{ section: AgentSetupSection } | undefined>(() =>
+    detailAgentId && (setup === 'install' || setup === 'login' || setup === 'key')
+    ? { section: setup } : undefined, [detailAgentId, setup]);
+  const openAgentDetail = useCallback((agentId: string, section?: AgentSetupSection) => {
+    const params = new URLSearchParams({ agent: agentId });
+    if (section) params.set('setup', section);
+    if (viewLocation.pathname === '/contacts' && viewLocation.search === `?${params}`) return;
+    const contactsListIndex = location.pathname === '/contacts' && !detailAgentId
+      ? window.history.state?.idx
+      : location.state?.contactsListIndex;
+    navigate(`/contacts?${params}`, { state: { contactsListIndex } });
+  }, [navigate, detailAgentId, location, viewLocation.pathname, viewLocation.search]);
+  const closeAgentDetail = useCallback(() => {
+    const from = location.state?.contactsListIndex;
+    const current = window.history.state?.idx;
+    if (typeof from === 'number' && typeof current === 'number' && current > from) navigate(from - current);
+    else navigate('/contacts', { replace: true });
+  }, [location.state, navigate]);
   // E-2 / 共性 3：通讯录搜索词与「无匹配」标记的真源上移到 App ——
   // 右侧空态（E-2）要能说「没有匹配的 Agent」并提供「清除搜索」出口，
   // 而搜索框在左栏的 ContactsPanel 里。词与标记都由 ContactsPanel 回传。
@@ -264,22 +339,21 @@ function AppContent() {
       return false;
     }
   });
+  const [focusedWorkspaceSession, setFocusedWorkspaceSession] = useState<string | null>(null);
+  const [hiddenWorkspaceForDraft, setHiddenWorkspaceForDraft] = useState<string>();
 
-  const toggleWorkspace = useCallback(() => {
-    setWorkspaceOpen(prev => {
-      const next = !prev;
-      try {
-        localStorage.setItem('clab.workspace-open', next ? '1' : '0');
-      } catch {
-        /* 写不进去只影响下次启动的默认值，本次行为不受影响 */
-      }
-      pushPrefs({ workspaceOpen: next });
-      return next;
-    });
+  const setWorkspaceVisibility = useCallback((open: boolean) => {
+    setWorkspaceOpen(open);
+    try {
+      localStorage.setItem('clab.workspace-open', open ? '1' : '0');
+    } catch {
+      /* 服务端偏好仍会保存。 */
+    }
+    pushPrefs({ workspaceOpen: open });
   }, []);
 
   /**
-   * 左侧二级栏是否收起（标题栏左侧 logo 格的折叠开关）。
+   * 左侧列表栏是否收起（标题栏的侧栏开关）。
    *
    * 与 `workspaceOpen` 同一条链：**服务端偏好是事实来源**，localStorage 只是
    * 镜像（打包态每次启动换端口，按源隔离的 localStorage 会归零，见 A135）。
@@ -305,7 +379,7 @@ function AppContent() {
       try {
         localStorage.setItem('clab.sidebar-collapsed', next ? '1' : '0');
       } catch {
-        /* 同 toggleWorkspace：存不进去只影响下次启动 */
+        /* 服务端偏好仍会保存。 */
       }
       pushPrefs({ sidebarCollapsed: next });
       return next;
@@ -326,6 +400,9 @@ function AppContent() {
   const { agents: customAgents, addAgent, updateAgent, deleteAgent } = useAgents();
   const { models, modelProvenance, selectedModel, setSelectedModel, fetchModels } = useModels();
   const registry = useAgentRegistry();
+  // HTTP entries provide models for chats and settings. The address book lists Agent runtimes.
+  const contactAgents = useMemo(() => registry.agents.filter(agent => agent.kind !== 'http'), [registry.agents]);
+  const hiddenContactAgents = useMemo(() => registry.hiddenAgents.filter(agent => agent.kind !== 'http'), [registry.hiddenAgents]);
   const probeAgentOne = registry.probeOne;
   /**
    * A177：单 Agent 探测 + 扩展矩阵重算。
@@ -346,9 +423,12 @@ function AppContent() {
     currentSessionId,
     setCurrentSessionId,
     currentSession,
+    deletedInOtherWindow,
     sessionModels,
     fetchSessions,
+    loadSessionMessages,
     deleteSession,
+    saveConversation,
     updateSessionModel,
     addSession,
     updateSession,
@@ -359,23 +439,66 @@ function AppContent() {
     setSessionCwd,
     clearSessionMessages,
     isMessagesLoaded,
+    messageLoadFailures,
   } = useSessions();
+  const [conversationMenu, setConversationMenu] = useState<ConversationMenuTarget | null>(null);
+  const [forwardSource, setForwardSource] = useState<{ id: string; messageId?: string }>();
+  const [agentSwitchSession, setAgentSwitchSession] = useState<string>();
+  const switchingSessionRef = useRef<string | undefined>(undefined);
+  const viewedSessionRef = useRef(currentSessionId);
+  viewedSessionRef.current = currentSessionId;
+  const forwardingSession = sessions.find(session => session.id === forwardSource?.id);
+  const [libraryChange, setLibraryChange] = useState<{ revision: number; change?: LibraryChange }>({ revision: 0 });
+  const libraryChannel = useRef<BroadcastChannel | null>(null);
+  const closeConversationMenu = useCallback(() => setConversationMenu(null), []);
+  const openConversationMenu = useCallback<ConversationMenuTrigger>((id, event, local) => {
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    const rect = event.currentTarget.getBoundingClientRect();
+    const pointer = 'clientX' in event && (event.clientX !== 0 || event.clientY !== 0);
+    setConversationMenu({ id, x: pointer ? event.clientX : rect.left + 12, y: pointer ? event.clientY : rect.bottom, local });
+  }, []);
 
-  // C1：全局知识库入口。导航条上原先没有知识库，只能先进一条会话、
-  // 再从会话头的芯片打开 —— 没有会话时这个功能等于不存在。
-  // 全局入口以当前会话（没有则最近一条会话）为锚点：检索范围、本会话
-  // 索引状态都需要一个具体的 sessionId，这里不发明「无会话」模式。
-  const [kbOpen, setKbOpen] = useState(false);
+  const applyLibraryChange = useCallback((change: LibraryChange) => {
+    setLibraryChange(current => ({ revision: current.revision + 1, change }));
+  }, []);
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel('clab:library-conversations');
+    libraryChannel.current = channel;
+    channel.onmessage = event => applyLibraryChange(event.data as LibraryChange);
+    return () => { libraryChannel.current = null; channel.close(); };
+  }, [applyLibraryChange]);
+
+  const [kbPanel, setKbPanel] = useState<{ request: KbPanelRequest; open: boolean } | null>(null);
+  const kbRequest = kbPanel?.request;
+  const kbOpen = !!kbPanel?.open && kbRequest?.sessionId === (currentSessionId ?? '');
   const [kbGlobalScope, setKbGlobalScope] = useState<KbScope>('workspace');
-  const kbAnchorSession = currentSessionId
-    ? sessions.find(item => item.id === currentSessionId)
-    : sessions[0];
-
-  const openKnowledgeBase = useCallback(() => {
-    if (!kbAnchorSession) return;
-    setKbGlobalScope(readSavedKbScope(kbAnchorSession.id));
-    setKbOpen(true);
-  }, [kbAnchorSession]);
+  const showKnowledge = useCallback((request: KbPanelRequest) => {
+    const sessionId = request.sessionId ?? currentSessionId ?? '';
+    if (sessionId && sessionId !== currentSessionId) return;
+    setKbGlobalScope(sessionId ? readSavedKbScope(sessionId) : 'workspace');
+    setKbPanel({ request: { ...request, sessionId }, open: true });
+  }, [currentSessionId]);
+  const openKnowledgeBase = useCallback(() => showKnowledge({ view: 'search' }), [showKnowledge]);
+  const closeKnowledgeBase = useCallback(() => setKbPanel(panel => panel?.open ? { ...panel, open: false } : panel), []);
+  useEffect(() => {
+    const onRequest = (event: Event) => showKnowledge((event as CustomEvent<KbPanelRequest>).detail);
+    window.addEventListener(KB_PANEL_EVENT, onRequest);
+    return () => window.removeEventListener(KB_PANEL_EVENT, onRequest);
+  }, [showKnowledge]);
+  useEffect(() => {
+    setKbPanel(panel => panel && panel.request.sessionId !== (currentSessionId ?? '') ? null : panel);
+  }, [currentSessionId]);
+  const kbTrace = useMemo<KbTrace | undefined>(() => {
+    if (!kbOpen || !kbRequest) return;
+    const pinned = kbRequest.trace;
+    const messages = currentSession?.messages ?? [];
+    const message = pinned ? messages.find(item => item.id === pinned.messageId)
+      : [...messages].reverse().find(item => !item.note);
+    if (!message?.kbRefs || message.role !== 'assistant') return pinned;
+    return { messageId: message.id, citations: message.kbRefs, citedIds: citedKbIds(message) };
+  }, [kbOpen, kbRequest, currentSession?.messages]);
 
   /**
    * useChat 与 ChatPage 目前仍按 CustomAgent 的形态取数据（systemPrompt /
@@ -432,9 +555,14 @@ function AppContent() {
     runningIds,
     inputValue,
     setInputValue,
+    clearInputIfUnchanged,
+    discardDraft,
     sendMessage,
     regenerate,
     handleStop,
+    handlePause,
+    canPause,
+    pausing,
     resumePrompt,
     resolveResumeConfirm,
   } = useChat({
@@ -450,15 +578,49 @@ function AppContent() {
     setSessions,
     onModelResolved: handleModelResolved,
   });
+  const composerDrafts = useRef(new Map<string, ComposerDraftExtras>());
+  const activeRuns = useBackgroundTasks();
+  const activeSessionIds = useMemo(() => {
+    const ids = new Set(runningIds);
+    for (const run of activeRuns) {
+      if (run.sessionId) ids.add(run.sessionId);
+    }
+    return [...ids];
+  }, [runningIds, activeRuns]);
 
   // 当前会话绑定的 Agent
   const currentAgent = registry.getAgent(currentSession?.agentId);
   const currentAgentId = currentAgent?.id;
+  const [authRecovered, setAuthRecovered] = useState<Record<string, number>>({});
+  const refreshAgents = registry.load;
+  const handleAuthRecovered = useCallback((agentId: string) => {
+    setAuthRecovered(previous => ({ ...previous, [agentId]: Date.now() }));
+    void refreshAgents();
+  }, [refreshAgents]);
+  const authRequired = useMemo(() => {
+    if (!currentAgent || !currentSession || currentSession.kind === 'group') return false;
+    for (let index = currentSession.messages.length - 1; index >= 0; index--) {
+      const reply = currentSession.messages[index];
+      if (reply.role !== 'assistant' || (reply.agentId && reply.agentId !== currentAgent.id)) continue;
+      const failure = chatFailureOf(reply);
+      if (!failure && reply.isStreaming) continue;
+      if (failure?.kind !== 'auth') return false;
+      const at = reply.timestamp.getTime();
+      const diagnostic = currentAgent.diagnostic;
+      return !(authRecovered[currentAgent.id] > at ||
+        (diagnostic?.class === 'ok' && diagnostic.source !== 'probe' && Date.parse(diagnostic.at) > at));
+    }
+    return false;
+  }, [currentAgent, currentSession, authRecovered]);
   // 通讯录点开的资料页对象。名册刷新后若该 Agent 消失，这里自然变 undefined，
   // 资料页随之退回空态，不会停在一个已不存在的人身上。
-  const detailAgent = detailAgentId ? registry.getAgent(detailAgentId) : undefined;
-  // P4：当前会话绑定的场景（有则在头部显示场景标签）
-  const currentScenario = getScenario(currentSession?.scenarioId);
+  const selectedContact = detailAgentId ? contactAgents.find(agent => agent.id === detailAgentId) : undefined;
+  const detailAgent = selectedContact?.familyPeers ? {
+    ...selectedContact,
+    familyPeers: selectedContact.familyPeers.filter(peer => contactAgents.some(agent => agent.id === peer.id)),
+  } : selectedContact;
+  const firstReadyAgent = (nav === 'contacts' ? contactAgents : registry.agents)
+    .find(agent => agent.status.availability === 'ready');
 
   /**
    * 当前 Agent 自己的模型列表。
@@ -673,9 +835,21 @@ function AppContent() {
    * 忽略，界面上却显示已选中。那正是这个项目一直在守的假控件。
    */
   const pickableModels = useMemo(
-    () => (activeModelSource.selectable ? activeModels : []),
+    () => (activeModelSource.selectable ? activeModels.filter(model => model.enabled !== false) : []),
     [activeModelSource.selectable, activeModels]
   );
+
+  const setQoderModelEnabled = useCallback(async (modelId: string, enabled: boolean) => {
+    const res = await api.patch('/api/preferences', {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ qoderModelOverrides: { [modelId]: enabled } }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (agentSwitchRef.current.id === 'qoder') {
+      setAgentModels(models => models.map(model => model.modelId === modelId ? { ...model, enabled } : model));
+      setModelsEpoch(epoch => epoch + 1);
+    }
+  }, []);
 
   /**
    * 手动填模型名模式（P3）。
@@ -796,6 +970,10 @@ function AppContent() {
     }
   }, [urlSessionId, isSettingsPage, currentSessionId, setCurrentSessionId]);
 
+  useEffect(() => {
+    if (urlSessionId && urlSessionId === deletedInOtherWindow) navigate('/', { replace: true });
+  }, [deletedInOtherWindow, navigate, urlSessionId]);
+
   /**
    * A119：URL → 项目视图状态的同步（深链的另一半）。
    *
@@ -809,8 +987,6 @@ function AppContent() {
    */
   useEffect(() => {
     if (!isProjectsPath) return;
-    setNav('projects');
-    setDetailAgentId(null);
     if (urlProjectId && urlProjectId !== selectedProjectId) {
       setSelectedProjectId(urlProjectId);
     } else if (!urlProjectId && selectedProjectId) {
@@ -844,8 +1020,6 @@ function AppContent() {
    */
   useEffect(() => {
     if (!isExtensionsPath) return;
-    setNav('extensions');
-    setDetailAgentId(null);
     const validKind = urlExtKind === 'skill' || urlExtKind === 'mcp';
     if (validKind && urlExtName) {
       setSelectedExt(prev =>
@@ -929,6 +1103,7 @@ function AppContent() {
 
   const updateCurrentSessionModel = useCallback(
     (modelId: string) => {
+      if (switchingSessionRef.current === currentSessionId) return;
       setSelectedModel(modelId);
       // A135：用户亲手选过的模型成为下次启动的默认（原来只落在 localStorage，
       // 打包态换端口就没了）。会话级那份仍由 updateSessionModel 管，两者不冲突。
@@ -954,16 +1129,70 @@ function AppContent() {
 
   const handleDeleteSession = useCallback(
     async (sessionId: string) => {
-      const navigateTo = await deleteSession(sessionId);
-      // A117：删会话会改变它所属项目的 sessionCount，而那个数是后端在
-      // GET /api/projects 里算的 —— 重拉一次，项目列表的数字才跟着变。
-      // 只在「用户已经用过项目栏」时才拉：从没打开过项目栏的人，不该因为
-      // 删了一条会话就多付一次「读所有项目记忆文件」的开销。
-      if (projects.length > 0) void fetchProjects();
-      if (navigateTo) navigate(navigateTo);
+      try {
+        const navigateTo = await deleteSession(sessionId);
+        discardDraft(sessionId);
+        for (const attachment of composerDrafts.current.get(sessionId)?.attachments ?? []) {
+          if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
+        }
+        composerDrafts.current.delete(sessionId);
+        if (projects.length > 0) void fetchProjects();
+        if (navigateTo) navigate(navigateTo, { replace: true });
+        MessagePlugin.success('会话已永久删除');
+        return true;
+      } catch (error) {
+        MessagePlugin.error(error instanceof Error ? error.message : '删除会话失败');
+        return false;
+      }
     },
-    [deleteSession, navigate, fetchProjects, projects.length]
+    [deleteSession, discardDraft, navigate, fetchProjects, projects.length]
   );
+
+  const updateConversation = useCallback(async (...args: Parameters<typeof saveConversation>) => {
+    try {
+      await saveConversation(...args);
+      return true;
+    } catch (error) {
+      MessagePlugin.error(error instanceof Error ? error.message : '保存会话失败');
+      return false;
+    }
+  }, [saveConversation]);
+
+  const handlePinConversation = useCallback((id: string, pinned: boolean) => updateConversation(id, { pinned }), [updateConversation]);
+
+  const handleArchiveSession = useCallback(async (id: string, archived: boolean) => {
+    if (!await updateConversation(id, {}, archived)) return;
+    if (projects.length) void fetchProjects();
+    MessagePlugin.success(archived ? '会话已归档' : '已取消归档');
+  }, [updateConversation, fetchProjects, projects.length]);
+
+  const handleCopyConversation = useCallback(async (id: string, local = false) => {
+    try {
+      const read = local ? readLibraryConversationMarkdown : readSessionMarkdown;
+      const { markdown } = await read(id, agentId => registry.getAgent(agentId)?.name ?? agentId);
+      if (!await copyText(markdown)) throw new Error('无法访问剪贴板');
+      MessagePlugin.success('已复制 Markdown 对话全文');
+    } catch (error) {
+      MessagePlugin.error(error instanceof Error ? error.message : '复制会话失败');
+    }
+  }, [registry]);
+
+  const handleOpenConversationWindow = useCallback(async (id: string, local = false) => {
+    const target = sessions.find(session => session.id === id);
+    if (!target && !local) return;
+    const desktop = (window as Window & { clab?: { openConversationWindow?: (id: string, local?: boolean) => Promise<boolean> } }).clab;
+    try {
+      if (target?.isLocal && !await updateConversation(id, { title: target.title })) return;
+      if (desktop?.openConversationWindow) {
+        if (!await desktop.openConversationWindow(id, local)) throw new Error('无法打开会话窗口');
+      } else {
+        const path = local ? `/?${new URLSearchParams({ conversation: id })}` : `/chat/${encodeURIComponent(id)}`;
+        window.open(path, '_blank', 'noopener,noreferrer,popup');
+      }
+    } catch (error) {
+      MessagePlugin.error(error instanceof Error ? error.message : '无法打开会话窗口');
+    }
+  }, [sessions, updateConversation]);
 
   /**
    * 导出会话为 Markdown（P6）。
@@ -973,12 +1202,12 @@ function AppContent() {
    * 现译，群聊导出时每个气泡才有作者名（而不是一串 id）。
    */
   const handleExportSession = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, local = false) => {
       try {
-        const { fileName } = await exportSessionToMarkdown(
-          sessionId,
-          id => registry.getAgent(id)?.name ?? id
-        );
+        const resolveAgent = (id: string) => registry.getAgent(id)?.name ?? id;
+        const { fileName } = local
+          ? downloadSessionMarkdown(await readLibraryConversationMarkdown(sessionId, resolveAgent))
+          : await exportSessionToMarkdown(sessionId, resolveAgent);
         MessagePlugin.success(`已导出 ${fileName}`);
       } catch (err) {
         MessagePlugin.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);
@@ -988,18 +1217,108 @@ function AppContent() {
   );
 
   const handleSelectSession = useCallback(
-    (sessionId: string) => {
-      // A48（反馈）：从通讯录点开某个 Agent 的资料页后，再去点群聊目录里的群
-      // （或会话列表里的会话），右侧必须让位给会话。资料页的渲染优先级高于会话
-      // （见下面 `detailAgent ? ... : currentSession ? ...`），不清掉它就会
-      // 「地址跳到 /chat/xxx，右侧还停在联系人详情」。
-      setDetailAgentId(null);
-      setNav('chats');
+    (sessionId: string, decisionId?: string, chapterId?: string, messageId?: string) => {
       setCurrentSessionId(sessionId);
-      navigate(`/chat/${sessionId}`);
+      const params = new URLSearchParams(returnProjectId ? viewLocation.search : '');
+      params.delete('conversation');
+      const anchor = messageId ? `#msg-${encodeURIComponent(messageId)}` :
+        chapterId ? `#book-decision-${encodeURIComponent(chapterId)}` :
+        decisionId ? `#research-decision-${encodeURIComponent(decisionId)}` : '';
+      const target = `/chat/${encodeURIComponent(sessionId)}${params.size ? `?${params}` : ''}${anchor}`;
+      if (target !== `${location.pathname}${location.search}${location.hash}`) navigate(target);
     },
-    [navigate, setCurrentSessionId]
+    [navigate, setCurrentSessionId, returnProjectId, viewLocation.search, location]
   );
+
+  const openForwardLink = useCallback((id: string, messageId: string) => {
+    handleSelectSession(id, undefined, undefined, messageId);
+  }, [handleSelectSession]);
+
+  async function forwardConversation(recipient: ForwardRecipient, prompt: string, model?: string) {
+    if (!forwardSource) return;
+    const res = await api.post(`/api/sessions/${encodeURIComponent(forwardSource.id)}/forwards`, {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId: forwardSource.messageId, recipient, prompt, model }),
+    });
+    const result = await res.json();
+    if (!res.ok) throw new Error(String(result.error || t('handoff.failed')));
+    if (result.created) {
+      addSession({ id: result.targetId, title: result.title, agentId: recipient.id,
+        cwd: result.cwd ?? undefined, projectId: result.projectId ?? undefined,
+        kind: 'direct', model: result.model || '', createdAt: new Date(), messages: [] });
+    }
+    openForwardLink(result.targetId, result.messageId);
+    void loadSessionMessages(result.targetId, true);
+  }
+
+  const assistantRunningLocally = runningIds.includes(ASSISTANT_SESSION_ID);
+  useEffect(() => {
+    if (currentSessionId !== ASSISTANT_SESSION_ID || assistantRunningLocally) return;
+    const controller = new AbortController();
+    let revision: string | undefined;
+    const refresh = async () => {
+      if (document.hidden) return;
+      try {
+        const response = await api.get('/api/assistant/session/status', { signal: controller.signal });
+        if (!response.ok) return;
+        const info = await response.json();
+        if (controller.signal.aborted || revision === info.revision) return;
+        revision = info.revision;
+        await loadSessionMessages(ASSISTANT_SESSION_ID, true);
+      } catch { /* The next check can reconnect. */ }
+    };
+    const timer = window.setInterval(refresh, 3000);
+    window.addEventListener('focus', refresh);
+    return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener('focus', refresh); };
+  }, [currentSessionId, assistantRunningLocally, loadSessionMessages]);
+
+  const handleSelectChatArchive = useCallback((key: string) => {
+    if (key === chatArchiveKey) return;
+    setCurrentSessionId(null);
+    const params = new URLSearchParams(viewLocation.pathname === '/' || urlSessionId ? viewLocation.search : '');
+    params.set('conversation', key);
+    if (viewLocation.pathname === '/memory') params.set('fromMemory', memorySelected ?? DEFAULT_MEMORY_VIEW);
+    navigate(`/?${params}`);
+  }, [chatArchiveKey, memorySelected, navigate, setCurrentSessionId, viewLocation.pathname, viewLocation.search, urlSessionId]);
+
+  const closeChatArchive = useCallback(() => {
+    if (returnMemoryView) {
+      navigate(`/memory?${new URLSearchParams({ view: returnMemoryView })}`, { replace: true });
+      return;
+    }
+    const params = new URLSearchParams(viewLocation.search);
+    params.delete('conversation');
+    navigate(params.size ? `/?${params}` : '/', { replace: true });
+  }, [navigate, returnMemoryView, viewLocation.search]);
+
+  useEffect(() => {
+    const change = libraryChange.change;
+    if (change && !change.conversation && change.key === chatArchiveKey) closeChatArchive();
+  }, [libraryChange, chatArchiveKey, closeChatArchive]);
+
+  const changeLibraryConversation = useCallback(async (key: string, patch?: LocalConversationPatch) => {
+    try {
+      const path = `/api/library/conversations/${encodeURIComponent(key)}`;
+      const response = patch
+        ? await api.patch(path, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) })
+        : await api.delete(path);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok && (patch || response.status !== 404)) throw new Error(data.error || '本机会话操作失败');
+      const change = { key, conversation: patch ? data.conversation as LocalConversation : null };
+      applyLibraryChange(change);
+      libraryChannel.current?.postMessage(change);
+      if (!patch) {
+        if (projects.length) void fetchProjects();
+        MessagePlugin.success('已永久删除 Clab 中的会话副本');
+      } else if (patch.archived !== undefined) {
+        MessagePlugin.success(patch.archived ? '会话已归档' : '已取消归档');
+      }
+      return true;
+    } catch (error) {
+      MessagePlugin.error(error instanceof Error ? error.message : '本机会话操作失败');
+      return false;
+    }
+  }, [applyLibraryChange, projects.length, fetchProjects]);
 
   /**
    * A132：把「会话 id → 标题」注册给权限 store，供系统通知用。
@@ -1026,6 +1345,14 @@ function AppContent() {
     const off = bridge?.onPermissionFocus?.(id => handleSelectSession(id));
     return () => off?.();
   }, [handleSelectSession]);
+
+  useEffect(() => {
+    const bridge = (window as Window & { clab?: { onAttentionFocus?: (callback: () => void) => () => void } }).clab;
+    return bridge?.onAttentionFocus?.(() => {
+      setCurrentSessionId(null);
+      navigate('/attention');
+    });
+  }, [navigate, setCurrentSessionId]);
 
   /**
    * M01：harness 进程壳状态 → 界面明说。
@@ -1065,10 +1392,11 @@ function AppContent() {
    */
   const handleSelectProject = useCallback(
     (projectId: string | null) => {
+      const target = projectId ? `/projects/${encodeURIComponent(projectId)}` : '/projects';
       setSelectedProjectId(projectId);
-      navigate(projectId ? `/projects/${projectId}` : '/projects');
+      if (target !== location.pathname) navigate(target);
     },
-    [navigate]
+    [navigate, location.pathname]
   );
 
   /**
@@ -1080,10 +1408,11 @@ function AppContent() {
    */
   const handleSelectExtension = useCallback(
     (kind: ExtensionKind, name: string) => {
+      const target = `/extensions/${kind}/${encodeURIComponent(name)}`;
       setSelectedExt({ kind, name });
-      navigate(`/extensions/${kind}/${encodeURIComponent(name)}`);
+      if (target !== location.pathname) navigate(target);
     },
-    [navigate]
+    [navigate, location.pathname]
   );
 
   /**
@@ -1152,9 +1481,10 @@ function AppContent() {
       dir = picked;
     }
     try {
+      const clone = window.location.hostname.endsWith('.localhost') && /^(?:https:\/\/|ssh:\/\/|[\w.-]+@[\w.-]+:)/.test(dir);
       const r = await api.post('/api/projects', {
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cwd: dir }),
+        body: JSON.stringify(clone ? { cloneUrl: dir } : { cwd: dir }),
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j?.error || '添加项目失败');
@@ -1186,8 +1516,8 @@ function AppContent() {
         projectId: project.id,
         isLocal: true,
       };
+      setHiddenWorkspaceForDraft(newSession.id);
       setSessions(prev => [newSession, ...prev]);
-      setNav('chats');
       setCurrentSessionId(newSession.id);
       navigate(`/chat/${newSession.id}`);
     },
@@ -1240,13 +1570,12 @@ function AppContent() {
    * 块、成本统计、blocks JSON，本地拼一份迟早与库里的口径不一致，
    * 而刷新后真正被读出来的是库里那份。
    */
-  const handleBranch = useCallback(
-    async (message: Message) => {
-      if (!currentSessionId) return;
+  const forkConversation = useCallback(
+    async (sessionId: string, messageId?: string) => {
       try {
-        const res = await api.post(`/api/sessions/${currentSessionId}/branch`, {
+        const res = await api.post(`/api/sessions/${sessionId}/branch`, {
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ messageId: message.id }),
+          body: JSON.stringify({ messageId }),
         });
         const j = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(j?.error || `HTTP ${res.status}`);
@@ -1260,8 +1589,11 @@ function AppContent() {
         );
       }
     },
-    [currentSessionId, fetchSessions, handleSelectSession]
+    [fetchSessions, handleSelectSession]
   );
+  const handleBranch = useCallback((message: Message) => {
+    if (currentSessionId) void forkConversation(currentSessionId, message.id);
+  }, [currentSessionId, forkConversation]);
 
   /**
    * 会话栏「+」菜单里的「重新探测」。
@@ -1271,9 +1603,8 @@ function AppContent() {
    * 之后，用户点这里就能让它出现在名单里，而不是给一个填 ID 的空表单。
    */
   const handleAddContacts = useCallback(() => {
-    setNav('contacts');
     setCurrentSessionId(null);
-    navigate('/');
+    navigate('/contacts');
     registry.probe();
   }, [navigate, registry.probe, setCurrentSessionId]);
 
@@ -1290,16 +1621,14 @@ function AppContent() {
    * 见 ChatPage 的 `draftAgentId` 与 `onRebindAgent`。
    */
   const handleStartChatWith = useCallback(
-    (agentId: string) => {
-      // 从资料页点「发消息」时，资料页要让位给会话
-      setDetailAgentId(null);
-      const existing = sessions.find(s => s.agentId === agentId);
+    (agentId: string, fresh = false, connectedAgent?: RegisteredAgent) => {
+      const existing = fresh ? undefined : sessions.find(s => s.agentId === agentId && !s.archivedAt);
       if (existing) {
         handleSelectSession(existing.id);
         return;
       }
 
-      const agent = registry.getAgent(agentId);
+      const agent = connectedAgent ?? registry.getAgent(agentId);
       const newSession: Session = {
         id: uuidv4(),
         title: agent?.name || '新对话',
@@ -1313,55 +1642,72 @@ function AppContent() {
         isLocal: true,
       };
 
+      setHiddenWorkspaceForDraft(newSession.id);
       setSessions(prev => [newSession, ...prev]);
-      setNav('chats');
       setCurrentSessionId(newSession.id);
       navigate(`/chat/${newSession.id}`);
     },
     [sessions, registry, modelForNewSession, setSessions, setCurrentSessionId, navigate, handleSelectSession]
   );
 
-  /**
-   * A119：给「还没发过消息的空壳会话」换 Agent。
-   *
-   * 场景：通讯录点「发消息」→ 建了绑 Agent A 的空壳会话 → 落在新建页 →
-   * 用户改主意想用 B。早先那张卡片点了没有任何效果（新建页的选中态读的是
-   * 它自己那份 state，跟会话绑的 agentId 是两回事），是个假控件。
-   *
-   * 只由 ChatPage 在「会话一条消息都没有」时调用 —— 聊过一半换 Agent
-   * 语义上说不通：历史消息是前一个 Agent 的上下文，换掉等于换了个会话
-   * 却留着别人的对话记录。
-   *
-   * 落库与否分开处理：本地空壳只改内存（首条消息会带着新 agentId 落库，
-   * 那时后端才第一次见到这个会话），已经存在于服务端的空会话走 PATCH。
-   * 后者真的会发生：清空聊天记录后会话仍在库里、消息数归零，新建页会
-   * 重新出现。
-   */
+  const handleStartConnectedAgent = (agent: RegisteredAgent) => {
+    registry.rememberAgent(agent);
+    handleStartChatWith(agent.id, true, agent);
+  };
+
+  const draftAgents = registry.agents.filter(agent => agentEntryAction(agent) === 'chat');
+  const defaultDraftAgent = draftAgents.find(agent => agent.diagnostic?.source === 'runtime' &&
+    agent.diagnostic.class === 'ok')?.id ?? draftAgents.find(agent => agent.status.availability === 'ready')?.id ?? draftAgents[0]?.id;
+
+  const handleNewTask = () => handleStartChatWith(defaultDraftAgent ?? '', true);
+  const [scheduleTarget, setScheduleTarget] = useState<{ id: string; title: string; kind: 'group' } | 'all' | null>(null);
+
+  useEffect(() => {
+    if (!defaultDraftAgent || !currentSession?.isLocal || currentSession.agentId || currentSession.kind === 'group') return;
+    updateSession(currentSession.id, { agentId: defaultDraftAgent });
+  }, [currentSession, defaultDraftAgent, updateSession]);
+
+  /** 换 Agent 后仍使用同一条会话，持久会话的上下文由服务端续接。 */
   const handleRebindAgent = useCallback(
-    (agentId: string) => {
-      if (!currentSessionId) return;
-      const target = sessions.find(s => s.id === currentSessionId);
-      if (!target) return;
-
+    async (agentId: string) => {
+      const target = currentSession;
+      if (!target || target.kind === 'group' || target.id === ASSISTANT_SESSION_ID || target.agentId === agentId ||
+          switchingSessionRef.current || activeSessionIds.includes(target.id)) return;
       const nextAgent = registry.getAgent(agentId);
-      const prevAgent = target.agentId ? registry.getAgent(target.agentId) : undefined;
-      // 标题还是「新对话」或上一个 Agent 的名字时，跟着换成新 Agent 的名字；
-      // 用户自己起过名就一个字都别动。
-      const autoTitle = isAutoSessionTitle(target.title) || target.title === prevAgent?.name;
-
-      updateSession(currentSessionId, {
-        agentId,
-        ...(autoTitle && nextAgent?.name ? { title: nextAgent.name } : {}),
-      });
+      if (!nextAgent) return;
 
       if (!target.isLocal) {
-        void api.patch(`/api/sessions/${currentSessionId}`, {
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agentId }),
-        });
+        switchingSessionRef.current = target.id;
+        setAgentSwitchSession(target.id);
+        try {
+          const response = await api.post(`/api/sessions/${encodeURIComponent(target.id)}/handoff`, {
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ targetAgentId: agentId, expectedAgentId: target.agentId ?? null }),
+          });
+          if (!response.ok) {
+            const result = await response.json().catch(() => null);
+            MessagePlugin.error(result?.error || t('chat.input.agentSwitchFailed'));
+            if (response.status === 409) void fetchSessions();
+            return;
+          }
+        } catch {
+          MessagePlugin.error(t('chat.input.agentSwitchFailed'));
+          return;
+        } finally {
+          switchingSessionRef.current = undefined;
+          setAgentSwitchSession(undefined);
+        }
+      }
+      const previousName = target.agentId && registry.getAgent(target.agentId)?.name;
+      const autoTitle = target.isLocal && (isAutoSessionTitle(target.title) || target.title === previousName);
+      updateSession(target.id, { agentId, reasoningEffort: '', dangling: null, ...(autoTitle && { title: nextAgent.name }) });
+      updateSessionModel(target.id, '');
+      if (viewedSessionRef.current === target.id) {
+        setSelectedModel('');
+        if (resumePrompt?.sessionId === target.id) void resolveResumeConfirm('cancel');
       }
     },
-    [currentSessionId, sessions, registry, updateSession]
+    [currentSession, activeSessionIds, registry, fetchSessions, updateSession, updateSessionModel, setSelectedModel, resumePrompt, resolveResumeConfirm]
   );
 
   /**
@@ -1385,44 +1731,17 @@ function AppContent() {
    * 「回到消息栏」，右侧正在看的会话应该留着。
    */
   const handleNavigate = useCallback((key: NavKey) => {
-    setNav(key);
-    // 切换主导航时关掉资料页：否则点「聊天」后右侧还停在上一个 Agent 的资料
-    setDetailAgentId(null);
-    // A117：「项目」与通讯录同理 —— 它占的是列表栏，右侧换成项目详情。
-    // 不清会话的话，切到项目栏的第一帧右侧还会挂着 ChatPage（同上那段代价）。
-    if (key === 'contacts' || isSettingsPage) {
-      setCurrentSessionId(null);
-      navigate('/');
-    } else if (key === 'projects') {
-      // A119：项目栏有自己的 URL，不能再走 `navigate('/')`（那会让刷新退回
-      // 聊天视图）。用**当前选中**的项目拼路径而不是固定跳 `/projects`：
-      // 从聊天栏切回来时用户多半还想接着看刚才那个项目，清掉选中等于每次
-      // 都逼他重新点一遍。
-      setCurrentSessionId(null);
-      navigate(selectedProjectId ? `/projects/${selectedProjectId}` : '/projects');
-    } else if (key === 'extensions') {
-      // A164：同项目栏 —— 保留选中项，只是把右侧从 ChatPage 换掉。
-      // 不清会话的话，切到扩展栏的第一帧右侧还会挂着 ChatPage。
-      setCurrentSessionId(null);
-      navigate(
-        selectedExt
-          ? `/extensions/${selectedExt.kind}/${encodeURIComponent(selectedExt.name)}`
-          : '/extensions'
-      );
-    } else if (key === 'library') {
-      // Clab v1：会话库同样占列表栏；保留上次选中的会话。
-      setCurrentSessionId(null);
-      navigate('/library');
-    } else if (key === 'memory') {
-      // Clab v1：记忆面板，逻辑同会话库。
-      setCurrentSessionId(null);
-      navigate('/memory');
-    } else if (key === 'insights') {
-      // S6：评估面板。
-      setCurrentSessionId(null);
-      navigate('/insights');
+    if (key === 'chats' && !isSettingsPage && nav === 'chats') {
+      if (isKnowledgeSearch) closeKnowledgeSearch();
+      return;
     }
-  }, [navigate, isSettingsPage, setCurrentSessionId, selectedProjectId, selectedExt]);
+    let target = key === 'chats' ? '/' : `/${key}`;
+    if (key === 'projects' && selectedProjectId) target += `/${encodeURIComponent(selectedProjectId)}`;
+    if (key === 'extensions' && selectedExt) target += `/${selectedExt.kind}/${encodeURIComponent(selectedExt.name)}`;
+    if (location.pathname === target && !location.search && !location.hash) return;
+    setCurrentSessionId(null);
+    navigate(target);
+  }, [navigate, nav, isSettingsPage, isKnowledgeSearch, closeKnowledgeSearch, setCurrentSessionId, selectedProjectId, selectedExt, location]);
 
   /**
    * A37：设置从「整页路由」改成「弹窗」。
@@ -1433,12 +1752,9 @@ function AppContent() {
    * 关闭时要回到**打开它之前**那一页，而不是固定跳回首页：用户常常是
    * 「正在看某个会话 → 改个外观 → 关掉继续看」，跳回首页等于把上下文弄丢。
    */
-  const settingsReturnRef = useRef('/');
   const handleOpenSettings = useCallback(() => {
-    const here = location.pathname;
-    if (here && here !== '/settings') settingsReturnRef.current = here;
-    navigate('/settings');
-  }, [navigate, location.pathname]);
+    if (!isSettingsPage) navigate('/settings');
+  }, [isSettingsPage, navigate]);
 
   /**
    * 打开设置并定位到某条 Agent 的凭据行（A71）。
@@ -1449,8 +1765,6 @@ function AppContent() {
    */
   const handleOpenCredential = useCallback(
     (agentId: string) => {
-      const here = location.pathname;
-      if (here && here !== '/settings') settingsReturnRef.current = here;
       // A129：自建厂商的 Key 归「自定义模型厂商」编辑器管，凭据列表里没有它的行 ——
       // 带 `?agent=` 过去会找不到锚点，直接落到那个分区。
       if (agentId.startsWith('custom-')) {
@@ -1462,25 +1776,15 @@ function AppContent() {
       // 用户就被扔在外观页（这正是之前那个 bug）。
       navigate(`/settings?section=login&agent=${encodeURIComponent(agentId)}`);
     },
-    [navigate, location.pathname]
+    [navigate]
   );
 
   const handleCloseSettings = useCallback(() => {
-    const back = settingsReturnRef.current;
-    navigate(back && back !== '/settings' ? back : '/');
+    const from = settingsReturnIndex.current;
+    const current = window.history.state?.idx as number | undefined;
+    if (from !== undefined && current !== undefined && current > from) navigate(from - current);
+    else navigate(settingsReturnRef.current, { replace: true });
   }, [navigate]);
-
-  /**
-   * 去设置页添加一个模型厂商（A129）。
-   *
-   * 与 `handleOpenCredential` 同一套返回逻辑：记下来处，关闭设置后回到原来的
-   * 页面。不带 `?agent=`，直接落到「登录配置」分区 —— 厂商编辑器在里面。
-   */
-  const handleAddProvider = useCallback(() => {
-    const here = location.pathname;
-    if (here && here !== '/settings') settingsReturnRef.current = here;
-    navigate('/settings?section=login&provider=add');
-  }, [navigate, location.pathname]);
 
   /**
    * 删除一个自建 Agent（A114）。
@@ -1498,13 +1802,15 @@ function AppContent() {
           MessagePlugin.warning((data as { error?: string }).error || '删除失败');
           return;
         }
-        setDetailAgentId(null);
+        if (window.location.pathname === '/contacts' && new URLSearchParams(window.location.search).get('agent') === agentId) {
+          closeAgentDetail();
+        }
         await registry.load();
       } catch (err) {
         MessagePlugin.warning((err as Error).message || '删除失败');
       }
     },
-    [registry]
+    [closeAgentDetail, registry]
   );
 
   /**
@@ -1520,9 +1826,11 @@ function AppContent() {
         MessagePlugin.warning('移除 Agent 失败，请稍后重试');
         return;
       }
-      setDetailAgentId(prev => (prev === agentId ? null : prev));
+      if (window.location.pathname === '/contacts' && new URLSearchParams(window.location.search).get('agent') === agentId) {
+        closeAgentDetail();
+      }
     },
-    [registry]
+    [closeAgentDetail, registry]
   );
 
   const handleShowBuiltinAgent = useCallback(
@@ -1626,38 +1934,52 @@ function AppContent() {
     [currentSessionId, updateSession, sessions]
   );
 
-  /**
-   * 从通讯录建群。
-   *
-   * 建的是**本地空壳会话**（isLocal）：后端要等首条消息发出才落库，
-   * 在这之前 GET /api/sessions/:id 必然 404。这与一对一「从通讯录发起
-   * 对话」是同一套时序，靠 isLocal 标记避免那次无意义的请求。
-   */
-  const handleCreateGroup = useCallback(
-    (agentIds: string[]) => {
-      if (agentIds.length === 0) return;
+  const handleSaveGroupMemory = useCallback(async (sessionId: string, text: string) => {
+    const response = await api.patch(`/api/sessions/${sessionId}`, {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ groupMemory: text }),
+    });
+    if (!response.ok) {
+      const { error } = await response.json();
+      throw new Error(error || '协作指令保存失败');
+    }
+    updateSession(sessionId, { groupMemory: text.trim() ? text : undefined });
+  }, [updateSession]);
+
+  const handleCreateGroup = useCallback<CreateGroup>(
+    async (agentIds, { title, mode }) => {
+      if (agentIds.length === 0) return false;
       const names = agentIds.map(id => registry.getAgent(id)?.name || id);
-      const newSession: Session = {
-        id: uuidv4(),
-        title: names.slice(0, 3).join('、') + (names.length > 3 ? ' 等' : ''),
-        model: '',
-        permissionMode: 'default',
-        createdAt: new Date(),
-        messages: [],
-        kind: 'group',
-        agentIds,
-        orchestration: 'dispatch',
-        isLocal: true,
-      };
+      const permissionMode = mode === 'research' ? 'plan' : 'default';
+      const groupTitle = title || names.slice(0, 3).join('、') + (names.length > 3 ? ' 等' : '');
+      let newSession: Session;
+      try {
+        const response = await api.post('/api/sessions', {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind: 'group', title: groupTitle, agentIds, orchestration: mode, permissionMode }),
+        });
+        const { session: saved, error } = await response.json();
+        if (!response.ok || !saved?.id) throw new Error(error || '创建群聊失败');
+        newSession = {
+          id: saved.id,
+          title: groupTitle,
+          model: saved.model,
+          permissionMode,
+          createdAt: new Date(saved.created_at),
+          messages: [],
+          kind: 'group',
+          agentIds,
+          orchestration: mode,
+        };
+      } catch (error) {
+        MessagePlugin.error(error instanceof Error ? error.message : '创建群聊失败');
+        return false;
+      }
+
       setSessions(prev => [newSession, ...prev]);
-      // A48（反馈同因同治）：建完群要**真的进群**。资料页的渲染优先级
-      // 高于会话（`detailAgent ? ... : currentSession ? ...`），从通讯录资料页
-      // 点「发起群聊 → 完成」时若不清它，地址进了新群、右侧却还停在联系人详情
-      // —— 与「点群不进群」是同一个根因。
-      setDetailAgentId(null);
-      setNav('chats');
       setCurrentSessionId(newSession.id);
       navigate(`/chat/${newSession.id}`);
+      return true;
     },
     [registry, setSessions, setCurrentSessionId, navigate]
   );
@@ -1692,18 +2014,18 @@ function AppContent() {
    * A117：项目详情也算内容区 —— 否则窄屏点一个项目，右侧的详情根本不渲染，
    * 看起来像「点了没反应」。
    */
-  const showContent =
+  const showContent = isAttention || (isKnowledgeSearch ? !!knowledgeSelected : (
+    !!chatArchiveKey ||
     !!detailAgent ||
     !!currentSession ||
     (nav === 'projects' && !!selectedProjectId) ||
     /* A164：扩展详情也算内容区 —— 否则窄屏点一条扩展，右侧详情根本不渲染，
        看起来像「点了没反应」（与项目详情同一条）。 */
     (nav === 'extensions' && !!selectedExt) ||
-    /* Clab v1：会话库/记忆面板选中条目后同样进入内容区（窄屏单栏语义）。 */
-    (nav === 'library' && !!librarySelected) ||
     (nav === 'memory' && !!memorySelected) ||
-    (nav === 'insights' && !!insightsSelected);
-  const showColumn = !compact || !showContent;
+    (nav === 'insights' && !!insightsSelected)
+  ));
+  const showColumn = !isAttention && (!compact || !showContent);
 
   /**
    * A77：工作区面板什么时候真的渲染。
@@ -1720,14 +2042,41 @@ function AppContent() {
   /**
    * C2：窄窗里工作区不再占列宽，改成浮层抽屉。
    *
-   * 900 是既有「三栏还撑得住」的下限：再窄下去，会话列 250 + 工作区 300
-   * 之后回答列只剩 200 上下，正文被压成一条竖缝（900 窗口实测 202px）。
-   * 这条线以下把工作区抬成 360px 抽屉浮在聊天列上方 —— 会话列与回答列
-   * 拿回整段宽度，抽屉关掉就是全宽的聊天。
+   * 1100px 以下让工作区浮在聊天列上，优先给回复留出阅读宽度。
+   * 左侧列表仍按自己的断点切换，抽屉宽度不能越过聊天列。
    */
-  const drawerWorkspace = useMediaQuery('(max-width: 900px)');
+  const drawerWorkspace = useMediaQuery('(max-width: 1100px)');
+  // 新会话先露出输入框。只隐藏会挡住聊天的抽屉，保留工作区偏好。
+  const hideDraftDrawer = drawerWorkspace && currentSession?.id === hiddenWorkspaceForDraft;
   const showWorkspace =
-    workspaceOpen && !!currentSession && currentSession.kind !== 'group';
+    workspaceOpen && !!currentSession && currentSession.kind !== 'group' && !hideDraftDrawer;
+  const workspaceFocused = showWorkspace && focusedWorkspaceSession === currentSession?.id;
+  const chatPaneRef = useRef<HTMLDivElement>(null);
+  const workspaceCoversChat = showWorkspace && (drawerWorkspace || workspaceFocused);
+  useLayoutEffect(() => {
+    if (chatPaneRef.current) chatPaneRef.current.inert = workspaceCoversChat;
+  }, [workspaceCoversChat, currentSession?.id, nav]);
+
+  const openWorkspace = () => {
+    if (currentSession?.id === hiddenWorkspaceForDraft) setHiddenWorkspaceForDraft(undefined);
+    if (!workspaceOpen) setWorkspaceVisibility(true);
+  };
+
+  const hideWorkspace = useCallback(() => {
+    setFocusedWorkspaceSession(null);
+    setWorkspaceVisibility(false);
+  }, [setWorkspaceVisibility]);
+
+  const closeWorkspace = useCallback(() => {
+    hideWorkspace();
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLButtonElement>('[data-workspace-toggle="expand"]')?.focus({ preventScroll: true });
+    });
+  }, [hideWorkspace]);
+
+  useEffect(() => {
+    setFocusedWorkspaceSession(null);
+  }, [currentSession?.id]);
 
   /**
    * A174：正文外链「在应用内打开」的**面板开关**这一半。
@@ -1751,21 +2100,15 @@ function AppContent() {
         void openInSystemBrowser(url);
         return;
       }
-      setWorkspaceOpen(true);
-      try {
-        localStorage.setItem('clab.workspace-open', '1');
-      } catch {
-        /* 同 toggleWorkspace：存不进去只影响下次启动 */
-      }
-      pushPrefs({ workspaceOpen: true });
+      setHiddenWorkspaceForDraft(id => id === currentSession.id ? undefined : id);
+      setWorkspaceVisibility(true);
     };
     window.addEventListener(WORKSPACE_OPEN_URL_EVENT, onOpenRequest);
     return () => window.removeEventListener(WORKSPACE_OPEN_URL_EVENT, onOpenRequest);
-  }, [currentSession]);
+  }, [currentSession, setWorkspaceVisibility]);
 
   /** 单栏模式的返回：回到列表（清掉会话与资料页） */
   const handleBackToList = useCallback(() => {
-    setDetailAgentId(null);
     setCurrentSessionId(null);
     navigate('/');
   }, [navigate, setCurrentSessionId]);
@@ -1786,7 +2129,7 @@ function AppContent() {
   const projectSessions = useMemo(() => {
     if (!selectedProject) return [];
     return sessions
-      .filter(s => s.projectId === selectedProject.id)
+      .filter(s => s.projectId === selectedProject.id && !s.archivedAt)
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
   }, [sessions, selectedProject]);
 
@@ -1803,14 +2146,20 @@ function AppContent() {
    * 删掉时，id 仍在而主区没有内容 —— 那正是「空白页」的成因。
    */
   const canCollapseSidebar =
-    !compact &&
-    (nav === 'projects'
-      ? !!selectedProject
-      : nav === 'extensions'
-        ? !!selectedExt
-        : nav === 'contacts'
-          ? !!detailAgent
-          : !!currentSession);
+    showColumn && !compact && !chatArchiveKey &&
+    (isKnowledgeSearch
+      ? !!knowledgeSelected
+      : nav === 'projects'
+        ? !!selectedProject
+        : nav === 'extensions'
+          ? !!selectedExt
+          : nav === 'contacts'
+            ? !!detailAgent
+            : nav === 'memory'
+              ? !!memorySelected
+              : nav === 'insights'
+                ? !!insightsSelected
+                : !!currentSession);
 
   /** 真正生效的收起状态 = 用户意愿 + 当前页允许收起 */
   const collapsedSidebar = sidebarCollapsed && canCollapseSidebar;
@@ -1827,6 +2176,34 @@ function AppContent() {
      * 消息列表一旦变长就会把整行撑出视口，`h-screen` 也拦不住。
      */
     <div className="flex h-screen w-screen flex-col overflow-hidden">
+      <ConversationActions
+        menu={conversationMenu}
+        onClose={closeConversationMenu}
+        sessions={sessions}
+        selectedId={currentSessionId}
+        runningIds={activeSessionIds}
+        getAgent={registry.getAgent}
+        projects={projects}
+        projectsLoading={projectsLoading}
+        loadProjects={() => { void fetchProjects(); }}
+        onRename={(id, title) => void updateConversation(id, { title })}
+        onTogglePin={handlePinConversation}
+        onMoveProject={async (id, cwd) => {
+          if (await updateConversation(id, { cwd })) void fetchProjects();
+        }}
+        onSetSection={(id, sidebarSection) => void updateConversation(id, { sidebarSection, pinned: false })}
+        onFork={forkConversation}
+        onForward={id => setForwardSource({ id })}
+        onCopyMarkdown={handleCopyConversation}
+        onExport={handleExportSession}
+        onOpenWindow={handleOpenConversationWindow}
+        onArchive={handleArchiveSession}
+        onDelete={handleDeleteSession}
+        onUpdateLocal={(key, patch) => void changeLibraryConversation(key, patch)}
+        onDeleteLocal={changeLibraryConversation}
+      />
+      {forwardingSession && <HandoffDialog source={forwardingSession} messageId={forwardSource?.messageId}
+        sessions={sessions} agents={registry.agents} onSend={forwardConversation} onClose={() => setForwardSource(undefined)} />}
       <TitleBar
         compact={compact}
         sidebarCollapsed={collapsedSidebar}
@@ -1839,6 +2216,7 @@ function AppContent() {
 
       <div
         className="relative flex min-h-0 flex-1 overflow-hidden"
+        data-kb-docked={kbOpen ? '' : undefined}
         style={{
           backgroundColor: 'var(--tc-surface-content)',
           // A103（需求）：全局各栏微圆角。两件事必须一起做才看得见圆角 ——
@@ -1851,54 +2229,81 @@ function AppContent() {
           gap: 'var(--tc-column-gap)',
         }}
       >
-        {/* 最左：功能导航条 */}
-        <NavRail
-          active={isSettingsPage ? 'settings' : nav}
-          onNavigate={handleNavigate}
-          onOpenSettings={handleOpenSettings}
-          onOpenKnowledge={openKnowledgeBase}
-          knowledgeDisabled={!kbAnchorSession}
-          compact={compact}
-        />
-
-        {/* C1：全局知识库面板。与会话头里的入口共用一套组件与状态语义，
-            区别只在于锚点会话由 App 决定。 */}
-        {kbAnchorSession && (
-          <KnowledgeBasePanel
-            open={kbOpen}
-            sessionId={kbAnchorSession.id}
-            sessionTitle={kbAnchorSession.title || '新对话'}
-            scope={kbGlobalScope}
-            onScopeChange={setKbGlobalScope}
-            onClose={() => setKbOpen(false)}
-          />
-        )}
-
         {/* A37：设置不再替换主内容，而是浮在它上面（见下面的弹窗）。
             主界面继续渲染 —— 遮罩后面能看见原来的会话，关掉就接着看。 */}
         <>
-          {/* 中间：会话列表 / 项目 / 通讯录。单栏模式下与内容区互斥；
-              收起二级栏后整块不渲染，主区 flex-1 自动补位（图标栏 56px 不动）。 */}
-            {showColumn && !collapsedSidebar && (nav === 'chats' ? (
+          <div
+            data-workspace-sidebar
+            data-list-visible={showColumn && !collapsedSidebar ? '' : undefined}
+            className={`flex min-h-0 min-w-0 ${compact && showColumn && !collapsedSidebar ? 'flex-1' : 'shrink-0'}`}
+          >
+            <NavRail
+              active={isSettingsPage ? 'settings' : isAttention ? 'attention' : isKnowledgeSearch || chatArchiveKey ? 'chats' : nav}
+              attentionCount={attentionItems?.filter(item => !item.decision.answer).length}
+              onNavigate={handleNavigate}
+              onOpenSettings={handleOpenSettings}
+              onOpenKnowledge={openKnowledgeBase}
+              compact={compact}
+            />
+            {/* 本机会话在窄窗下先藏起聊天列表，返回时接着用原来的搜索和筛选。 */}
+            {(isKnowledgeSearch || chatArchiveKey || (showColumn && !collapsedSidebar) || (nav === 'chats' && collapsedSidebar)) && (isKnowledgeSearch ? (
+              <LibraryListPanel
+                selectedKey={knowledgeSelected}
+                initialProject={linkedProject}
+                initialAgent={viewParams.get('agent') ?? ''}
+                initialQuery={viewParams.get('q') ?? ''}
+                onSelect={openKnowledgeResult}
+                onBack={returnProjectId
+                  ? () => navigate(`/projects/${encodeURIComponent(returnProjectId)}`)
+                  : closeKnowledgeSearch}
+                backLabel={returnProjectId ? '返回项目' : undefined}
+                onOpenChat={handleSelectSession}
+                activeSessionId={knowledgeSessionId}
+                compact={compact}
+                hidden={!showColumn || collapsedSidebar}
+              />
+            ) : nav === 'chats' || chatArchiveKey ? (
               <ConversationList
                 sessions={sessions}
                 currentSessionId={currentSessionId}
-                runningIds={runningIds}
+                authRequired={authRequired}
+                selectedArchiveKey={chatArchiveKey}
+                libraryRevision={libraryChange.revision}
+                initialScope={{ agent: viewParams.get('agent') ?? '', project: linkedProject }}
+                initialQuery={viewParams.get('q') ?? ''}
+                onBackToProject={returnProjectId ? () => navigate(`/projects/${encodeURIComponent(returnProjectId)}`) : undefined}
+                hidden={!showColumn || collapsedSidebar}
+                runningIds={activeSessionIds}
                 getAgent={registry.getAgent}
+                onNewTask={handleNewTask}
+                onOpenSchedules={() => setScheduleTarget('all')}
+                onOpenKnowledgeSearch={(scope, query) => {
+                  const pathname = currentSessionId ? `/chat/${encodeURIComponent(currentSessionId)}/knowledge` : '/chat/knowledge';
+                  const search = new URLSearchParams();
+                  if (scope.agent) search.set('agent', scope.agent);
+                  if (scope.project) search.set('project', scope.project);
+                  if (query) search.set('q', query);
+                  navigate(search.size ? `${pathname}?${search}` : pathname);
+                }}
+                onOpenLocalConversation={handleSelectChatArchive}
+                onCloseLocalConversation={closeChatArchive}
                 onAddContacts={handleAddContacts}
                 onSelect={handleSelectSession}
-                onDelete={handleDeleteSession}
-                onTogglePin={setSessionPinned}
-                onExport={handleExportSession}
+                onConversationMenu={openConversationMenu}
+                onPinConversation={handlePinConversation}
+                onArchiveConversation={handleArchiveSession}
+                onUpdateLocal={changeLibraryConversation}
                 compact={compact}
                 agents={registry.agents}
-                groups={sessions.filter(s => s.kind === 'group')}
+                groups={sessions.filter(s => s.kind === 'group' && !s.archivedAt)}
                 onCreateGroup={handleCreateGroup}
                 onSelectGroup={handleSelectSession}
               />
             ) : nav === 'projects' ? (
               <ProjectPanel
                 projects={projects}
+                view={projectListView}
+                onViewChange={setProjectListView}
                 loading={projectsLoading}
                 error={projectsError}
                 selectedId={selectedProjectId}
@@ -1922,30 +2327,22 @@ function AppContent() {
                 onToggleKindEnabled={(kind, enabled) => void toggleExtKindEnabled(kind, enabled)}
                 compact={compact}
               />
-            ) : nav === 'library' ? (
-              <LibraryListPanel
-                selectedKey={librarySelected}
-                onSelect={setLibrarySelected}
-                onOpenChat={handleSelectSession}
-                activeSessionId={currentSessionId}
-                compact={compact}
-              />
             ) : nav === 'memory' ? (
               <MemoryListPanel
-                selectedKey={memorySelected}
-                onSelect={setMemorySelected}
+                selectedKey={memorySelected ?? (compact ? null : DEFAULT_MEMORY_VIEW)}
+                onSelect={openMemoryView}
                 compact={compact}
               />
             ) : nav === 'insights' ? (
               <InsightsListPanel
                 selected={insightsSelected}
-                onSelect={setInsightsSelected}
+                onSelect={openInsightsView}
                 compact={compact}
               />
             ) : (
               <ContactsPanel
-                agents={registry.agents}
-                hiddenAgents={registry.hiddenAgents}
+                agents={contactAgents}
+                hiddenAgents={hiddenContactAgents}
                 comingSoon={registry.comingSoon}
                 loading={registry.loading}
                 probing={registry.probing}
@@ -1953,20 +2350,18 @@ function AppContent() {
                 onProbe={registry.probe}
                 onHideAgent={handleHideBuiltinAgent}
                 onShowAgent={handleShowBuiltinAgent}
-                onCanary={registry.canaryAll}
-                onCreateGroup={handleCreateGroup}
-                onViewDetail={setDetailAgentId}
-                getAgent={registry.getAgent}
-                groups={sessions.filter(s => s.kind === 'group')}
-                onSelectGroup={handleSelectSession}
+                onViewDetail={openAgentDetail}
+                onStartChat={handleStartChatWith}
+                onLoginStatusChanged={registry.load}
+                onStartConnectedAgent={handleStartConnectedAgent}
                 compact={compact}
                 onOpenCredential={handleOpenCredential}
-                onAddProvider={handleAddProvider}
                 keyword={contactsKeyword}
                 onKeywordChange={setContactsKeyword}
                 onNoMatchChange={setContactsNoMatch}
               />
             ))}
+          </div>
 
             {/* 列表栏与内容区之间的宽度拖拽手柄。
                 只在宽屏、且列表栏真的在场时渲染 —— 单栏模式下两栏互斥，
@@ -1983,61 +2378,89 @@ function AppContent() {
               <main
                 className="flex min-w-0 flex-1 flex-col"
               >
-                {nav === 'projects' ? (
+                {isAttention ? (
+                  <AttentionInbox items={attentionItems}
+                    onOpen={item => item.source === 'assistant'
+                      ? handleSelectSession(item.sessionId, undefined, undefined, item.messageId)
+                      : handleSelectSession(item.sessionId, item.decision.answer ? undefined : item.decision.id, item.chapterId)} />
+                ) : isKnowledgeSearch || chatArchiveKey ? (
+                  <LibraryDetail
+                    key={isKnowledgeSearch ? knowledgeSelected : chatArchiveKey}
+                    convKey={isKnowledgeSearch ? knowledgeSelected : chatArchiveKey}
+                    updatedConversation={libraryChange.change?.conversation ?? undefined}
+                    onRestore={chatArchiveKey ? () => void changeLibraryConversation(chatArchiveKey, { archived: false }) : undefined}
+                    getAgent={registry.getAgent}
+                    onBack={chatArchiveKey && returnMemoryView ? closeChatArchive : compact ? (isKnowledgeSearch ? () => openKnowledgeResult(null) : closeChatArchive) : undefined}
+                    backLabel={chatArchiveKey && returnMemoryView ? '返回记忆' : isKnowledgeSearch ? '返回检索列表' : '返回聊天列表'}
+                    onOpenChat={handleSelectSession}
+                    onOpenPaper={isKnowledgeSearch ? id => openKnowledgeResult(`paper:${id}`) : undefined}
+                  />
+                ) : nav === 'projects' ? (
                   selectedProject ? (
                     <ProjectDetail
+                      key={selectedProject.id}
                       project={selectedProject}
                       sessions={projectSessions}
+                      libraryRevision={libraryChange.revision}
+                      onConversationMenu={openConversationMenu}
+                      onPinConversation={handlePinConversation}
+                      onArchiveConversation={handleArchiveSession}
+                      onUpdateLocal={changeLibraryConversation}
+                      runningIds={activeSessionIds}
                       agents={registry.agents}
+                      getAgent={registry.getAgent}
                       onOpenSession={handleSelectSession}
+                      onOpenTaskSession={async sessionId => {
+                        await fetchSessions();
+                        handleSelectSession(sessionId);
+                      }}
+                      onOpenHistory={openProjectHistory}
                       onNewSession={handleNewSessionInProject}
+                      onRegister={handleAddProject}
                       onRename={handleRenameProject}
                       onDelete={handleDeleteProject}
                       onBack={compact ? () => handleSelectProject(null) : undefined}
                       compact={compact}
                     />
                   ) : (
-                    /* 项目栏但一个都没选中：列表栏已经在说「还没有项目」，
-                       这里只交代一句「右边是什么」，不留一整块纯白。
-                       S4-1（审查报告）：零项目时右栏不再重复一遍空态，
-                       只留一句前瞻引导；有项目后这句话换回「选一个项目」。 */
                     <div
-                      className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-2"
+                      className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center"
                       style={{
                         backgroundColor: 'var(--tc-surface-content)',
                         borderRadius: 'var(--tc-column-radius)',
                       }}
                       data-project-detail-empty
                     >
-                      <p className="text-body-lg" style={{ color: 'var(--td-text-color-secondary)' }}>
-                        {projects.length === 0 ? '选一个目录后，这里会显示它的会话' : '选一个项目'}
-                      </p>
-                      {projects.length > 0 && (
-                        <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                          左侧点一个项目，这里会显示它的记忆与全部会话
-                        </p>
+                      {projectsLoading && projects.length === 0 ? (
+                        <p className="text-body-lg text-[var(--td-text-color-secondary)]">正在读取项目…</p>
+                      ) : (
+                        <DetailEmptyState
+                          message="从左侧选择项目"
+                          description={projects.length > 0 ? '查看该目录下的会话和项目资料' : undefined}
+                        />
                       )}
                     </div>
                   )
-                ) : nav === 'library' ? (
-                  /* Clab v1：会话全文阅读。空态由组件自己渲染（「从左侧选一个会话」）。 */
-                  <LibraryDetail
-                    convKey={librarySelected}
-                    onBack={compact ? () => setLibrarySelected(null) : undefined}
-                    onOpenChat={handleSelectSession}
-                    onOpenPaper={id => setLibrarySelected(`paper:${id}`)}
-                  />
                 ) : nav === 'memory' ? (
-                  /* Clab v1：记忆阅读器（本应用四层记忆 + ChatMem 项目记忆）。 */
+                  /* 阅读本应用记忆和 ChatMem 项目记忆。 */
                   <MemoryDetail
-                    selection={memorySelected}
-                    onBack={compact ? () => setMemorySelected(null) : undefined}
+                    selection={memorySelected ?? DEFAULT_MEMORY_VIEW}
+                    onSelect={openMemoryView}
+                    onOpenConversation={key => {
+                      if (key === ASSISTANT_MEMORY_SOURCE) handleSelectSession(ASSISTANT_SESSION_ID);
+                      else handleSelectChatArchive(key);
+                    }}
+                    onOpenProjectHistory={project => {
+                      navigate(`/?${new URLSearchParams({ project })}`);
+                    }}
+                    onBack={compact ? () => navigate('/memory', { replace: true }) : undefined}
                   />
                 ) : nav === 'insights' ? (
                   /* S6：评估面板（只读指标聚合）。 */
                   <InsightsDetail
                     category={insightsSelected ?? 'overview'}
-                    onBack={compact ? () => setInsightsSelected(null) : undefined}
+                    agents={registry.agents}
+                    onBack={insightsSelected && (!showColumn || collapsedSidebar) ? () => openInsightsView(null) : undefined}
                   />
                 ) : nav === 'extensions' ? (
                   /* A164：扩展详情。**不判 selectedExt 是否为空** —— 组件自己
@@ -2065,24 +2488,30 @@ function AppContent() {
                     onDelete={handleDeleteExtension}
                   />
                 ) : detailAgent ? (
-                  // 资料页自带的 onBack 清掉 detailAgent，单栏模式下这就等于
-                  // 「回到通讯录列表」（showContent 变 false），无需另开一个返回口。
                   <AgentDetailPanel
                     agent={detailAgent}
-                    onBack={() => setDetailAgentId(null)}
+                    onBack={closeAgentDetail}
                     onStartChat={handleStartChatWith}
-                    // A68：同族关系里的名字可直接跳到那条资料（例如 Kimi ⇄ Kimi Code CLI）。
-                    // 只换 detailAgentId，不碰会话 —— 资料页是只读的，跳转无副作用。
-                    onSelectAgent={setDetailAgentId}
+                    onStartConnectedAgent={handleStartConnectedAgent}
+                    // 同族的 Agent 可以直接跳转到各自的资料页。
+                    onSelectAgent={openAgentDetail}
+                    personalAccountAgent={detailAgent.id === 'gemini' ? registry.getAgent('antigravity') : undefined}
+                    setupFocus={detailSetup}
                     onReprobe={handleProbeAgent}
-                    probing={registry.probingIds.has(detailAgent.id)}
-                    probeFeedback={registry.probeFeedback[detailAgent.id]}
                     onOpenCredential={handleOpenCredential}
                     onDeleteCustom={handleDeleteCustomAgent}
                     onHideBuiltin={handleHideBuiltinAgent}
                     onAvatarChanged={registry.load}
                     onRequestRefresh={registry.load}
                   />
+                ) : currentSession?.archivedAt ? (
+                  <Suspense fallback={null}>
+                    <ArchivedConversation session={currentSession} messagesLoaded={isMessagesLoaded(currentSession.id)}
+                      messagesFailed={messageLoadFailures.has(currentSession.id)}
+                      onRetryMessages={() => loadSessionMessages(currentSession.id, true)}
+                      getAgent={registry.getAgent} onRestore={() => void handleArchiveSession(currentSession.id, false)}
+                      onBack={compact ? handleBackToList : undefined} />
+                  </Suspense>
                 ) : currentSession ? (
                   /* A103：gap 让「聊天列 / 工作区」之间留缝；两块各自圆角，
                      缝里露出的是外层画布（内容面白）。
@@ -2094,10 +2523,8 @@ function AppContent() {
                     <div
                       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
                       data-tc-column="chat"
+                      ref={chatPaneRef}
                       style={{
-                        // A103：聊天列自己扛内容面底色 + 圆角。它现在是浮在白色
-                        // 画布上的一张圆角卡片 —— 顶上的会话头部（chrome 灰）
-                        // 因此有了可见的圆角上沿，消息区保持纯白。
                         backgroundColor: 'var(--tc-surface-content)',
                         borderRadius: 'var(--tc-column-radius)',
                       }}
@@ -2110,51 +2537,29 @@ function AppContent() {
                       {currentSession.kind !== 'group' && (
                         <ChatHeader
                           agent={currentAgent}
+                          authRequired={authRequired}
                           fallbackTitle={currentSession.title || '新对话'}
-                          isLoading={isLoading}
-                          // N-1（审查报告）：新建会话页顶栏不再预选 Agent ——
-                          // 空壳会话虽然建时就绑了默认 Agent，但用户还没选，
-                          // 顶栏顶着「Codex ● 在线」而正文却说「选择一个 Agent」，
-                          // 自相矛盾。只改**初始显示态**（消息仍为空时显示「新会话」），
-                          // 不改选择逻辑：首条消息发出后恢复正常头部。
+                          // 首条消息之前，Agent 显示在输入区，顶栏保留「新会话」。
                           isNewChatShell={
                             isMessagesLoaded(currentSession.id) &&
+                            !messageLoadFailures.has(currentSession.id) &&
                             currentSession.messages.length === 0
                           }
-                          scenario={currentScenario}
-                          // A63：工作区徽标（方案二）。群聊有自己的头部，
-                          // 那里不放工作区 —— 群成员各有各的 cwd，单个徽标
-                          // 会谎报一个不存在的「共同工作目录」。
+                          // 单聊使用顶部徽标，群聊在群设置中选择项目。
                           cwd={currentSession.cwd}
-                          onCwdChange={cwd => void setSessionCwd(currentSession.id, cwd)}
+                          onCwdChange={cwd => void setSessionCwd(currentSession.id, cwd).catch(error => MessagePlugin.error(error.message))}
                           // A77：工作区面板开关。窄屏（≤900）下它是一个浮层
                           // 抽屉（C2），不再是「点了没反应的假控件」。
-                          workspaceOpen={workspaceOpen}
-                          onToggleWorkspace={toggleWorkspace}
+                          workspaceOpen={showWorkspace}
+                          onToggleWorkspace={openWorkspace}
+                          onRename={currentSession.id === ASSISTANT_SESSION_ID
+                            ? title => void updateConversation(currentSession.id, { title })
+                            : undefined}
                           onDelete={() => handleDeleteSession(currentSession.id)}
                           onBack={compact ? handleBackToList : undefined}
                           sessionId={currentSession.id}
-                          sessionTitle={currentSession.title || '新对话'}
-                          // A226：跨 Agent 转交。成功后在本地把会话归属改掉 ——
-                          // 头像与状态立刻换人，不必等下一轮名册轮询。
-                          onHandoff={async targetAgentId => {
-                            try {
-                              const res = await api.post(`/api/sessions/${currentSession.id}/handoff`, {
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ targetAgentId }),
-                              });
-                              const data = await res.json();
-                              if (!res.ok) return { ok: false, error: String(data.error ?? '') };
-                              setSessions(p =>
-                                p.map(s =>
-                                  s.id === currentSession.id ? { ...s, agentId: targetAgentId } : s
-                                )
-                              );
-                              return { ok: true, targetName: String(data.targetName ?? '') };
-                            } catch (e: any) {
-                              return { ok: false, error: e?.message || '转交失败' };
-                            }
-                          }}
+                          sessionTitle={currentSession.title}
+                          onForward={currentSession.messages.length ? () => setForwardSource({ id: currentSession.id }) : undefined}
                         />
                       )}
                       <Suspense
@@ -2171,29 +2576,47 @@ function AppContent() {
                         currentSession={currentSession}
                         currentSessionId={currentSessionId}
                         messagesLoaded={isMessagesLoaded(currentSession.id)}
+                        messagesFailed={messageLoadFailures.has(currentSession.id)}
                         models={activeModels}
                         modelSource={activeModelSource}
+                        onSetModelEnabled={currentAgentId === 'qoder' ? setQoderModelEnabled : undefined}
                         configuredModels={configuredModels}
                         // A151 / P2：「未验证」模型被点中时先标定一次
                         onProbeModel={handleProbeModel}
                         selectedModel={selectedModel}
-                        agents={legacyAgents}
                         currentAgent={currentAgent}
+                        onOpenCredential={handleOpenCredential}
+                        onAuthRecovered={handleAuthRecovered}
                         getAgent={registry.getAgent}
                         allAgents={registry.agents}
                         upsertGroupMessage={upsertGroupMessage}
+                        refreshMessages={loadSessionMessages}
                         isLoading={isLoading}
                         inputValue={inputValue}
+                        composerDrafts={composerDrafts.current}
                         permissionMode={permissionMode}
                         onSendMessage={sendMessage}
                         onStop={handleStop}
+                        onPause={canPause ? handlePause : undefined}
+                        pausing={pausing}
                         onInputChange={setInputValue}
+                        clearInputIfUnchanged={clearInputIfUnchanged}
                         onModelChange={updateCurrentSessionModel}
                         onPermissionModeChange={setPermissionMode}
                         onOrchestrationChange={handleOrchestrationChange}
+                        onInviteSync={(id, agentIds, orchestration) =>
+                          updateSession(id, { kind: 'group', agentId: undefined, agentIds, orchestration,
+                            ...(currentSession.kind === 'group' ? {} : {
+                              scenarioId: undefined, systemPrompt: undefined, model: '', reasoningEffort: undefined,
+                            }),
+                          })
+                        }
                         onMembersChange={handleMembersChange}
                         onRenameGroup={handleRenameGroup}
-                        onTogglePin={pinned => setSessionPinned(currentSession.id, pinned)}
+                        onSaveGroupMemory={text => handleSaveGroupMemory(currentSession.id, text)}
+                        onSaveGroupCwd={cwd => setSessionCwd(currentSession.id, cwd)}
+                        onResearchMemoryChange={groupMemory => updateSession(currentSession.id, { groupMemory })}
+                        onOpenGroupSchedules={(id, title) => setScheduleTarget({ id, title, kind: 'group' })}
                         // A62：改当前会话的思考强度档位（useSessions 里 PATCH 落库）
                         onReasoningEffortChange={setSessionReasoningEffort}
                         onClearMessages={clearSessionMessages}
@@ -2204,8 +2627,11 @@ function AppContent() {
                         // 分支该切到哪都说不清（如实隐藏而不是给个含糊的动作）。
                         onRegenerate={!(currentSession?.kind === 'group') ? regenerate : undefined}
                         onBranch={!(currentSession?.kind === 'group') ? handleBranch : undefined}
-                        // A119：空壳会话换 Agent（新建页的 Agent 卡片）
+                        onForward={currentSession.messages.length ? message => setForwardSource({ id: currentSession.id, messageId: message?.id }) : undefined}
+                        onOpenForward={openForwardLink}
                         onRebindAgent={handleRebindAgent}
+                        agentSwitching={agentSwitchSession === currentSession.id}
+                        agentSwitchBusy={activeSessionIds.includes(currentSession.id)}
                         // A207 补充（方案 C）：悬空回合只有一条流内状态行，
                         // 决策与全文在「查看处理」弹层里（见 ResumeNotice）。
                         // 只在这个确认所属的会话里显示：切到别的会话不该挂着它。
@@ -2222,12 +2648,13 @@ function AppContent() {
                     {/* A77：工作区面板（右侧兄弟列）。
                         C2：窄窗时它不是一列，而是浮在聊天列上方的抽屉 ——
                         先铺一层遮罩（点它即关闭），再把面板抬到 z-30。 */}
-                    {showWorkspace && drawerWorkspace && (
+                    {showWorkspace && drawerWorkspace && !workspaceFocused && (
                       <div
                         className="absolute inset-0 z-20"
                         data-workspace-scrim
                         style={{ backgroundColor: 'var(--tc-scrim)' }}
-                        onClick={toggleWorkspace}
+                        aria-hidden="true"
+                        onClick={closeWorkspace}
                       />
                     )}
                     {showWorkspace && (
@@ -2235,37 +2662,39 @@ function AppContent() {
                         sessionId={currentSession.id}
                         cwd={currentSession.cwd}
                         drawer={drawerWorkspace}
-                        onClose={toggleWorkspace}
+                        focused={workspaceFocused}
+                        onToggleFocus={() => setFocusedWorkspaceSession(workspaceFocused ? null : currentSession.id)}
+                        onClose={closeWorkspace}
                       />
                     )}
                   </div>
                 ) : (
                   <MainEmptyState
-                    onGoContacts={() => setNav('contacts')}
+                    onGoContacts={() => handleNavigate('contacts')}
                     nav={nav}
                     contactsNoMatch={contactsNoMatch}
                     onClearContactsSearch={() => setContactsKeyword('')}
-                    onStartChat={
-                      registry.agents.some(a => a.status.availability === 'ready')
-                        ? () => {
-                            const first = registry.agents.find(
-                              a => a.status.availability === 'ready'
-                            );
-                            if (first) handleStartChatWith(first.id);
-                          }
-                        : undefined
-                    }
+                    onStartChat={firstReadyAgent ? () => handleStartChatWith(firstReadyAgent.id) : undefined}
                   />
                 )}
               </main>
           ) : null}
         </>
+        {kbRequest && kbRequest.sessionId === (currentSessionId ?? '') && (
+          <KnowledgeBasePanel key={kbRequest.sessionId} open={kbOpen} sessionId={kbRequest.sessionId ?? ''} sessionTitle={currentSession?.title}
+            request={kbRequest} trace={kbTrace} scope={kbGlobalScope}
+            onScopeChange={setKbGlobalScope} onClose={closeKnowledgeBase} />
+        )}
 
         {/* 设置弹窗（A37）。
             · 定位在标题栏**下方**（父级是标题栏之外的那一行），所以三个
               窗口按钮和拖动区仍然可用 —— 全屏 fixed 会把它们盖住。
             · 遮罩点击 = 关闭（次要出口），右上角 × 是主出口（Esc 也行）。
             · 尺寸用 min() 夹住：窗口再大也不会把弹窗撑成第二块全屏页面。 */}
+        {scheduleTarget && <ScheduleDialog open session={null}
+          group={scheduleTarget === 'all' ? undefined : scheduleTarget}
+          sessions={sessions.filter(session => !session.isLocal && !session.archivedAt)}
+          onClose={() => setScheduleTarget(null)} />}
         {isSettingsPage && (
           <div
             className="absolute inset-0 z-40 flex items-center justify-center p-3 sm:p-6"
@@ -2311,11 +2740,16 @@ function AppContent() {
             >
               <SettingsPage
                 agents={customAgents}
+                registeredAgents={registry.agents}
+                hiddenAgents={registry.hiddenAgents}
+                onViewAgent={openAgentDetail}
                 onAdd={addAgent}
                 onUpdate={updateAgent}
                 onDelete={deleteAgent}
+                remoteChatSessionId={currentSession?.isLocal ? undefined : currentSession?.id}
                 themePreference={preference}
                 onThemePreferenceChange={setPreference}
+                onStartAgentChat={handleStartConnectedAgent}
                 onCredentialsSaved={() => {
                   void registry.load();
                   // #16：别只刷名册 —— 平台模型清单与当前 Agent 清单都要重拉。
@@ -2375,12 +2809,9 @@ function MainEmptyState({
     }
     return (
       <div className="flex min-w-0 flex-1 items-center justify-center">
-        {/* S3-1 / 共性 3：右侧空白改用统一空态组件（图标 + 标题 + 一行说明 +
-            「发起会话」主按钮），与项目 / 扩展 / 搜索无结果同一结构。 */}
         <EmptyState
           icon={MessagesSquare}
           title="从左侧选一个 Agent 开始对话"
-          description="也可以点右上角 + 发起群聊，把几个 Agent 拉到一起干活"
           action={onStartChat ? '发起会话' : undefined}
           onAction={onStartChat}
         />
@@ -2389,13 +2820,7 @@ function MainEmptyState({
   }
   return (
     <div className="tc-empty-stage flex flex-1 flex-col items-center justify-center px-4 text-center sm:px-8">
-      {/* A37：需求「右侧区域仅保留标题和打开通讯录组件」。
-          去掉的是一整块 56px 的图标 + 一段三行的解释文字：
-          那段话在通讯录页也会出现（那边讲的是同一件事），
-          两处都说等于都没说清；而这块区域本来就只是「空」，不需要装饰。
-          2026-11-27：保留「标题 + 按钮」结构，只补一枚 10px 眉标与极淡网格，
-          让空白像工作台而不是纯白画布；仍不放段落/图标/箭头。 */}
-      <span className="tc-eyebrow mb-3">CLAB / LOCAL WORKSPACE</span>
+      <ClabCrabOutline />
       <h3 className="tc-empty-title" style={{ color: 'var(--td-text-color-primary)' }}>
         选择一个会话，或发起新会话
       </h3>

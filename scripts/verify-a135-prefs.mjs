@@ -232,6 +232,11 @@ try {
     ok(fs.existsSync(file), '落到 dataDir/preferences.json（不是数据库）', file);
     const onDisk = JSON.parse(fs.readFileSync(file, 'utf-8'));
     ok(onDisk.theme === 'dark' && onDisk.sidebarWidth === 380, '磁盘内容 = 提交的值');
+    fs.writeFileSync(file, JSON.stringify({
+      ...onDisk,
+      newerVersionLayout: { columns: 3 },
+      glow: { ...onDisk.glow, newerVersionStyle: 'soft' },
+    }));
 
     // 真跨进程：进程内缓存 `cached` 会让「没落盘」也看起来是对的
     await stopServer(child, base); // 传旧 base：确认旧进程端口真关，再换端口起新的
@@ -245,6 +250,14 @@ try {
     ok(after.transparency === 64, '★ 重启后透明度还是 64（不是默认 28）', `got ${after.transparency}`);
     ok(after.theme === 'dark' && after.sidebarWidth === 380, '★ 主题与栏宽也还在');
     ok(after.glow?.enabled === true && after.glow?.size === 520, '★ 光斑设置还在');
+    const compatibleEdit = await fetch(`${base}/api/preferences`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ glow: wanted.glow }),
+    });
+    const compatibleDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    ok(compatibleEdit.ok && compatibleDisk.newerVersionLayout?.columns === 3 &&
+      compatibleDisk.glow?.newerVersionStyle === 'soft', '写入偏好时保留其他版本的字段');
   }
 
   console.log('\n[2] 非法值一律 400，且不动原值');
@@ -430,6 +443,16 @@ try {
     ok(iInject > 0 && iStatic > 0 && iInject < iStatic, '★ 注入路由注册在 express.static 之前', `inject@${iInject} static@${iStatic}`);
     ok(/sendIndexHtml\(res\)/.test(server.slice(server.indexOf('SPA 兜底'))), 'SPA 兜底也走 sendIndexHtml');
   }
+
+  const corruptFile = path.join(DATA, 'preferences.json');
+  const malformed = '{"theme":';
+  fs.writeFileSync(corruptFile, malformed);
+  const protectedWrite = await fetch(`${base}/api/preferences`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ theme: 'light' }),
+  });
+  ok(protectedWrite.status === 500 && fs.readFileSync(corruptFile, 'utf8') === malformed, '偏好文件无法解析时保留原文');
 } catch (e) {
   console.log(`\n✗ 运行异常：${e?.stack || e}`);
   failures.push('运行异常');

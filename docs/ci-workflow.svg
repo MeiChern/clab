@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="98" height="22" viewBox="0 0 98 22" role="img" aria-label="CI workflow">
+  <rect width="98" height="22" rx="4" fill="#273244"/>
+  <path d="M28 0h66a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4H28z" fill="#315b9b"/>
+  <g fill="#fff" font-family="system-ui, Segoe UI, sans-serif" font-size="11" text-anchor="middle">
+    <text x="14" y="15" font-weight="600">CI</text>
+    <text x="63" y="15">workflow</text>
+  </g>
+</svg>

@@ -7,6 +7,8 @@ import type {
   KbSessionSummary,
   KbStatus,
   KbToolPolicy,
+  NativeKbSearchResult,
+  KnowledgeBinding,
 } from './types';
 import { api } from '../../api';
 
@@ -37,7 +39,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new KbApiError(body.error || `请求失败（HTTP ${res.status}）`, res.status, body.code);
   }
-  return (await res.json()) as T;
+  return res.status === 204 ? undefined as T : (await res.json()) as T;
 }
 
 export class KbApiError extends Error {
@@ -51,8 +53,8 @@ export class KbApiError extends Error {
   }
 }
 
-export function fetchKbStatus(): Promise<KbStatus> {
-  return request<KbStatus>('/api/kb/status');
+export function fetchKbStatus(signal?: AbortSignal): Promise<KbStatus> {
+  return request<KbStatus>('/api/kb/status', { signal });
 }
 
 export function patchKbPolicy(patch: Partial<KbScopePolicy>): Promise<KbScopePolicy> {
@@ -62,8 +64,8 @@ export function patchKbPolicy(patch: Partial<KbScopePolicy>): Promise<KbScopePol
   });
 }
 
-export function fetchKbToolPolicy(): Promise<KbToolPolicy> {
-  return request<KbToolPolicy>('/api/kb/tool-policy');
+export function fetchKbToolPolicy(signal?: AbortSignal): Promise<KbToolPolicy> {
+  return request<KbToolPolicy>('/api/kb/tool-policy', { signal });
 }
 
 export function patchKbToolEnabled(agentId: string, enabled: boolean): Promise<KbToolPolicy> {
@@ -78,11 +80,57 @@ export function searchKb(options: {
   sessionId: string;
   scope: KbScope;
   topK?: number;
-}): Promise<KbSearchResult> {
+}, signal?: AbortSignal): Promise<KbSearchResult> {
   return request<KbSearchResult>('/api/kb/search', {
     method: 'POST',
-    body: JSON.stringify(options),
+    body: JSON.stringify({ ...options, forComposer: true }),
+    signal,
   });
+}
+
+export function searchNativeKb(options: {
+  query: string;
+  sourceIds: string[];
+  sessionId?: string;
+  limit?: number;
+}, signal?: AbortSignal): Promise<NativeKbSearchResult> {
+  return request<NativeKbSearchResult>('/api/knowledge/native-search', {
+    method: 'POST',
+    body: JSON.stringify({ ...options, forComposer: !!options.sessionId, forPreview: true }),
+    signal,
+  });
+}
+
+export async function fetchKnowledgeSources(signal?: AbortSignal) {
+  const result = await request<{sources: KnowledgeBinding[]}>('/api/knowledge/sources', { signal });
+  if (!Array.isArray(result?.sources)) throw new KbApiError('资料源列表暂不可用', 503);
+  return result;
+}
+
+export function addKnowledgeSource(options: {kind: string; path: string; label?: string}) {
+  return request<{source: KnowledgeBinding}>('/api/knowledge/sources', {
+    method: 'POST', body: JSON.stringify(options),
+  });
+}
+
+export function removeKnowledgeSource(id: string) {
+  return request<unknown>(`/api/knowledge/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+const indexJobs = new Map<string, Promise<{source: KnowledgeBinding}>>();
+export const isSourceIndexing = (id: string) => indexJobs.has(id);
+
+export function indexKnowledgeSource(id: string) {
+  const active = indexJobs.get(id);
+  if (active) return active;
+  const job = request<{source: KnowledgeBinding}>(`/api/knowledge/sources/${encodeURIComponent(id)}/index`, {
+    method: 'POST',
+  }).finally(() => {
+    indexJobs.delete(id);
+    window.dispatchEvent(new Event('clab-knowledge-sources-changed'));
+  });
+  indexJobs.set(id, job);
+  return job;
 }
 
 export function patchKbSession(
@@ -107,9 +155,9 @@ export function rebuildKb(): Promise<KbBackfillResult> {
 }
 
 /** 会话列表只用来把 source 卡里的 sessionId 映射成标题，失败时退回时间。 */
-export async function fetchSessionSummaries(): Promise<KbSessionSummary[]> {
+export async function fetchSessionSummaries(signal?: AbortSignal): Promise<KbSessionSummary[]> {
   try {
-    const data = await request<{ sessions?: Array<Record<string, unknown>> }>('/api/sessions');
+    const data = await request<{ sessions?: Array<Record<string, unknown>> }>('/api/sessions', { signal });
     return (data.sessions ?? [])
       .filter(s => typeof s.id === 'string')
       .map(s => ({
@@ -124,9 +172,9 @@ export async function fetchSessionSummaries(): Promise<KbSessionSummary[]> {
 }
 
 /** Agent 名称映射，只取 id/name，不碰任何凭据字段。 */
-export async function fetchAgentNames(): Promise<Record<string, string>> {
+export async function fetchAgentNames(signal?: AbortSignal): Promise<Record<string, string>> {
   try {
-    const data = await request<{ agents?: Array<Record<string, unknown>> }>('/api/agents');
+    const data = await request<{ agents?: Array<Record<string, unknown>> }>('/api/agents', { signal });
     const out: Record<string, string> = {};
     for (const agent of data.agents ?? []) {
       if (typeof agent.id === 'string' && typeof agent.name === 'string') {

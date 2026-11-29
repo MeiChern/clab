@@ -31,13 +31,22 @@ export interface TerminalState {
   rows: number;
 }
 
+export function terminalTypography(host: HTMLElement) {
+  const style = getComputedStyle(host);
+  return {
+    fontSize: Number.parseFloat(style.getPropertyValue('--text-body')) || 13,
+    fontFamily: style.getPropertyValue('--font-mono').trim() || 'monospace',
+  };
+}
+
 export interface TerminalStartResult {
   ok: boolean;
+  reused?: true;
   error?: string;
 }
 
 interface ClabBridge {
-  terminalStart?(cwd: string): Promise<TerminalStartResult>;
+  terminalStart?(cwd: string, reuseRunning?: boolean): Promise<TerminalStartResult>;
   terminalInput?(data: string): void;
   terminalResize?(cols: number, rows: number): Promise<TerminalState | null>;
   terminalKill?(): Promise<void>;
@@ -57,11 +66,11 @@ export function hasTerminal(): boolean {
 }
 
 /** 启动 shell。失败时返回人话，界面直接显示，不让用户猜。 */
-export async function startTerminal(cwd: string): Promise<TerminalStartResult> {
+export async function startTerminal(cwd: string, reuseRunning = false): Promise<TerminalStartResult> {
   const fn = bridge()?.terminalStart;
   if (!fn) return { ok: false, error: '当前环境不支持终端' };
   try {
-    return (await fn(cwd)) ?? { ok: false, error: '启动失败' };
+    return (await fn(cwd, reuseRunning)) ?? { ok: false, error: '启动失败' };
   } catch {
     return { ok: false, error: '启动失败' };
   }

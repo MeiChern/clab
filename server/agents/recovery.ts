@@ -19,18 +19,18 @@ const RECOVERY_HINTS: Record<string, string> = {
     '点「去登录」在应用内完成一次授权（登录态独立保存，不影响桌面端）；也可在「设置 → 登录配置 → Agent API Key」填 CODEBUDDY_API_KEY',
   codex: '在终端运行 `codex login`（登录态写入 ~/.codex/auth.json），或设置 OPENAI_API_KEY',
   gemini:
-    '在终端运行 `gemini`，用 `/auth` 完成 Google 登录；也可在「设置 → 登录配置 → Agent API Key」填 GEMINI_API_KEY',
+    '填写 Google AI Studio API Key。使用 Google 个人账号时，请通过 Antigravity 登录。',
   opencode:
     '在终端运行 `opencode auth login`（凭据写入 ~/.local/share/opencode/auth.json）；免费模型额度用尽时等待重置或换模型',
   claude:
-    '在终端运行 `claude`，用 `/login` 完成登录（写入 ~/.claude/.credentials.json）；也可设置 ANTHROPIC_API_KEY',
+    'CLI 登录失效时，在 Clab 的 Claude Code 资料页登录，或运行 `claude auth login`。使用 Claude Console 时可在资料页填写 API Key。',
   hermes:
     '重启 Hermes 后端（终端运行 `hermes gateway restart`）或 Hermes 桌面端后重试；若提示未登录，再在终端运行 `hermes`（凭据在 ~/.hermes/auth.json 或 %LOCALAPPDATA%/hermes/auth.json）',
   cursor: '在终端运行 `cursor-agent login`，或在「设置 → 登录配置 → Agent API Key」填 CURSOR_API_KEY',
   qoder:
-    '在终端运行 `qodercli` 完成 Qoder 国际版登录（凭据在 ~/.qoder/.auth/user）',
+    '在 Clab 点「授权 CLI」，按 Qoder 的提示完成授权。',
   'qoder-cn':
-    '在终端运行 `qodercli` 完成 Qoder 国内版登录（凭据在 ~/.qoder-cn/.auth/user）',
+    '用 Qoder CN 自己的命令行入口完成授权，再回到 Clab 重新探测。',
   doubao:
     '在「设置 → 登录配置 → Agent API Key」填 ARK_API_KEY（或 DOUBAO_API_KEY）',
   zcode: '打开 ZCode 桌面端重新登录（凭据在 ~/.zcode/cli/config.json），然后点「重新探测」',
@@ -38,7 +38,7 @@ const RECOVERY_HINTS: Record<string, string> = {
     '在「设置 → 登录配置 → Agent API Key」填 MOONSHOT_API_KEY（或 KIMI_API_KEY）；注意它和 Kimi Code 的登录态不通用',
   pi: 'pi 的模型由它自己的 provider 配置管理（实测 sensenova 等已可用）：在终端运行 `pi` 后用 `/login`，或编辑其 provider 配置；也可设对应 API Key（如 DEEPSEEK_API_KEY）',
   antigravity:
-    '先在终端交互运行一次 `agy` 完成 Google 登录（登录态在系统钥匙串，磁盘上没有凭据文件）',
+    '在 Clab 通讯录中打开 Antigravity 登录，也可在终端运行 `agy acp --login`。',
   kimicli:
     '在终端运行 `kimi login`（凭据写入 ~/.kimi-code/credentials/kimi-code.json）',
   trae: '在终端运行 `trae` 完成登录后重试',
@@ -133,6 +133,7 @@ export function failureAdvice(id: string, message: string): string | undefined {
     case 'not-installed':
       return `未安装或不在 PATH：${hint}`;
     case 'network':
+      if (id === 'antigravity') return '检查网络或代理设置，确认能连接 Google 后重试。';
       return `先检查网络/代理（凭据本身可能没问题）。${hint}`;
     default:
       return `在终端复现一次看完整报错，并点「重新探测」。${hint}`;

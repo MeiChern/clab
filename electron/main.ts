@@ -17,18 +17,22 @@
  *   那一层，天然早于所有模块初始化。
  */
 
-import { app, BrowserWindow, screen, shell, nativeTheme, ipcMain, dialog, Tray, Menu, nativeImage, Notification } from 'electron';
+import { app, BrowserWindow, screen, shell, nativeTheme, ipcMain, dialog, Tray, Menu, nativeImage, Notification, session as electronSession } from 'electron';
 import { once } from 'node:events';
 import { join, isAbsolute } from 'node:path';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
+import { CHAT_VIDEO_PATH } from '../shared/chat-video.js';
 import { loadPrefs } from '../server/preferences.js';
 import { decideCloseAction } from './close-policy.js';
 import { updater } from './updater/index.js';
 import { browserPanel, normalizeBrowserUrl, runBrowserSmoke } from './browser-view.js';
 import { terminal, type TerminalState } from './terminal.js';
+import { listExternalEditors, openInExternalEditor, setCustomExternalEditor, setDefaultExternalEditor } from './external-editor.js';
 import { harnessManager } from './harness-manager.js';
+import { requestWorkBuddyQuota } from './workbuddy-quota-client.js';
+import { recordStartup, startupErrorFields } from './startup-log.js';
 import {
   CLAB_HARNESS_ENV,
   CLAB_TOKEN_HEADER,
@@ -45,7 +49,14 @@ import {
 // `server/db.ts` 在模块顶层就开 SQLite，静态 import 会让主进程在 harness
 // 模式下也开一个同库连接（两代迁移/调度互相踩）。esbuild 的 CJS 输出把
 // `import()` 编成惰性 require —— 只有真正走到这一行才加载执行。
-const USE_HARNESS = process.env[CLAB_HARNESS_ENV] !== '0';
+const configuredServer = process.env.CLAB_EXISTING_SERVER_URL;
+const existingServer = configuredServer ? new URL(configuredServer) : null;
+if (existingServer && (existingServer.protocol !== 'http:' || existingServer.hostname !== '127.0.0.1' ||
+  existingServer.username || existingServer.password || existingServer.pathname !== '/' || existingServer.search || existingServer.hash)) {
+  throw new Error('CLAB_EXISTING_SERVER_URL must be an HTTP loopback origin');
+}
+const EXISTING_SERVER_URL = existingServer?.origin;
+const USE_HARNESS = !EXISTING_SERVER_URL && process.env[CLAB_HARNESS_ENV] !== '0';
 
 /** 开发态由 Vite 提供前端；打包态为空字符串，走 harness/内联 server 托管的 dist */
 const DEV_URL = process.env.CLAB_DEV_SERVER_URL || '';
@@ -66,21 +77,6 @@ async function ensureInlineServer(): Promise<ServerModules> {
   return serverModules;
 }
 
-if (!USE_HARNESS) {
-  // 老路与改造前的求值时机保持一致（模块加载期启动），只是经动态 import
-  // 延后到 Promise 微任务 —— 对「bootstrap 先设 env 再 require main.cjs」
-  // 的顺序没有影响（env 在更外层就已就位）。
-  void ensureInlineServer().catch(err => {
-    console.error('[Main] 内联 server 启动失败:', err);
-  });
-} else {
-  // 新路：立刻拉起 harness 子进程（与 app ready 并行，不拖慢首帧）。
-  // dev-electron 固定 3000（vite proxy target 指向它）；打包态 PORT=0
-  // 由系统分配，真实端口走 stdout 握手。
-  void harnessManager
-    .start({ port: DEV_URL ? 3000 : 0 })
-    .catch(err => console.error('[Harness] 启动失败:', (err as Error).message));
-}
 import {
   enableCdp,
   initCdpEndpoint,
@@ -133,6 +129,8 @@ if (process.platform === 'win32') {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let startupWindowShown = false;
+const conversationWindows = new Set<BrowserWindow>();
 
 /**
  * 主窗口页面的 origin（`createWindow` 解析出真实 URL 后写入）。
@@ -156,6 +154,10 @@ let appOrigin: string | null = null;
 function isTrustedIpcSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
   if (event.sender !== mainWindow.webContents) return false;
+  return hasTrustedAppFrame(event);
+}
+
+function hasTrustedAppFrame(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
   const frame = event.senderFrame;
   if (!frame || frame !== event.sender.mainFrame) return false;
   if (!appOrigin) return false;
@@ -164,6 +166,33 @@ function isTrustedIpcSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
   } catch {
     return false;
   }
+}
+
+function isConversationWindowSender(event: IpcMainInvokeEvent): boolean {
+  const window = BrowserWindow.fromWebContents(event.sender);
+  return !!window && conversationWindows.has(window) && hasTrustedAppFrame(event);
+}
+
+function authenticateChatVideoRequests(): void {
+  // Native media elements request byte ranges themselves and cannot set the API header.
+  electronSession.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: [`*://*${CHAT_VIDEO_PATH}*`] },
+    (details, callback) => {
+      const headers = details.requestHeaders;
+      const contents = details.webContents;
+      const win = contents && BrowserWindow.fromWebContents(contents);
+      if (details.resourceType === 'media' && appOrigin && win && contents &&
+          (win === mainWindow || conversationWindows.has(win)) &&
+          details.frame === contents.mainFrame && details.frame.url.startsWith(`${appOrigin}/`)) {
+        const target = new URL(details.url);
+        if (target.origin === appOrigin && target.pathname === CHAT_VIDEO_PATH) {
+          const token = harnessManager.getToken();
+          if (token) headers[CLAB_TOKEN_HEADER] = token;
+        }
+      }
+      callback({ requestHeaders: headers });
+    },
+  );
 }
 
 /** 不可信来源统一拒绝并留一行日志（静默拒绝会让「面板点了没反应」无法排查）。 */
@@ -196,6 +225,7 @@ let closePromptOpen = false;
  * `listening` 之后才能从 `server.address()` 读到。
  */
 async function resolveAppUrl(): Promise<string> {
+  if (EXISTING_SERVER_URL) return EXISTING_SERVER_URL;
   if (DEV_URL) return DEV_URL;
 
   if (USE_HARNESS) {
@@ -223,6 +253,7 @@ async function loadWithRetry(win: BrowserWindow, url: string, attempts = 30) {
       return;
     } catch (err) {
       if (i === attempts - 1) {
+        recordStartup('window_load_failed', { attempts, ...startupErrorFields(err) });
         console.error('[Main] 页面加载失败:', (err as Error).message);
         return;
       }
@@ -377,6 +408,54 @@ function pushWindowState() {
  * （主题重复设置看不出来，但窗口按钮会「最大化 → 又还原」）。
  */
 function registerIpc() {
+  ipcMain.handle('clab:workbuddy-web-quota', event => {
+    if (rejectUntrustedIpc(event, 'clab:workbuddy-web-quota')) return null;
+    return requestWorkBuddyQuota('read');
+  });
+  ipcMain.handle('clab:open-workbuddy-website', event => {
+    if (rejectUntrustedIpc(event, 'clab:open-workbuddy-website')) return null;
+    return requestWorkBuddyQuota('open');
+  });
+  ipcMain.handle('clab:open-conversation-window', async (event, id: unknown, local: unknown) => {
+    if (!isTrustedIpcSender(event) && !isConversationWindowSender(event)) return false;
+    if (!appOrigin || typeof id !== 'string' || (local === true
+      ? !id.trim() || id.length > 600 || /[\x00-\x1f]/.test(id)
+      : !/^[\w-]{1,120}$/.test(id))) return false;
+    const origin = appOrigin;
+    const target = new URL(local === true ? '/' : `/chat/${encodeURIComponent(id)}`, origin);
+    if (local === true) target.searchParams.set('conversation', id);
+    const win = new BrowserWindow({
+      width: 1080, height: 720, minWidth: 720, minHeight: 520, show: false,
+      autoHideMenuBar: true, title: 'Clab', icon: join(__dirname, 'icon.png'),
+      backgroundColor: SURFACE_CONTENT[resolvedMode(currentThemeMode)],
+      webPreferences: {
+        nodeIntegration: false, contextIsolation: true, sandbox: true,
+        preload: join(__dirname, 'preload.cjs'),
+        additionalArguments: ['--clab-conversation-window'],
+      },
+    });
+    conversationWindows.add(win);
+    win.on('closed', () => conversationWindows.delete(win));
+    win.once('ready-to-show', () => win.show());
+    const restrictNavigation = (event: Electron.Event, url: string) => {
+      if (new URL(url).origin !== origin) event.preventDefault();
+    };
+    win.webContents.on('will-navigate', restrictNavigation);
+    win.webContents.on('will-redirect', restrictNavigation);
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      const external = normalizeBrowserUrl(url);
+      if (external) void shell.openExternal(external);
+      return { action: 'deny' };
+    });
+    try {
+      await win.loadURL(target.href);
+      return true;
+    } catch {
+      if (!win.isDestroyed()) win.destroy();
+      return false;
+    }
+  });
+
   // 前端首帧会把主题偏好发过来；此后每次用户在设置里改主题都会再发一次。
   ipcMain.on('clab:set-theme', (_e, mode: ThemeMode) => {
     if (rejectUntrustedIpc(_e, 'clab:set-theme')) return;
@@ -450,7 +529,7 @@ function registerIpc() {
     } catch (e) {
       return `许可清单读取失败：${e instanceof Error ? e.message : String(e)}`;
     }
-    const dest = join(tmpdir(), `OPC-Agent-THIRD-PARTY-LICENSES-${app.getVersion()}.txt`);
+    const dest = join(tmpdir(), `Clab-THIRD-PARTY-LICENSES-${app.getVersion()}.txt`);
     try {
       writeFileSync(dest, content, 'utf8');
       return await shell.openPath(dest);
@@ -625,6 +704,32 @@ function registerIpc() {
     }
   });
 
+  ipcMain.handle('clab:external-editors', event => {
+    if (rejectUntrustedIpc(event, 'clab:external-editors')) return null;
+    return listExternalEditors();
+  });
+  ipcMain.handle('clab:default-external-editor', (event, id: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:default-external-editor') || typeof id !== 'string') return null;
+    return setDefaultExternalEditor(id);
+  });
+  ipcMain.handle('clab:custom-external-editor', async event => {
+    if (rejectUntrustedIpc(event, 'clab:custom-external-editor') || !mainWindow) return null;
+    const language = loadPrefs().interfaceLanguage;
+    const english = language === 'en' || ((!language || language === 'system') && app.getLocale().startsWith('en'));
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: english ? 'Choose an editor' : '选择外部编辑器',
+      properties: ['openFile'],
+      ...(process.platform === 'win32' ? { filters: [{ name: english ? 'Applications' : '应用程序', extensions: ['exe'] }] } : {}),
+    });
+    return canceled || !filePaths[0] ? null : setCustomExternalEditor(filePaths[0]);
+  });
+  ipcMain.handle('clab:open-in-editor', async (event, file: unknown, line: unknown, editor: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:open-in-editor') || typeof file !== 'string' || !isAbsolute(file)) return 'failed';
+    if (line !== undefined && (typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1)) return 'failed';
+    if (editor !== undefined && typeof editor !== 'string') return 'failed';
+    return openInExternalEditor(file, line, editor);
+  });
+
   // A174：正文外链的「系统浏览器」打开方式。
   //
   // 主进程侧再收敛一次协议：渲染层只挑 http/https，但渲染层可能被绕过
@@ -718,12 +823,12 @@ function registerIpc() {
    * 执行」能力，而本应用开着仅回环的 CDP 调试端口 —— 能连上端口的进程
    * 不该顺带拿到终端。每条入口都先过 senderFrame 校验（见 rejectUntrustedIpc）。
    */
-  ipcMain.handle('clab:terminal-start', (_e, cwd: unknown) => {
+  ipcMain.handle('clab:terminal-start', (_e, cwd: unknown, reuseRunning: unknown) => {
     if (rejectUntrustedIpc(_e, 'clab:terminal-start')) {
       return { ok: false, error: '来源校验失败' };
     }
     if (typeof cwd !== 'string') return { ok: false, error: '工作目录参数不合法' };
-    return terminal.start(cwd);
+    return terminal.start(cwd, reuseRunning === true);
   });
 
   /**
@@ -809,13 +914,28 @@ function registerIpc() {
     n.show();
   });
 
+  ipcMain.on('clab:attention-notify', event => {
+    if (rejectUntrustedIpc(event, 'clab:attention-notify') || !mainWindow || mainWindow.isDestroyed() || mainWindow.isFocused()) return;
+    mainWindow.flashFrame(true);
+    if (!Notification.isSupported()) return;
+    const notification = new Notification({
+      title: 'Clab · 代办事项',
+      body: '有一项长期研究需要你判断。打开 Clab 查看。',
+    });
+    notification.on('click', () => {
+      showMainWindow();
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('clab:attention-focus');
+    });
+    notification.show();
+  });
+
   // ── M01：本机 token 下发 + harness 状态事件 ──────────────────────────────
   //
   // 渲染端经 preload 的 getApiToken() 拉一次，api.ts 内存缓存、每个 /api
   // 请求带 x-clab-token 头。token 不落任何持久化存储、不进 URL —— 只活在
   // main 内存、harness env 与 0600 文件三处（§7.5 红线：不进日志/argv）。
   ipcMain.handle('clab:api-token', _e => {
-    if (rejectUntrustedIpc(_e, 'clab:api-token')) return null;
+    if (!isConversationWindowSender(_e) && rejectUntrustedIpc(_e, 'clab:api-token')) return null;
     return USE_HARNESS ? harnessManager.getToken() : null;
   });
 
@@ -848,7 +968,7 @@ function registerIpc() {
       return;
     }
     if (alive) win!.webContents.send('clab:harness-event', ev);
-    if (ev.type === 'gave-up') {
+    if (ev.type === 'gave-up' && alive) {
       // 看门狗 3 次退避重启都失败：明说，不装无事发生。渲染端还在 ——
       // 窗口不退出，用户可以手动重启应用（会话数据都在磁盘上）。
       void dialog.showMessageBox({
@@ -987,7 +1107,11 @@ async function createWindow() {
       });
   });
 
-  mainWindow.once('ready-to-show', () => mainWindow?.show());
+  mainWindow.once('ready-to-show', () => {
+    mainWindow?.show();
+    startupWindowShown = true;
+    recordStartup('window_shown');
+  });
   mainWindow.on('closed', () => {
     // P4：shell 是一个能执行任意命令的活对象，不能比窗口活得久。
     // 与 browserPanel.destroy() 同一个理由，同一处收尾。
@@ -1042,6 +1166,8 @@ function readCloseBehavior() {
 
 /** 还在跑的 Agent 任务数。读不到（异常/重启窗口期）就当 0，不因统计失败而挡住关闭。 */
 async function runningTaskCount(): Promise<number> {
+  // This window has no ownership of the existing server or its runs.
+  if (EXISTING_SERVER_URL) return 0;
   try {
     if (USE_HARNESS) {
       const origin = harnessManager.getOrigin();
@@ -1196,9 +1322,35 @@ function createTray() {
 }
 
 // 单实例：第二次启动时聚焦已有窗口，而不是再开一个抢同一个数据目录
-if (!app.requestSingleInstanceLock()) {
+const ownsInstance = app.requestSingleInstanceLock();
+let quitReason = ownsInstance ? 'normal' : 'existing_instance';
+app.on('quit', (_event, exitCode) => {
+  recordStartup('app_quit', { reason: quitReason, exitCode, windowShown: startupWindowShown });
+});
+app.on('child-process-gone', (_event, details) => {
+  if (!startupWindowShown) {
+    recordStartup('startup_child_gone', { type: details.type, reason: details.reason, exitCode: details.exitCode });
+  }
+});
+app.on('render-process-gone', (_event, contents, details) => {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === contents) {
+    recordStartup('main_renderer_gone', { reason: details.reason, exitCode: details.exitCode });
+  }
+});
+recordStartup('app_instance', { owner: ownsInstance, backend: EXISTING_SERVER_URL ? 'existing' : USE_HARNESS ? 'harness' : 'inline' });
+if (!ownsInstance) {
   app.quit();
 } else {
+  // 只有持有单实例锁的进程能启动后台，避免重复打开时争用数据库和令牌。
+  if (EXISTING_SERVER_URL) {
+    console.log(`[Main] 使用现有 Clab 服务：${EXISTING_SERVER_URL}`);
+  } else if (USE_HARNESS) {
+    void harnessManager.start({ port: DEV_URL ? 3000 : 0 })
+      .catch(err => console.error('[Harness] 启动失败:', (err as Error).message));
+  } else {
+    void ensureInlineServer().catch(err => console.error('[Main] 内联 server 启动失败:', err));
+  }
+
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -1207,6 +1359,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
+    recordStartup('app_ready');
     // 冒烟钩子：P2 的浏览器视图跑在 Electron 里，普通 Chrome（verify:render
     // 用的那个）根本没有 window.clab，所以给它一条独立的最小实例路径。
     // 必须走完整 bootstrap（环境变量与 userData 重定向都靠它），
@@ -1216,13 +1369,25 @@ if (!app.requestSingleInstanceLock()) {
       return;
     }
     registerIpc();
+    if (USE_HARNESS) authenticateChatVideoRequests();
     await createWindow();
     // 更新检查放在窗口之后：5s 延迟 + 每 6h 一次，绝不阻塞首屏
     updater.start();
     // 窗口起来之后再挂托盘：托盘图标从 dist-electron/ 读，与窗口图标同源
     createTray();
-  }).catch(err => {
+  }).catch(async err => {
+    if (isQuitting) return;
+    quitReason = 'startup_failed';
+    recordStartup('app_start_failed', { harnessState: USE_HARNESS ? harnessManager.getState() : undefined, ...startupErrorFields(err) });
     console.error('[Main] 启动失败:', err);
+    await dialog.showMessageBox({
+      type: 'error',
+      title: 'Clab',
+      message: 'Clab 无法启动',
+      detail: err instanceof Error ? err.message : String(err),
+      buttons: ['退出'],
+      noLink: true,
+    });
     app.quit();
   });
 
@@ -1232,12 +1397,16 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin') {
+    if (quitReason === 'normal' && !startupWindowShown) quitReason = 'window_closed_before_ready';
+    app.quit();
+  }
 });
 
 // 退出前回收 ACP 等长驻子进程（ACP 类 agent 是常驻的 Python 进程，
 // 不主动杀会变成孤儿进程留在系统里）
 app.on('before-quit', () => {
+  if (!ownsInstance) return;
   // A154：真正的退出从这里开始（托盘菜单「退出」、系统关机、Cmd+Q）。
   // 置位后 `close` 拦截全部放行 —— 否则「退出」会被自己的确认框挡住，
   // 系统关机时更会变成关不掉的拒绝关机。
@@ -1248,7 +1417,7 @@ app.on('before-quit', () => {
     // registry.disposeAll）。main 只负责断通道 + 兜底 taskkill，不等它 ——
     // 进程生命周期由 harness 自行结束，这是「一并退出」的实现点。
     harnessManager.stop();
-  } else {
+  } else if (!EXISTING_SERVER_URL) {
     // 老路：server 与 main 同进程，agent 子进程仍归主进程回收。
     // 动态 import：harness 模式下绝不加载 server 模块（避免主进程重开 SQLite）。
     void import('../server/agents/registry.js')

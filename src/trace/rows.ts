@@ -13,7 +13,7 @@
  */
 
 import type { Block } from '../../shared/blocks';
-import { buildTrace, type TraceItem } from '../../shared/trace';
+import { baseName, buildTrace, type TraceItem } from '../../shared/trace';
 import { resolveTraceItems, type ResolveTraceOptions, type ResolvedTraceItem } from './fold';
 
 /** 轨迹内部的一段旁白（原 TextBlock 的纯文本） */
@@ -28,6 +28,36 @@ export type TraceRow = ResolvedTraceItem | TraceNarration;
 
 export function isNarration(row: TraceRow): row is TraceNarration {
   return row.kind === 'text';
+}
+
+/** 拆出启动器里的脚本，仅用于展示。 */
+export function commandBody(command: string): string {
+  const raw = command.trim();
+  const launcher = /^(?:"([^"]+)"|'([^']+)'|(\S+))\s+([\s\S]+)$/.exec(raw);
+  if (!launcher) return raw;
+
+  const shell = baseName(launcher[1] ?? launcher[2] ?? launcher[3]).replace(/\.exe$/i, '').toLowerCase();
+  const args = launcher[4];
+  const script =
+    /^(pwsh|powershell)$/.test(shell) ? /(?:^|\s)-(?:command|c)\s+([\s\S]+)$/i.exec(args)?.[1] :
+    shell === 'cmd' ? /(?:^|\s)\/[ck]\s+([\s\S]+)$/i.exec(args)?.[1] :
+    /^(bash|sh|zsh)$/.test(shell) ? /(?:^|\s)-[a-z]*c\s+([\s\S]+)$/i.exec(args)?.[1] :
+    undefined;
+  if (!script) return raw;
+
+  const body = script.trim();
+  if (body.startsWith('"') && body.endsWith('"')) {
+    try {
+      return (JSON.parse(body) as string).trim();
+    } catch {
+      // 普通 shell 引号不一定符合 JSON 格式，直接显示原文。
+    }
+  }
+  return body;
+}
+
+export function commandPreview(command: string): string {
+  return commandBody(command).split(/\r?\n/, 1)[0];
 }
 
 /**

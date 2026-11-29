@@ -122,6 +122,7 @@ export function InstallCard({ agent, onReprobe, onOpenCredential, bare }: Instal
    */
   const canCopy = !!install.command && (method === 'npm' || method === 'script');
   const canOpen = !!install.url && (method === 'npm' || method === 'script' || method === 'installer');
+  const docsUrl = method === 'key' ? install.url : undefined;
   const canFillKey = method === 'key' && !!onOpenCredential;
   /**
    * 清单页（`bare`）里**不**逐张卡画「重新检测」。
@@ -137,7 +138,7 @@ export function InstallCard({ agent, onReprobe, onOpenCredential, bare }: Instal
    * 「主操作 + 一个次要跳转」，主次对比不再被第三颗同色按钮稀释。
    */
   const canReprobe = !!onReprobe && !bare;
-  const hasActions = canCopy || canOpen || canFillKey || canReprobe;
+  const hasActions = canCopy || canOpen || docsUrl || canFillKey || canReprobe;
 
   // 环境不满足时说清"这条命令会失败"，而不是等用户复制完撞墙
   const envWarn =
@@ -270,6 +271,13 @@ export function InstallCard({ agent, onReprobe, onOpenCredential, bare }: Instal
             </button>
           )}
 
+          {docsUrl && (
+            <button type="button" className="tc-btn-secondary" onClick={() => open(docsUrl)} data-api-docs>
+              <ExternalLink size={14} />
+              官方 API 文档
+            </button>
+          )}
+
           {canReprobe && (
             <button
               type="button"
@@ -291,7 +299,7 @@ export function InstallCard({ agent, onReprobe, onOpenCredential, bare }: Instal
           style={{ color: 'var(--td-text-color-placeholder)' }}
           data-install-checked
         >
-          安装来源核实于 {install.checkedAt}
+          {method === 'key' ? '接入资料核实于' : '安装来源核实于'} {install.checkedAt}
         </div>
       )}
     </div>

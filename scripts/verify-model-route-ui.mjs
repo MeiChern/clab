@@ -2,8 +2,7 @@
  * 模型路由 UI 闸门：设置页「模型清单」子块的自定义路由 CRUD。
  *
  * 守的是整条用户可见链路，不是某个纯函数：
- *   [1] 分区结构不变：导航仍是八项，自定义路由是「模型清单」的**子块**，
- *       没有新增导航分区（a28/a37 钉死了分区数量）；
+ *   [1] 分区结构不变：自定义路由是「模型清单」的**子块**，没有新增导航项；
  *   [2] Agent 选择器只列已接入的 Agent（API 的 findDef 归属闸同样只认这些）；
  *   [3] 空态 → 点「添加路由」→ 表单出现，且「不填密钥」提示可见；
  *   [4] 填写 provider/model → 保存发出 POST /api/model-routes，
@@ -179,8 +178,9 @@ await page.waitForTimeout(900);
 {
   const panelText = await page.locator('[data-settings-panel="models"]').count();
   ok(panelText > 0, '页面打开并落在「模型清单」分区（先证明页面在，再判没有 X）', String(panelText));
-  const navTexts = await page.locator('[data-settings-section]').allInnerTexts();
-  ok(navTexts.length === 8, '导航仍是八项：自定义路由是子块，没有新增分区', String(navTexts.length));
+  const sections = await page.locator('[data-settings-section]').evaluateAll(nodes => nodes.map(node => node.dataset.settingsSection));
+  ok(sections.includes('collab') && sections.includes('models') && !sections.some(key => /route/.test(key)),
+    '多机协作和模型清单各有入口，自定义路由留在模型清单下', sections.join(' / '));
 }
 
 // ── [2] 主表瘦身：来源列不回来，但信息也没被删掉 ──
@@ -206,19 +206,16 @@ await page.waitForTimeout(900);
 }
 
 // ── [3] Agent 选择器只列已接入的 Agent ──
+const agentPicker = page.locator('[data-model-route-agent-picker]').getByRole('combobox');
 {
-  const picker = page.locator('[data-model-route-agent-picker]');
-  ok(await picker.count() > 0, 'Agent 选择器存在');
-  // TDesign Select 的选项抽屉只有点开后才挂载（见 MEMORY：当前值读只读 input）。
-  // 用真实坐标点开，再读浮层选项；读完点页面空白处收起，别挡后续点击。
-  await picker.locator('.t-select').first().click();
-  await page.waitForTimeout(250);
-  const options = await page.locator('.t-select-option').allInnerTexts().catch(() => []);
+  await agentPicker.click();
+  const listbox = page.getByRole('listbox', { name: '目标 Agent' });
+  await listbox.waitFor();
+  const options = await listbox.getByRole('option').allInnerTexts();
   const text = options.join(' | ');
   ok(/OpenCode/.test(text) && /Hermes/.test(text), '选择器列出已接入 Agent', text || '(未展开)');
-  // 点表头这种中性元素收起下拉；Esc 会冒泡到设置弹窗的关闭处理器。
-  await page.locator('[data-catalog-header]').click();
-  await page.waitForTimeout(150);
+  await page.keyboard.press('Escape');
+  ok(await agentPicker.isVisible() && !await listbox.isVisible(), 'Esc 收起选项，模型清单仍打开');
 }
 
 // ── [4] 空态 → 添加 → 表单 + 密钥提示 ──
@@ -238,11 +235,16 @@ const modelsRefetchBefore = calls.filter(c => c.kind === 'platform-models-refetc
   await page.locator('[data-model-route-field="providerId"] input').fill('sensenova');
   await page.locator('[data-model-route-field="modelId"] input').fill('sensenova-6.8-flash');
   await page.locator('[data-model-route-field="credentialRef"] input').fill('SENSENOVA_API_KEY');
+  await agentPicker.click();
+  await page.getByRole('option', { name: 'Hermes（hermes）', exact: true }).click();
+  ok((await agentPicker.innerText()) === 'Hermes（hermes）', '点选后显示完整的目标 Agent 名称');
+  ok(await page.locator('[data-model-route-field="modelId"] input').inputValue() === 'sensenova-6.8-flash', '换 Agent 后保留已填写的路由');
   await page.locator('[data-model-route-save]').click();
   await page.waitForTimeout(500);
   const post = calls.find(c => c.method === 'POST');
   ok(!!post, '保存发出 POST /api/model-routes');
   if (post) {
+    ok(post.body?.agentId === 'hermes', '路由保存到新选中的 Agent', post.body?.agentId);
     ok(post.body?.providerId === 'sensenova' && post.body?.modelId === 'sensenova-6.8-flash', 'body 带 provider + model', JSON.stringify(post.body));
     ok(post.body?.credentialRef === 'SENSENOVA_API_KEY', 'body 只带凭据引用名');
     ok(!['apiKey', 'api_key', 'secret', 'token', 'password'].some(k => k in post.body), '★ body 里没有任何密钥字段');

@@ -1,8 +1,7 @@
 /**
  * 后台任务轮询（A36）。
  *
- * 「后台任务」= 还在跑、但用户已经不在那个会话里的 Agent 轮次。
- * 数据源是 `GET /api/runs/active`（RunHub 里没结束的那些 run）。
+ * 从 RunHub 获取所有仍在执行的轮次，供会话列表显示运行状态。
  *
  * ## 为什么是轮询而不是 SSE
  *
@@ -17,8 +16,7 @@
  * ## 例外：用户主动停止之后不能等 5 秒
  *
  * 「晚 5 秒无所谓」只对**别的会话自己开始跑**成立。用户刚点完停止、马上
- * 切到另一个会话时，他要的是「停掉了」这个确认 —— 此时还挂着一颗
- * 「1 个后台任务运行中」，他会认为停止没生效（实测反馈就是这样）。
+ * 切到另一个会话时，会话列表应及时移除已停止的运行状态。
  * 所以停止后由 `notifyRunsChanged()` 立刻补拉一次，不等轮询。
  */
 
@@ -32,7 +30,14 @@ export interface BackgroundTask {
   startedAt: number;
 }
 
+interface BackgroundActivity {
+  runs: BackgroundTask[];
+  researchSessionIds: string[];
+  status: 'loading' | 'ready' | 'error';
+}
+
 const POLL_MS = 5000;
+const NO_BACKGROUND_TASKS: BackgroundTask[] = [];
 
 /** 停止一轮之后广播：让所有挂着本 hook 的地方立即重拉 */
 const RUNS_CHANGED_EVENT = 'clab:runs-changed';
@@ -41,24 +46,41 @@ export function notifyRunsChanged(): void {
   if (typeof window !== 'undefined') window.dispatchEvent(new Event(RUNS_CHANGED_EVENT));
 }
 
-export function useBackgroundTasks(currentSessionId?: string | null): BackgroundTask[] {
-  const [tasks, setTasks] = useState<BackgroundTask[]>([]);
+export function useBackgroundActivity(includeResearch = false) {
+  const [activity, setActivity] = useState<BackgroundActivity>({
+    runs: [], researchSessionIds: [], status: 'loading',
+  });
 
   useEffect(() => {
     let alive = true;
+    let latestRequest = 0;
 
     const tick = async () => {
-      if (typeof document !== 'undefined' && document.hidden) return;
+      if (document.hidden) return;
+      const request = ++latestRequest;
       try {
-        const qs = currentSessionId ? `?exclude=${encodeURIComponent(currentSessionId)}` : '';
-        const res = await api.get(`/api/runs/active${qs}`);
+        const res = await api.get(includeResearch ? '/api/runs/active?research=1' : '/api/runs/active');
         if (!res.ok) throw new Error(String(res.status));
-        const data = (await res.json()) as { runs?: BackgroundTask[] };
-        if (alive) setTasks(Array.isArray(data?.runs) ? data.runs : []);
+        const data = (await res.json()) as { runs?: BackgroundTask[]; researchSessionIds?: string[] };
+        if (!Array.isArray(data?.runs)) throw new Error('Invalid run list');
+        if (!alive || request !== latestRequest) return;
+        const runs = data.runs;
+        const researchSessionIds = includeResearch && Array.isArray(data.researchSessionIds) ? data.researchSessionIds : [];
+        setActivity(previous => {
+          const sameRuns = previous.runs.length === runs.length && previous.runs.every((run, index) => {
+            const next = runs[index];
+            return run.runId === next.runId && run.sessionId === next.sessionId &&
+              run.agentId === next.agentId && run.startedAt === next.startedAt;
+          });
+          const sameResearch = previous.researchSessionIds.length === researchSessionIds.length &&
+            previous.researchSessionIds.every((id, index) => id === researchSessionIds[index]);
+          return sameRuns && sameResearch && previous.status === 'ready'
+            ? previous : { runs, researchSessionIds, status: 'ready' };
+        });
       } catch {
-        // 接口不可达（旧版后端 / 离线探针）时**清空**而不是保留旧值：
-        // 留着一个不再更新的数字，比不显示更容易误导。
-        if (alive) setTasks([]);
+        if (alive && request === latestRequest) {
+          setActivity(previous => previous.status === 'error' ? previous : { ...previous, status: 'error' });
+        }
       }
     };
 
@@ -80,13 +102,20 @@ export function useBackgroundTasks(currentSessionId?: string | null): Background
     void tick();
     const timer = setInterval(tick, POLL_MS);
     window.addEventListener(RUNS_CHANGED_EVENT, onChanged);
+    document.addEventListener('visibilitychange', tick);
 
     return () => {
       alive = false;
       clearInterval(timer);
       window.removeEventListener(RUNS_CHANGED_EVENT, onChanged);
+      document.removeEventListener('visibilitychange', tick);
     };
-  }, [currentSessionId]);
+  }, [includeResearch]);
 
-  return tasks;
+  return activity;
+}
+
+export function useBackgroundTasks(): BackgroundTask[] {
+  const { runs, status } = useBackgroundActivity();
+  return status === 'error' ? NO_BACKGROUND_TASKS : runs;
 }

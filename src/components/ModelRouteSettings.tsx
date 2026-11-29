@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Input, MessagePlugin, Select, Tag } from 'tdesign-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Button, Input, MessagePlugin, Tag } from 'tdesign-react';
 import { Plus } from 'lucide-react';
 import { useTranslation, type MessageKey } from '../i18n';
 import { api } from '../api';
 import { emitModelRoutesChanged } from '../lib/credentialEvents';
+import { EnumSelect } from './EnumSelect';
 
 /**
  * 「自定义模型路由」设置面板（模型清单分区的子块）。
@@ -103,6 +104,7 @@ export function ModelRouteSettings() {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
+  const routeRequest = useRef(0);
 
   /** 只列**已接入**的 Agent：API 用 findDef 校验归属，comingSoon 的条目存不进去，
    *  列出来只会让用户填完拿到 400。与名册同源，去掉隐藏项之外的重复 id。 */
@@ -133,6 +135,7 @@ export function ModelRouteSettings() {
   }, []);
 
   const loadRoutes = useCallback(async (agentId: string) => {
+    const request = ++routeRequest.current;
     setLoading(true);
     setError(null);
     try {
@@ -142,11 +145,13 @@ export function ModelRouteSettings() {
       const res = await api.get(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setRoutes(Array.isArray(data.routes) ? data.routes : []);
+      if (request === routeRequest.current) setRoutes(Array.isArray(data.routes) ? data.routes : []);
     } catch (err) {
-      setError((err as Error).message || t('settings.modelRoute.loadFailed'));
+      if (request === routeRequest.current) {
+        setError((err as Error).message || t('settings.modelRoute.loadFailed'));
+      }
     } finally {
-      setLoading(false);
+      if (request === routeRequest.current) setLoading(false);
     }
   }, [t]);
 
@@ -156,9 +161,6 @@ export function ModelRouteSettings() {
 
   useEffect(() => {
     void loadRoutes(selectedAgent);
-    // 切筛选 Agent 时关掉编辑器，避免留着上一个人的草稿
-    setDraft(null);
-    setConfirmingDelete(null);
   }, [selectedAgent, loadRoutes]);
 
   const agentName = useMemo(() => {
@@ -167,6 +169,12 @@ export function ModelRouteSettings() {
   }, [agents]);
 
   const openCreate = () => setDraft(EMPTY_DRAFT(selectedAgent));
+
+  const changeAgent = (agentId: string) => {
+    setSelectedAgent(agentId);
+    setDraft(current => current && !current.id ? { ...current, agentId } : null);
+    setConfirmingDelete(null);
+  };
 
   const openEdit = (route: StoredRoute) => {
     setDraft({
@@ -274,21 +282,25 @@ export function ModelRouteSettings() {
 
       {/* Agent 筛选：列表按它过滤，新增也默认归到它 */}
       <div className="flex items-center gap-2">
-        <span className="shrink-0 text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
+        <span id="model-route-agent-label" className="shrink-0 text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
           {t('settings.modelRoute.pickAgent')}
         </span>
         <div className="min-w-0 flex-1" data-model-route-agent-picker>
-          <Select
-            value={selectedAgent}
-            onChange={v => setSelectedAgent(String(v ?? ''))}
-            placeholder={t('settings.modelRoute.needAgent')}
-          >
-            {agents.map(a => (
-              <Select.Option key={a.id} value={a.id}>
-                {a.name}（{a.id}）
-              </Select.Option>
-            ))}
-          </Select>
+          {agents.length ? (
+            <EnumSelect
+              id="model-route-agent"
+              labelledBy="model-route-agent-label"
+              value={selectedAgent}
+              options={agents.map(agent => ({
+                value: agent.id,
+                label: `${agent.name}（${agent.id}）`,
+                disabled: busy !== null,
+              }))}
+              onChange={changeAgent}
+            />
+          ) : (
+            <span className="tc-hint">{t('settings.modelRoute.needAgent')}</span>
+          )}
         </div>
       </div>
 
@@ -378,6 +390,7 @@ export function ModelRouteSettings() {
         <Button
           variant="outline"
           icon={<Plus size={14} />}
+          disabled={!selectedAgent}
           onClick={openCreate}
           data-model-route-add
         >
@@ -442,16 +455,9 @@ export function ModelRouteSettings() {
                 {t('settings.modelRoute.deliveryLabel')}
               </label>
               <div data-model-route-field="deliveryDialect">
-                <Select
-                  value={draft.deliveryDialect}
-                  onChange={v => patch({ deliveryDialect: String(v ?? '') })}
-                >
-                  {DELIVERY_OPTIONS.map(o => (
-                    <Select.Option key={o.value} value={o.value}>
-                      {t(o.labelKey)}
-                    </Select.Option>
-                  ))}
-                </Select>
+                <EnumSelect label={t('settings.modelRoute.deliveryLabel')} size="field" value={draft.deliveryDialect}
+                  onChange={deliveryDialect => patch({ deliveryDialect })}
+                  options={DELIVERY_OPTIONS.map(option => ({ value: option.value, label: t(option.labelKey) }))} />
               </div>
             </div>
           </div>

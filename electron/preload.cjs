@@ -33,6 +33,15 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('clab', {
+  readWorkBuddyWebQuota() {
+    return ipcRenderer.invoke('clab:workbuddy-web-quota');
+  },
+  openWorkBuddyWebsite() {
+    return ipcRenderer.invoke('clab:open-workbuddy-website');
+  },
+  openConversationWindow(id, local = false) {
+    return ipcRenderer.invoke('clab:open-conversation-window', id, local);
+  },
   /**
    * 把 `<input type="file">` / 拖拽拿到的 `File` 还原成磁盘绝对路径（A35）。
    *
@@ -135,6 +144,19 @@ contextBridge.exposeInMainWorld('clab', {
   openPath(path) {
     if (typeof path !== 'string' || !path) return Promise.resolve('路径为空');
     return ipcRenderer.invoke('clab:open-path', path);
+  },
+
+  listExternalEditors() {
+    return ipcRenderer.invoke('clab:external-editors');
+  },
+  setDefaultExternalEditor(id) {
+    return ipcRenderer.invoke('clab:default-external-editor', id);
+  },
+  chooseCustomExternalEditor() {
+    return ipcRenderer.invoke('clab:custom-external-editor');
+  },
+  openInEditor(path, line, editor) {
+    return ipcRenderer.invoke('clab:open-in-editor', path, line, editor);
   },
 
   /**
@@ -299,9 +321,9 @@ contextBridge.exposeInMainWorld('clab', {
    * `terminalStart` 只接受绝对路径，且由主进程校验目录真的存在 ——
    * 前端传什么就信什么，等于把「能在哪执行命令」交给被约束方。
    */
-  terminalStart(cwd) {
+  terminalStart(cwd, reuseRunning = false) {
     if (typeof cwd !== 'string') return Promise.resolve({ ok: false, error: 'cwd 参数不合法' });
-    return ipcRenderer.invoke('clab:terminal-start', cwd);
+    return ipcRenderer.invoke('clab:terminal-start', cwd, reuseRunning === true);
   },
 
   /**
@@ -345,7 +367,7 @@ contextBridge.exposeInMainWorld('clab', {
     return () => ipcRenderer.removeListener('clab:terminal-state', handler);
   },
 
-  windowControl: {
+  windowControl: process.argv.includes('--clab-conversation-window') ? undefined : {
     /** @param {'minimize'|'maximize'|'close'} action */
     send(action) {
       if (action !== 'minimize' && action !== 'maximize' && action !== 'close') return;
@@ -399,6 +421,16 @@ contextBridge.exposeInMainWorld('clab', {
     const handler = (_e, sessionId) => { try { cb(sessionId); } catch { /* 回调自己炸不该拖垮桥 */ } };
     ipcRenderer.on('clab:permission-focus', handler);
     return () => ipcRenderer.removeListener('clab:permission-focus', handler);
+  },
+
+  notifyAttention() {
+    ipcRenderer.send('clab:attention-notify');
+  },
+
+  onAttentionFocus(callback) {
+    const handler = () => callback();
+    ipcRenderer.on('clab:attention-focus', handler);
+    return () => ipcRenderer.removeListener('clab:attention-focus', handler);
   },
 
   /**

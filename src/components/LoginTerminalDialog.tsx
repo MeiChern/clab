@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { Button } from 'tdesign-react';
@@ -13,7 +13,7 @@ import { api } from '../api';
  *
  * 「打开登录」= 把**厂商自己的登录命令**拉起在一个可见会话里（PTY 优先）。
  * 用户在里面完成登录（浏览器跳转 / 选 Provider / 贴 Key），进程退出后
- * **服务端自动跑 canary 复检**——名册自己更新，这个对话框只负责展示与输入。
+ * 服务端自动刷新本机连接状态，名册随之更新。
  *
  * ## 为什么输出是 <pre> 而不是 xterm
  *
@@ -25,6 +25,7 @@ import { api } from '../api';
 interface LoginTerminalDialogProps {
   agent: RegisteredAgent;
   onClose: () => void;
+  onStatusChanged?: () => void;
 }
 
 interface LoginState {
@@ -33,63 +34,120 @@ interface LoginState {
   pty: boolean;
   startedAt: string | null;
   exitCode: number | null;
+  rechecking?: boolean;
+  browserAuthUrl?: string;
+  connectionVerified?: boolean;
+  checkingExisting?: boolean;
+  browserFailure?: 'launchFailed' | 'networkFailed' | 'expired';
   output: string;
 }
 
-export function LoginTerminalDialog({ agent, onClose }: LoginTerminalDialogProps) {
+export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTerminalDialogProps) {
   const { t } = useTranslation();
+  const qoderBrowserAuth = agent.id === 'qoder';
+  const browserAuth = qoderBrowserAuth || Boolean(agent.login?.acpMethodId);
+  const title = qoderBrowserAuth ? t('login.qoder.title') : t('login.terminal.title', { name: agent.name });
   const [output, setOutput] = useState('');
   const [running, setRunning] = useState(true);
   const [pty, setPty] = useState(true);
   const [exitCode, setExitCode] = useState<number | null>(null);
+  const [rechecking, setRechecking] = useState(false);
+  const [browserAuthUrl, setBrowserAuthUrl] = useState<string>();
+  const [browserFailure, setBrowserFailure] = useState<LoginState['browserFailure']>();
+  const [checkingExisting, setCheckingExisting] = useState(qoderBrowserAuth);
+  const [browserOpenFailed, setBrowserOpenFailed] = useState(false);
+  const [connectionVerified, setConnectionVerified] = useState<boolean>();
+  const [retryCount, setRetryCount] = useState(0);
   const [error, setError] = useState('');
   const [input, setInput] = useState('');
   const preRef = useRef<HTMLPreElement>(null);
-  const closedRef = useRef(false);
+  const onStatusChangedRef = useRef(onStatusChanged);
+  onStatusChangedRef.current = onStatusChanged;
 
-  const stop = useCallback(() => {
-    void api.post('/api/agents/login-terminal/stop').catch(() => undefined);
-  }, []);
-
-  // 启动 + 轮询状态（输出/退出码）。退出后再多轮询几次，把「复检结论」收进来
+  // 在授权与复检都完成后刷新名册。复检可能慢于登录进程结束。
   useEffect(() => {
     let cancelled = false;
-    let afterExitPolls = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let startRequest: Promise<Response> | undefined;
+    let finished = false;
+    let openedUrl: string | undefined;
+    const attemptId = crypto.randomUUID();
     const tick = async () => {
       try {
         const r = await api.get('/api/agents/login-terminal/state');
         const s = (await r.json()) as LoginState;
         if (cancelled) return;
-        setOutput(s.output ?? '');
-        setPty(s.pty);
-        setRunning(s.running);
-        setExitCode(s.exitCode);
-        if (!s.running) {
-          afterExitPolls += 1;
-          if (afterExitPolls > 12) return; // 复检结论已收（约 7s），停止轮询
+        if (s.agentId === agent.id) {
+          setOutput(s.output ?? '');
+          setPty(s.pty);
+          setRunning(s.running);
+          setExitCode(s.exitCode);
+          setRechecking(Boolean(s.rechecking));
+          setConnectionVerified(s.connectionVerified);
+          setCheckingExisting(Boolean(s.checkingExisting));
+          setBrowserFailure(s.browserFailure);
+          const url = qoderBrowserAuth && s.running ? s.browserAuthUrl : undefined;
+          setBrowserAuthUrl(url);
+          if (url && url !== openedUrl) {
+            openedUrl = url;
+            const bridge = (window as Window & {
+              clab?: { externalOpen?: (target: string) => Promise<boolean> };
+            }).clab;
+            if (bridge?.externalOpen) {
+              void bridge.externalOpen(url).catch(() => false).then(opened => {
+                if (!cancelled) setBrowserOpenFailed(!opened);
+              });
+            }
+          }
+          if (!s.running && !s.rechecking) {
+            finished = true;
+            onStatusChangedRef.current?.();
+            return;
+          }
         }
       } catch {
         /* 下轮再取 */
       }
       if (!cancelled) timer = setTimeout(tick, 600);
     };
-    let timer = setTimeout(tick, 500);
-    void api.post('/api/agents/login-terminal/start', {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId: agent.id }),
-    })
-      .then(async r => {
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok && !cancelled) setError(String(d.error ?? '启动失败'));
-      })
-      .catch(() => undefined);
+    // StrictMode 会立即清理第一次 effect。等它结束再发起有副作用的登录请求。
+    timer = setTimeout(() => {
+      startRequest = api.post('/api/agents/login-terminal/start', {
+        body: JSON.stringify({ agentId: agent.id, attemptId }),
+        headers: { 'Content-Type': 'application/json' },
+      });
+      void startRequest
+        .then(async r => {
+          if (cancelled) return;
+          if (r.ok) {
+            void tick();
+            return;
+          }
+          const d = await r.json().catch(() => ({}));
+          if (!cancelled) {
+            setError(String(d.error ?? t('login.browser.startFailed')));
+            setRunning(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setError(t('login.browser.startFailed'));
+            setRunning(false);
+          }
+        });
+    }, 0);
     return () => {
       cancelled = true;
       clearTimeout(timer);
-      // 关对话框 = 明确停止登录（不做后台继续登录的隐式行为）
-      if (!closedRef.current) stop();
+      // 等启动请求处理完再取消，只取消这个弹窗发起的授权。
+      if (startRequest && !finished) {
+        void startRequest.then(r => r.ok ? api.post('/api/agents/login-terminal/stop', {
+          body: JSON.stringify({ agentId: agent.id, attemptId }),
+          headers: { 'Content-Type': 'application/json' },
+        }) : undefined).catch(() => undefined);
+      }
     };
-  }, [agent.id, stop]);
+  }, [agent.id, qoderBrowserAuth, retryCount, t]);
 
   // 输出自动滚底
   useEffect(() => {
@@ -107,21 +165,39 @@ export function LoginTerminalDialog({ agent, onClose }: LoginTerminalDialogProps
     setInput('');
   };
 
+  const closeLabel = t(browserAuth ? running ? 'login.browser.cancel' : 'agentDetail.close' : 'login.terminal.close');
+  const browserPhase = running
+    ? checkingExisting ? 'checkingExisting'
+      : qoderBrowserAuth && !browserAuthUrl ? 'preparing' : 'waiting'
+    : rechecking ? 'rechecking'
+      : exitCode !== 0 ? browserFailure ?? 'incomplete'
+        : connectionVerified !== true ? 'connectionFailed' : 'done';
+  const browserStatus = t(`login.${qoderBrowserAuth ? 'qoder' : 'browser'}.${browserPhase}` as MessageKey);
+  const retry = () => {
+    setError('');
+    setOutput('');
+    setBrowserAuthUrl(undefined);
+    setBrowserOpenFailed(false);
+    setBrowserFailure(undefined);
+    setCheckingExisting(qoderBrowserAuth);
+    setExitCode(null);
+    setRunning(true);
+    setConnectionVerified(undefined);
+    setRetryCount(count => count + 1);
+  };
+
   return createPortal(
     <div
       className="fixed inset-0 z-[60] flex items-center justify-center p-4 sm:p-6"
       style={{ backgroundColor: 'var(--tc-mask-soft)' }}
       onMouseDown={e => {
-        if (e.target === e.currentTarget) {
-          closedRef.current = true;
-          onClose();
-        }
+        if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={t('login.terminal.title', { name: agent.name })}
+        aria-label={title}
         data-login-terminal
         className="tc-dialog flex max-h-[min(640px,100%)] w-[min(640px,100%)] flex-col overflow-hidden rounded-2xl"
       >
@@ -131,72 +207,94 @@ export function LoginTerminalDialog({ agent, onClose }: LoginTerminalDialogProps
         >
           <div className="min-w-0">
             <h3 className="truncate text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-              {t('login.terminal.title', { name: agent.name })}
+              {title}
             </h3>
-            <p className="truncate text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {agent.login?.command} {agent.login?.note ?? ''}
-              {pty ? '' : ` · ${t('login.terminal.pipe')}`}
-            </p>
+            {!browserAuth && (
+              <p className="truncate text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
+                {agent.login?.command} {agent.login?.note ?? ''}
+                {pty ? '' : ` · ${t('login.terminal.pipe')}`}
+              </p>
+            )}
           </div>
           <Button
             variant="text"
             shape="circle"
             icon={<X />}
-            onClick={() => {
-              closedRef.current = true;
-              onClose();
-            }}
-            aria-label={t('login.terminal.close')}
+            onClick={onClose}
+            aria-label={closeLabel}
           />
         </div>
 
-        <pre
-          ref={preRef}
-          data-login-terminal-output
-          className="min-h-0 flex-1 overflow-y-auto px-5 py-3 font-mono text-caption whitespace-pre-wrap"
-          style={{ color: 'var(--td-text-color-secondary)' }}
-        >
-          {output || t('login.terminal.starting')}
-        </pre>
-
-        {error && (
-          <p className="px-5 pb-2 text-caption" style={{ color: 'var(--tc-status-danger)' }} data-login-terminal-error>
-            {error}
-          </p>
-        )}
-        {!running && exitCode !== null && (
-          <p className="px-5 pb-2 text-caption" style={{ color: 'var(--tc-status-success)' }} data-login-terminal-exited>
-            {t('login.terminal.exited', { code: String(exitCode) })}
-          </p>
+        {browserAuth ? (
+          <div className="px-5 py-5 text-body" role="status" data-login-browser-status>
+            {error || (browserAuthUrl && browserOpenFailed ? t('login.qoder.browserOpenFailed') : browserStatus)}
+            {browserAuthUrl && (
+              <a
+                href={browserAuthUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-3 block w-fit underline underline-offset-2"
+              >
+                {t('login.qoder.openPage')}
+              </a>
+            )}
+            {!qoderBrowserAuth && !running && output && (
+              <p className="mt-2 whitespace-pre-wrap text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
+                {output.trim()}
+              </p>
+            )}
+          </div>
+        ) : (
+          <>
+            <pre
+              ref={preRef}
+              data-login-terminal-output
+              className="min-h-0 flex-1 overflow-y-auto px-5 py-3 font-mono text-caption whitespace-pre-wrap"
+              style={{ color: 'var(--td-text-color-secondary)' }}
+            >
+              {output || t('login.terminal.starting')}
+            </pre>
+            {error && (
+              <p className="px-5 pb-2 text-caption" style={{ color: 'var(--tc-status-danger)' }} data-login-terminal-error>
+                {error}
+              </p>
+            )}
+            {!running && exitCode !== null && (
+              <p className="px-5 pb-2 text-caption" style={{ color: 'var(--tc-status-success)' }} data-login-terminal-exited>
+                {t('login.terminal.exited', { code: String(exitCode) })}
+              </p>
+            )}
+          </>
         )}
 
         <div
-          className="flex h-[60px] shrink-0 items-center gap-2 px-5"
+          className={`flex h-[60px] shrink-0 items-center gap-2 px-5${browserAuth ? ' justify-end' : ''}`}
           style={{ borderTop: '1px solid var(--tc-divider)' }}
         >
-          <input
-            value={input}
-            onChange={e => setInput(e.target.value)}
-            onKeyDown={e => {
-              if (e.key === 'Enter') send();
-            }}
-            placeholder={t('login.terminal.input')}
-            data-login-terminal-input
-            disabled={!running}
-            className="h-9 min-w-0 flex-1 rounded-lg px-3 font-mono text-body outline-none"
-            style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}
-          />
-          <Button variant="outline" onClick={send} disabled={!running} data-login-terminal-send>
-            {t('login.terminal.send')}
-          </Button>
-          <Button
-            variant="outline"
-            onClick={() => {
-              closedRef.current = true;
-              onClose();
-            }}
-          >
-            {t('login.terminal.close')}
+          {!browserAuth && (
+            <>
+              <input
+                value={input}
+                onChange={e => setInput(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') send();
+                }}
+                placeholder={t('login.terminal.input')}
+                data-login-terminal-input
+                disabled={!running}
+                className="h-9 min-w-0 flex-1 rounded-lg px-3 font-mono text-body outline-none"
+                style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}
+              />
+              <Button variant="outline" onClick={send} disabled={!running} data-login-terminal-send>
+                {t('login.terminal.send')}
+              </Button>
+            </>
+          )}
+          {browserAuth && !running && !rechecking && connectionVerified !== true && (
+            <Button variant="base" onClick={retry}>{t('login.browser.retry')}</Button>
+          )}
+          <Button variant="outline" onClick={onClose}>
+            {closeLabel}
           </Button>
         </div>
       </div>

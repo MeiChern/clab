@@ -23,6 +23,7 @@ import type { AddressInfo } from 'node:net';
 import fs from 'node:fs';
 import { AGENT_DEFS, findDef, type AgentDefinition } from '../server/agents/definitions.js';
 import { createProvider } from '../server/agents/adapters/index.js';
+import { clearCredential, saveCredential } from '../server/agent-credentials.js';
 import { HttpAdapter } from '../server/agents/adapters/http.js';
 import { CliAdapter } from '../server/agents/adapters/cli.js';
 import { canEnforce } from '../server/agents/permissions.js';
@@ -105,8 +106,11 @@ async function collect(
   );
   ok(
     !!qoder?.authFiles?.some(f => /\.qoder\/\.auth/.test(f)),
-    'qoder 的登录态在 ~/.qoder/.auth 下（probe 据此判已登录）'
+    'Qoder 能识别 ~/.qoder/.auth 下已有的 CLI 登录凭据'
   );
+  eq(qoder?.login?.command, 'qodercli', 'Qoder 通过 CLI 发起授权');
+  eq(qoder?.login?.args, ['login'], '用 Qoder 官方子命令授权');
+  ok(!!qoder?.authEnvs?.includes('QODER_PERSONAL_ACCESS_TOKEN'), '复用 Qoder CLI 的官方 PAT 环境变量');
 
   const args = qoder?.cli?.buildArgs('PROMPT', {
     sessionId: 's', prompt: 'PROMPT', cwd: 'C:/tmp', permissionMode: 'plan',
@@ -286,9 +290,10 @@ async function collect(
   const provider = createProvider(def);
   ok(provider instanceof CliAdapter, 'cursor 应创建出 CliAdapter');
   const st = await provider.probe();
+  const installed = findExecutable(def.cli!.bin, (def.extraPaths ?? []).map(expandPath));
   ok(
-    st.availability !== 'unsupported' && st.availability !== 'not-installed',
-    'cursor 探测结果不应是"垫片解析失败/未安装"（那说明 L0 白做）',
+    installed ? st.availability !== 'unsupported' && st.availability !== 'not-installed' : st.availability === 'not-installed',
+    'Cursor 接入结果与本机 CLI 安装状态相符',
     `availability=${st.availability} message=${st.message}`
   );
 }
@@ -369,7 +374,8 @@ async function collect(
     gemini: ['豆', '包', '在此'],
   };
 
-  const server = http.createServer((req, res) => {
+  let presetRequest: { headers: http.IncomingHttpHeaders; body: Record<string, unknown> } | undefined;
+  const server = http.createServer(async (req, res) => {
     const url = req.url ?? '';
     if (url.startsWith('/err500')) {
       res.writeHead(500, { 'content-type': 'application/json' });
@@ -386,6 +392,11 @@ async function collect(
       res.write('data: {"error":{"message":"模型不存在","type":"invalid_request_error"}}\n\n');
       res.end();
       return;
+    }
+    if (url.endsWith('/preset')) {
+      let body = '';
+      for await (const chunk of req) body += String(chunk);
+      presetRequest = { headers: req.headers, body: JSON.parse(body) };
     }
     const dialect = url.slice(1).split('/')[0] as keyof typeof samples;
     res.writeHead(200, {
@@ -440,6 +451,39 @@ async function collect(
         events.filter(e => e.type === 'error').length === 0,
         `${dialect} 正常流不应有 error 事件`
       );
+    }
+
+    for (const [agentId, authHeader] of [['openai-api', 'authorization'], ['anthropic-api', 'x-api-key']] as const) {
+      const preset = findDef(agentId)!;
+      const keyEnv = preset.credential!.keyEnv[0];
+      const originalEnv = process.env[keyEnv];
+      const key = 'fixture-saved-provider-key';
+      try {
+        process.env[keyEnv] = 'fixture-environment-key';
+        saveCredential(agentId, { key });
+        eq(process.env[keyEnv], 'fixture-environment-key', `${agentId} 已保存 Key 不会注入子进程环境`);
+        const local: AgentDefinition = {
+          ...preset,
+          http: { ...preset.http!, url: `http://127.0.0.1:${port}/${preset.http!.dialect}/preset`, host: `127.0.0.1:${port}` },
+        };
+        const adapter = createProvider(local);
+        eq((await adapter.probe()).availability, 'ready', `${agentId} 探测能读保存的凭据`);
+        const events = await collect(adapter.send({
+          sessionId: 'provider-contact', prompt: '下一轮',
+          history: [{ role: 'user', content: '上一轮' }, { role: 'assistant', content: '历史回复' }],
+        }));
+        eq(presetRequest?.headers[authHeader], authHeader === 'authorization' ? `Bearer ${key}` : key,
+          `${agentId} 实际调用使用所选凭据和协议头`);
+        eq(presetRequest?.body.model, preset.defaultModel, `${agentId} 默认模型进入真实请求`);
+        ok(JSON.stringify(presetRequest?.body.messages).includes('历史回复'), `${agentId} 实际请求带上历史对话`);
+        ok(events.some(event => event.type === 'text') && events.every(event => event.type !== 'error'),
+          `${agentId} 流式返回文本`);
+      } finally {
+        clearCredential(agentId);
+        eq(process.env[keyEnv], 'fixture-environment-key', `${agentId} 清除应用凭据会保留用户环境变量`);
+        if (originalEnv === undefined) delete process.env[keyEnv];
+        else process.env[keyEnv] = originalEnv;
+      }
     }
 
     // SSE 内嵌 error 行 → error 事件

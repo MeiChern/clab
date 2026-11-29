@@ -1,21 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComingSoonAgent, RegisteredAgent } from '../types';
-import {
-  createSingleProbeRunner,
-  probeFeedbackFromResult,
-  type AgentProbeFeedback,
-} from '../agentProbe';
+import { createSingleProbeRunner } from '../agentProbe';
 import { api } from '../api';
 
 /**
  * Agent 注册表 hook。
  *
  * 数据来自后端 /api/agents。后端在进程内缓存探测结果（TTL 5 分钟），
- * 所以这里可以放心地在挂载时直接拉一次；只有用户点「重新探测」时才
- * 走 POST /api/agents/probe 强制刷新。
- *
- * A177：单个 Agent 的「重新探测」走 `probeOne()`（POST /api/agents/:id/probe），
- * 不再顺带全量。全量按钮仍然保留在通讯录顶部，语义没有变。
+ * 挂载时读取缓存，通讯录的「刷新列表」可强制刷新。安装 Agent 后只刷新对应条目。
  */
 export function useAgentRegistry() {
   const [agents, setAgents] = useState<RegisteredAgent[]>([]);
@@ -29,10 +21,6 @@ export function useAgentRegistry() {
   const [loading, setLoading] = useState(false);
   const [probing, setProbing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** 正在探测中的 agentId 集合：按钮据此进入 loading 并禁用 */
-  const [probingIds, setProbingIds] = useState<Set<string>>(new Set());
-  /** 每个 Agent 最近一次单探测的反馈（时间戳 / 耗时 / 失败原因） */
-  const [probeFeedback, setProbeFeedback] = useState<Record<string, AgentProbeFeedback>>({});
   /**
    * A210「即将接入」占位清单。**与 agents 完全隔离的独立 state**：
    * 它不参与 grouped / readyCount / getAgent / 轮询判定，因此不可能被
@@ -41,23 +29,36 @@ export function useAgentRegistry() {
   const [comingSoon, setComingSoon] = useState<ComingSoonAgent[]>([]);
   /** 避免 StrictMode 下重复请求 */
   const fetchedRef = useRef(false);
+  const rosterVersion = useRef(0);
 
   const load = useCallback(async () => {
+    const version = ++rosterVersion.current;
     setLoading(true);
     setError(null);
     try {
       const res = await api.get('/api/agents');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (version !== rosterVersion.current) return;
       setAgents(Array.isArray(data.agents) ? data.agents : []);
       setHiddenAgents(Array.isArray(data.hiddenAgents) ? data.hiddenAgents : []);
       setComingSoon(Array.isArray(data.comingSoon) ? data.comingSoon : []);
     } catch (err) {
-      setError((err as Error).message || '获取 Agent 列表失败');
+      if (version === rosterVersion.current) setError((err as Error).message || '获取 Agent 列表失败');
     } finally {
-      setLoading(false);
+      if (version === rosterVersion.current) setLoading(false);
     }
   }, []);
+
+  const rememberAgent = useCallback((agent: RegisteredAgent) => {
+    ++rosterVersion.current;
+    const hidden = hiddenAgents.some(entry => entry.id === agent.id);
+    const update = hidden ? setHiddenAgents : setAgents;
+    update(previous => previous.some(entry => entry.id === agent.id)
+      ? previous.map(entry => entry.id === agent.id ? { ...entry, ...agent } : entry)
+      : [...previous, agent]);
+    setLoading(false);
+  }, [hiddenAgents]);
 
   /**
    * 单 Agent 探测协调器。
@@ -68,34 +69,10 @@ export function useAgentRegistry() {
   const singleProbeRunner = useMemo(
     () =>
       createSingleProbeRunner({
-        onStart: agentId => {
-          setProbingIds(prev => {
-            const next = new Set(prev);
-            next.add(agentId);
-            return next;
-          });
-          setProbeFeedback(prev => ({ ...prev, [agentId]: { state: 'probing' } }));
-        },
         onSuccess: (agentId, data) => {
           setAgents(prev =>
-            prev.map(agent => (agent.id === agentId ? { ...agent, status: data.status } : agent))
+            prev.map(agent => (agent.id === agentId ? { ...agent, ...(data.health ?? { status: data.status }) } : agent))
           );
-          setProbeFeedback(prev => ({ ...prev, [agentId]: probeFeedbackFromResult(data) }));
-          setProbingIds(prev => {
-            if (!prev.has(agentId)) return prev;
-            const next = new Set(prev);
-            next.delete(agentId);
-            return next;
-          });
-        },
-        onFailure: (agentId, feedback) => {
-          setProbeFeedback(prev => ({ ...prev, [agentId]: feedback }));
-          setProbingIds(prev => {
-            if (!prev.has(agentId)) return prev;
-            const next = new Set(prev);
-            next.delete(agentId);
-            return next;
-          });
         },
       }),
     []
@@ -118,7 +95,6 @@ export function useAgentRegistry() {
       setAgents(Array.isArray(data.agents) ? data.agents : []);
       setHiddenAgents(Array.isArray(data.hiddenAgents) ? data.hiddenAgents : []);
       setComingSoon(Array.isArray(data.comingSoon) ? data.comingSoon : []);
-      setProbeFeedback({});
     } catch (err) {
       setError((err as Error).message || '探测失败');
     } finally {
@@ -154,22 +130,6 @@ export function useAgentRegistry() {
     }, 3000);
     return () => clearTimeout(timer);
   }, [agents, load]);
-
-  /**
-   * P1：手动「真实检测」。force = 服务端不受 TTL 频控。
-   * 立刻拉一次把 checking 状态带回来，后续由上面的 checking-aware 轮询收回结果。
-   */
-  const canaryAll = useCallback(async () => {
-    try {
-      await api.post('/api/agents/canary', {
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-    } catch {
-      /* 结果轮询会兜底 */
-    }
-    void load();
-  }, [load]);
 
   /**
    * 把内置 Agent 移出 / 放回列表。
@@ -269,13 +229,11 @@ export function useAgentRegistry() {
     error,
     load,
     probe,
-    canaryAll,
     probeOne,
     hideAgent,
     showAgent,
-    probingIds,
-    probeFeedback,
     getAgent,
+    rememberAgent,
   };
 }
 

@@ -10,7 +10,7 @@
  *   [1] 纯函数：statusSummary/statusDetail 优先；无新字段时按旧的 message 拆句，
  *       长解释不会渗进主行。
  *   [2] 真实检测通过（lastCanary.state === 'ok'）=> 探测期的未校验 / 文件时间一律收起。
- *   [3] 未做真实检测 => 状态词为「未验证」且次级提示为「仅供参考」，不冒充在线。
+ *   [3] 本机就绪可以直接发消息，后台测试消息的超时不覆盖可用状态。
  *   [4] 各适配器都填了新字段：sdk / acp / http / registry（探测超时）/ claude / codex。
  *       —— 新 Agent 只要走这套契约，详情页就不会再各拼各的。
  *   [5] 详情页：状态行读 token 层、接入方式下面不再挂 installHint 灰色散文、
@@ -27,6 +27,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agentStatusCopy } from '../src/agentStatusCopy';
+import { agentEntryAction } from '../src/types';
+import { toAgentInfo } from '../server/agents/types';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PROBE = process.argv.includes('--probe')
@@ -69,7 +71,7 @@ section('[1] 结论与说明必须分层');
     statusSummary: '检测到本地登录态：catex',
     statusDetail: '未校验；keyblob 文件时间 2026-11-09 10:38（仅供参考）',
   });
-  ok(c.primary === '未验证 · 检测到本地登录态：catex', '主行 = 状态词 + 结论', c.primary);
+  ok(c.primary === '在线 · 检测到本地登录态：catex', '主行 = 状态词 + 结论', c.primary);
   ok(!/keyblob/.test(c.primary), '主行不许出现 keyblob 这类文件时间');
   ok(!!c.detail && /未校验/.test(c.detail), '文件时间/未校验降级到次级提示', c.detail ?? '(无)');
   ok(!!c.detail && /keyblob 文件时间/.test(c.detail), '文件时间只出现在次级提示里');
@@ -115,8 +117,7 @@ section('[2] 真实检测通过后不显示陈旧提示');
   ok(timeout.detail === '已等待 60 秒仍未返回', '等待秒数降到次级提示', timeout.detail ?? '(无)');
 }
 
-// ============= [3] 未做真实检测 => 未验证 + 最小提示 =============
-section('[3] 未做真实检测时不许冒充在线');
+section('[3] 本机已连接可以直接发消息');
 {
   const c = copyOf({
     availability: 'ready',
@@ -125,8 +126,35 @@ section('[3] 未做真实检测时不许冒充在线');
     statusSummary: '检测到本地登录态',
     statusDetail: '未校验',
   });
-  ok(/^未验证/.test(c.primary), '状态词降为「未验证」', c.primary);
-  ok(!!c.detail && /仅供参考/.test(c.detail), '次级提示说明「仅供参考」', c.detail ?? '(无)');
+  ok(/^在线/.test(c.primary), '本机就绪无需测试消息', c.primary);
+  ok(!/真实检测/.test(c.detail ?? ''), '无须用户另外完成测试');
+
+  const descriptor = { id: 'antigravity', name: 'Antigravity CLI', kind: 'acp', capabilities: ['chat'] } as const;
+  const probedAt = '2026-11-29T01:00:00.000Z';
+  const checkedAt = '2026-11-29T01:01:00.000Z';
+  const connected = toAgentInfo({ ...descriptor, capabilities: ['chat'] }, {
+    installed: true, availability: 'ready', probedAt,
+    lastCanary: { state: 'failed', at: checkedAt, diagnostic: { source: 'canary', class: 'unknown', at: checkedAt } },
+  });
+  ok(connected.status.availability === 'ready' && agentEntryAction(connected) === 'chat', '测试消息超时保留可用的 CLI 和发消息入口');
+  ok(agentEntryAction({ ...connected, diagnostic: undefined, status: { ...connected.status, availability: 'unknown', probeState: 'timeout' } }) === 'chat',
+    '已安装但连接未确认仍能发消息');
+  ok(agentEntryAction({ ...connected, diagnostic: undefined, status: { ...connected.status, availability: 'needs-auth' } }) === 'login',
+    '明确需要登录时引导用户登录');
+  ok(agentEntryAction({ ...connected, diagnostic: { class: 'network', at: checkedAt, source: 'runtime' },
+    status: { ...connected.status, availability: 'unreachable' } }) === 'chat',
+    'Antigravity 网络恢复后可直接从资料页重新发消息');
+
+  const openCode = { ...connected, id: 'opencode', kind: 'cli' as const, diagnostic: undefined,
+    status: { installed: false, availability: 'not-installed' as const, probedAt,
+      desktopInstallations: [{ name: 'OpenCode 桌面版', path: 'OpenCode.exe' }] } };
+  ok(agentStatusCopy(openCode).primary === '桌面已装，缺 CLI' && agentEntryAction(openCode) === 'install',
+    '桌面端存在时提示缺 CLI，而不是要求重装桌面端');
+  const claude = { ...connected, id: 'claude', kind: 'sdk' as const, diagnostic: undefined,
+    status: { installed: false, availability: 'not-installed' as const, probedAt,
+      sdkMissing: true as const, version: '2.1.284' } };
+  ok(agentStatusCopy(claude).primary === 'CLI 已装，缺 SDK' && agentEntryAction(claude) === 'install',
+    '显示本机 CLI，并引导安装缺失的 SDK');
 }
 
 // ============= [4] 各适配器都填 token 字段 =============
@@ -161,15 +189,14 @@ section('[5] 详情页按 token 层渲染');
   );
   ok(/agentStatusCopy\(agent\)/.test(src), '状态行走 agentStatusCopy 单出口');
   ok(/data-agent-status-detail/.test(src), '次级提示带稳定锚点（闸门可定位）');
+  ok(/data-agent-environment/.test(src), 'Antigravity 资料页显示环境状态');
   ok(
     !/agent\.installHint && !showInstallCard/.test(src),
     '接入方式下面不再挂 installHint 灰色散文'
   );
-  ok(/data-agent-unverified/.test(src), '未验证状态带锚点（D1-1 判据可复用）');
-
-  // 主行必须还是 statusCopy.primary，且状态词由 token 层保证在第一位。
-  const statusRow = src.slice(src.indexOf('label="状态"'), src.indexOf('label="状态"') + 900);
-  ok(/statusCopy\.primary/.test(statusRow), '状态主行取 primary');
+  const panel = readFileSync(path.join(ROOT, 'src/components/AgentDetailPanel.tsx'), 'utf8');
+  ok(!/data-agent-reprobe|data-agent-canary-run/.test(`${src}\n${panel}`), '资料页去掉两个手动检测按钮');
+  ok(/data-start-chat/.test(panel) && /entry === 'login' && agent.login/.test(panel), '资料页显示发消息或登录入口');
 }
 
 console.log(

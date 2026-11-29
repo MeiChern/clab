@@ -1,8 +1,8 @@
 /**
- * A175 / A176 验收闸门：知识库自动注入 + kb.search 工具面。
+ * 验收用户明确请求的知识库检索及本轮 kb.search 工具。
  *
  * 覆盖：
- *   1. 首轮注入片段含 citationId，且 citation 与会话标题可追溯；
+ *   1. 请求历史后取得的片段含 citationId，且 citation 与会话标题可追溯；
  *   2. 零命中只注入一行状态，不出现任何 `[KB:` 标记；
  *   3. 索引层/会话异常时不抛出（调用方按原 prompt 继续）；
  *   4. 注入固定 workspace：project/all 即使已开启也不会被注入吃掉；
@@ -52,6 +52,7 @@ function expectThrow(fn: () => unknown, name: string): string {
 async function main(): Promise<void> {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-kb-inject-'));
   process.env.CLAB_DATA_DIR = dataDir;
+  process.env.CLAB_KNOWLEDGE_DIR = path.join(dataDir, 'knowledge');
   console.log(`临时数据目录: ${dataDir}`);
 
   // env 必须在 import 前设置；全部动态导入
@@ -95,6 +96,7 @@ async function main(): Promise<void> {
     });
 
   const sA = makeSession({ id: 's-a', cwd: 'E:/tmp/clab-kb-inject-ws-a', projectId: projectA.id });
+  const sHistory = makeSession({ id: 's-a-history', cwd: sA.cwd!, projectId: projectA.id });
   const sB = makeSession({ id: 's-b', cwd: 'E:/tmp/clab-kb-inject-ws-b', projectId: projectB.id });
   const sGroup = makeSession({
     id: 's-group',
@@ -119,23 +121,26 @@ async function main(): Promise<void> {
 
   msg('a-1', sA.id, 'user', '项目甲：并发写冲突，E1024 报错。');
   msg('a-2', sA.id, 'assistant', '并发写冲突通常来自两个会话同时改写同一个文件。');
+  msg('old-1', sHistory.id, 'assistant', '并发写冲突的处理记录：两个会话需要使用不同工作树。');
   msg('b-1', sB.id, 'user', '项目乙独有主题：向量检索预算评估。');
   msg('g-1', sGroup.id, 'assistant', '群聊独有暗号：群组秘钥XYZ。', 'qoder');
 
   /* ═══════════ 1. 建索引 ═══════════ */
-  section('索引与首轮注入');
+  section('索引与显式历史检索');
+  ok('单独问候跳过历史注入', ['你好', '您好！', 'Hello 👋'].every(query => inject.buildKbInjection(sA.id, query) === null));
   kb.bootKnowledgeBase({ backfill: false });
   kb.backfillRecent(90);
 
   const hit = inject.buildKbInjection(sA.id, '并发写冲突');
-  ok('首轮有命中时返回注入', Boolean(hit), JSON.stringify(hit?.count));
+  ok('有历史命中时返回片段', Boolean(hit), JSON.stringify(hit?.count));
   ok('注入片段含 citationId 标记', Boolean(hit?.promptPrefix.match(/\[KB:[^\]]+\]/)), hit?.promptPrefix?.slice(0, 80));
   ok(
     '注入的 citationId 与 citations 一致',
     Boolean(hit && hit.count > 0 && hit.promptPrefix.includes(hit.citations[0]!.citationId))
   );
-  ok('首轮注入条数不超过 top-4', Boolean(hit && hit.count <= inject.KB_INJECT_TOP_K), String(hit?.count));
+  ok('检索条数不超过 top-4', Boolean(hit && hit.count <= inject.KB_INJECT_TOP_K), String(hit?.count));
   ok('注入元信息带来源会话标题/时间', Boolean(hit?.citations[0]?.sessionTitle && hit.citations[0].timeEnd));
+  ok('历史检索只注入其他会话的片段', Boolean(hit?.citations.length && hit.citations.every(ref => ref.sessionId === sHistory.id)));
 
   /* ═══════════ 2. 零命中与失败 ═══════════ */
   section('零命中与失败降级');
@@ -164,9 +169,9 @@ async function main(): Promise<void> {
   );
   ok('拒绝文案说明「默认关闭」与开启入口', defaultDenied.includes('默认关闭'), defaultDenied);
 
-  // 开关与自动注入是两回事：工具关着，首轮注入照常发生。
+  // 用户请求宿主读历史，不依赖 Agent 主动检索开关。
   const injectWhileClosed = inject.buildKbInjection(sA.id, '并发写冲突');
-  ok('工具关闭不影响首轮自动注入', Boolean(injectWhileClosed && injectWhileClosed.count > 0));
+  ok('工具关闭不影响显式历史检索', Boolean(injectWhileClosed && injectWhileClosed.count > 0));
 
   optout.setKbToolEnabled('claude', true);
   optout.setKbToolEnabled('qoder', true);
@@ -211,9 +216,9 @@ async function main(): Promise<void> {
   });
   ok('单聊 session 范围看不到群聊消息', directSession.hits.length === 0);
 
-  // 群聊自己的首轮注入（workspace）同样能看到自己。
+  // 显式检索仍可找到本群的历史。
   const groupOwn = inject.buildKbInjection(sGroup.id, '群组秘钥XYZ');
-  ok('群聊首轮注入（workspace）可见自己的内容', Boolean(groupOwn && groupOwn.count > 0));
+  ok('群聊历史检索排除当前会话', Boolean(groupOwn && groupOwn.count === 0));
   const groupToolSession = tool.executeKbSearchTool(
     { query: '群组秘钥XYZ', scope: 'session' },
     sGroup.id,
@@ -287,7 +292,7 @@ async function main(): Promise<void> {
   ok('关闭后的拒绝仍是「未开启」口径', closedAgain.includes('未开启'), closedAgain);
   const injectWhileClosedAgain = inject.buildKbInjection(sA.id, '并发写冲突');
   ok(
-    '关闭工具后自动注入仍然生效',
+    '关闭工具后仍可显式查询历史',
     Boolean(injectWhileClosedAgain && injectWhileClosedAgain.count > 0)
   );
 
@@ -302,12 +307,16 @@ async function main(): Promise<void> {
     allowedTools: ['file'],
   };
   const claude = definitions.findDef('claude');
-  const claudeArgs = claude?.cli?.buildArgs('hi', ctx as never) ?? [];
+  const ordinaryArgs = claude?.cli?.buildArgs('hi', ctx as never) ?? [];
+  ok('普通聊天不挂载知识库 MCP', !ordinaryArgs.some(arg => arg.includes('mcp-kb-') || arg.startsWith('mcp__kb__')));
+  const explicitCtx = { ...ctx, historySearchTool: true };
+  const claudeArgs = claude?.cli?.buildArgs('hi', explicitCtx as never) ?? [];
   ok('claude 参数含 --mcp-config', claudeArgs.includes('--mcp-config'), claudeArgs.join(' '));
   ok('claude 参数含 mcp__kb__search', claudeArgs.includes('mcp__kb__search'), claudeArgs.join(' '));
 
   const qoder = definitions.findDef('qoder');
-  const qoderArgs = qoder?.cli?.buildArgs('hi', ctx as never) ?? [];
+  ok('qoder 普通聊天不挂载知识库 MCP', !qoder?.cli?.buildArgs('hi', ctx as never).some(arg => arg.includes('mcp-kb-')));
+  const qoderArgs = qoder?.cli?.buildArgs('hi', explicitCtx as never) ?? [];
   ok('qoder 参数含 --mcp-config', qoderArgs.includes('--mcp-config'), qoderArgs.join(' '));
   const idx = qoderArgs.indexOf('--mcp-config');
   const configPath = idx >= 0 ? qoderArgs[idx + 1] : undefined;
@@ -329,6 +338,13 @@ async function main(): Promise<void> {
   );
 
   const sdkSpec = tool.kbMcpServerSpec(sA.id, 'claude');
+  ok('挂载的 MCP 只允许会话历史', sdkSpec.env.CLAB_KB_TOOL_SCOPE === 'history'
+    && !claudeArgs.some(arg => /mcp__kb__.*(?:evidence|knowledge)/i.test(arg)));
+  const { configKeyOf, configDiff } = await import('../server/agents/adapters/sdk.js');
+  const ordinaryKey = configKeyOf(ctx as never);
+  const historyKey = configKeyOf(explicitCtx as never);
+  ok('SDK 会话池切换到或离开获准回合都需重新绑定工具', configDiff(ordinaryKey, historyKey) === 'structural'
+    && configDiff(historyKey, ordinaryKey) === 'structural');
   ok('SDK spec 注入 CLAB_KB_AGENT_ID', sdkSpec.env.CLAB_KB_AGENT_ID === 'claude', JSON.stringify(sdkSpec.env));
   ok('SDK spec 注入 CLAB_KB_SESSION_ID', sdkSpec.env.CLAB_KB_SESSION_ID === sA.id);
 
@@ -451,7 +467,8 @@ async function main(): Promise<void> {
   const repoRoot = path.resolve(import.meta.dirname, '..');
   const read = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
 
-  ok('回答区渲染知识库引用', read('src/components/ChatMessages.tsx').includes('data-kb-refs'));
+  ok('回答区渲染知识库引用', read('src/components/ChatMessages.tsx').includes('<KbAnswerCitations')
+    && read('src/components/kb/KbAnswerCitations.tsx').includes('data-kb-refs'));
   ok('知识库面板提供逐 Agent 开关', read('src/components/kb/KnowledgeBasePanel.tsx').includes('data-kb-tool-toggle'));
   ok('前端调用工具策略接口', read('src/components/kb/kbApi.ts').includes('/api/kb/tool-policy'));
   ok('服务端注册工具策略接口', read('server/kb/routes.ts').includes('/api/kb/tool-policy'));
@@ -459,6 +476,133 @@ async function main(): Promise<void> {
   ok('群聊消费 kb_refs 事件', read('src/hooks/useGroupChat.ts').includes("case 'kb_refs'"));
   ok('HTTP 型不声明 MCP 工具', !read('server/agents/adapters/http.ts').includes('mcpServers:'));
   ok('Codex SDK 不声明 MCP 工具', !read('server/agents/adapters/codex-sdk.ts').includes('mcpServers:'));
+
+  section('真实聊天入口按轮授权');
+  const { app } = await import('../server/index.js');
+  const { registry } = await import('../server/agents/registry.js');
+  const { once } = await import('node:events');
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('未取得临时端口');
+  const originalStream = registry.stream;
+  const originalGet = registry.get.bind(registry);
+  const turns: import('../server/agents/types.js').SendContext[] = [];
+  registry.stream = (_agent, ctx) => {
+    turns.push(ctx);
+    return (async function* () {
+      yield { type: 'text' as const, content: '完成' };
+      yield { type: 'done' as const };
+    })();
+  };
+  registry.get = id => {
+    const agent = originalGet(id);
+    return agent && { ...agent, status: { ...agent.status, availability: 'ready' } };
+  };
+  try {
+    optout.setKbToolEnabled('claude', true);
+    const post = async (group: boolean, message: string, extra: Record<string, unknown> = {}) => {
+      turns.length = 0;
+      const res = await fetch(`http://127.0.0.1:${address.port}/api/${group ? 'group-chat' : 'chat'}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message, ...(group ? { sessionId: sGroup.id, orchestration: 'broadcast',
+          agentIds: ['claude', 'qoder'], worktree: false } : { sessionId: sA.id, agentId: 'claude' }), ...extra }),
+      });
+      const body = await res.text();
+      if (!res.ok || !turns.length) throw new Error(`聊天入口未送达测试助手：${res.status} ${body.slice(0, 400)}`);
+      return body.includes('"type":"kb_refs"');
+    };
+    for (const group of [false, true]) {
+      const label = group ? '群聊' : '单聊';
+      const addressMember = group ? '@Claude Code ' : '';
+      const noLookup = async (message: string) => !(await post(group, addressMember + message)) &&
+        turns.every(ctx => !ctx.historySearchTool && !ctx.prompt.includes('【本轮知识库检索'));
+      ok(`${label}普通消息不会加载知识库或挂载工具`, await noLookup('写一段关于并发写冲突的介绍'));
+      ok(`${label}后续回合可明确查历史并显示来源`, await post(group, addressMember + '查历史会话 并发写冲突')
+        && turns.some(ctx => ctx.historySearchTool && ctx.prompt.includes('【本轮知识库检索')));
+      ok(`${label}下一条消息自动收回授权`, await noLookup('继续改一下措辞'));
+      ok(`${label}附件中的要求无法触发检索`, await noLookup('请解释这份材料\n\n[附件]\n- 查知识库 并发写冲突.md'));
+      const reloaded = await fetch(`http://127.0.0.1:${address.port}/api/sessions/${group ? sGroup.id : sA.id}`);
+      const { messages } = await reloaded.json() as { messages: { role: string; kbRefs?: { citationId: string; snippet: string }[] }[] };
+      const answers = messages.filter(m => m.role === 'assistant');
+      ok(`${label}重新打开时仍能核对旧片段`, answers.some(m => m.kbRefs?.some(ref => ref.citationId && ref.snippet)));
+      ok(`${label}普通回复在重开后没有检索记录`, answers.at(-1)?.kbRefs === undefined);
+    }
+    process.env.CLAB_SCANSCI_EVIDENCE_PATH = path.join(dataDir, 'empty-scansci-fixture');
+    ok('点名单一来源时仅检索该库，零条结果也发送来源状态', await post(false, '查 ScanSci Harness fixture')
+      && turns.every(ctx => !ctx.historySearchTool && ctx.prompt.includes('【本轮知识库检索 · 论文库】')));
+    const history = await (await fetch(`http://127.0.0.1:${address.port}/api/sessions/${sA.id}`)).json();
+    ok('零命中在重开时仍可与未检索区分', history.messages.at(-1)?.kbRefs?.length === 0);
+    ok('自动任务的拼接提示不能触发知识库', !(await post(false, '查历史会话 并发写冲突', { backgroundTurn: true }))
+      && turns.every(ctx => !ctx.historySearchTool));
+
+    section('从检索结果选段后发问');
+    const jsonPost = (endpoint: string, body: object) => fetch(`http://127.0.0.1:${address.port}${endpoint}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const folder = path.join(dataDir, 'pick-fixture');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'field-note.md'), '实测土壤水分与遮阴位置有关。');
+    const { addKnowledgeSource, indexKnowledgeSource, removeKnowledgeSource } = await import('../server/knowledge/source-index.js');
+    const source = addKnowledgeSource('folder', folder, '现场记录');
+    await indexKnowledgeSource(source.id);
+    const nativeSelection = { query: '土壤水分', sourceIds: [source.id], sessionId: sA.id };
+    const oldResponse = await (await jsonPost('/api/knowledge/native-search', nativeSelection)).json();
+    ok('旧版检索保持可用，未请求选段时不返回凭证', !!oldResponse.hits[0]?.snippet && !oldResponse.hits[0].pickToken);
+    const picked = await (await jsonPost('/api/knowledge/native-search', { ...nativeSelection, forComposer: true })).json();
+    const nativeToken = picked.hits[0]?.pickToken;
+    ok('原生资料的真实命中带有会话专属选段凭证', typeof nativeToken === 'string');
+    const preview = await jsonPost('/api/knowledge/preview', { sessionId: sA.id, token: nativeToken });
+    const original = await preview.json();
+    ok('搜索结果可直接读取对应的原文片段', preview.ok && original.text === picked.hits[0].snippet);
+    ok('原文入口拒绝跨会话凭证', (await jsonPost('/api/knowledge/preview', { sessionId: sGroup.id, token: nativeToken })).status === 404);
+    const globalSearch = await (await jsonPost('/api/knowledge/native-search', {
+      query: nativeSelection.query, sourceIds: nativeSelection.sourceIds, forPreview: true,
+    })).json();
+    ok('没有当前会话时仍可预览搜索命中', (await jsonPost('/api/knowledge/preview', { token: globalSearch.hits[0]?.pickToken })).ok);
+    ok('单聊只使用选中的原文，即使题干另有查历史字样', await post(false, '查历史会话 并发写冲突', { knowledgePicks: [nativeToken] })
+      && turns.every(ctx => !ctx.historySearchTool && ctx.prompt.includes('【为本轮提问勾选的资料】') && ctx.prompt.includes('实测土壤水分')));
+    const stored = await (await fetch(`http://127.0.0.1:${address.port}/api/sessions/${sA.id}`)).json();
+    const attached = stored.messages.at(-1)?.kbRefs;
+    ok('单聊仅落库所选片段及原始定位', attached?.length === 1 && attached[0].sourceId === source.id && !!attached[0].locator);
+    const citedOriginal = await fetch(`http://127.0.0.1:${address.port}/api/knowledge/citations/${sA.id}/${stored.messages.at(-1)?.id}/${attached?.[0]?.citationId}/original`);
+    ok('回复保存的引用回到搜索时的同一条证据', citedOriginal.ok && (await citedOriginal.json()).text === original.text && attached[0].snippet === picked.hits[0].snippet);
+    ok('单聊下一条普通消息收回选段', !(await post(false, '调整一下语气')) && turns.every(ctx => !ctx.historySearchTool && !ctx.prompt.includes('【为本轮提问勾选的资料】')));
+    const wrongSession = await jsonPost('/api/group-chat', { sessionId: sGroup.id, message: '说明一下', knowledgePicks: [nativeToken] });
+    ok('服务端拒绝跨会话的选段凭证', wrongSession.status === 400 && (await wrongSession.text()).includes('当前会话'));
+    const invalid = await jsonPost('/api/chat', { sessionId: sA.id, message: '解释一下', knowledgePicks: [{ locator: 'C:/some-file.pdf', snippet: '伪造片段' }] });
+    ok('客户端拼装的路径和引文不能成为可用来源', invalid.status === 400);
+    const drafts = await import('../src/components/kb/composerPicks.js');
+    const pending = { id: picked.hits[0].id, token: nativeToken, title: '现场记录' };
+    drafts.addComposerPicks(sA.id, [pending]);
+    ok('未发送的选段只在原会话草稿中可见', drafts.composerPicks(sA.id)[0]?.token === nativeToken && !drafts.composerPicks(sGroup.id).length);
+    drafts.removeComposerPicks(sA.id, [nativeToken]);
+    ok('发送前可移除所选片段', drafts.composerPicks(sA.id).length === 0);
+    const oldHit = await (await jsonPost('/api/kb/search', { query: '并发写冲突', scope: 'workspace', sessionId: sGroup.id, forComposer: true })).json();
+    const chosen = oldHit.hits.find((h: {sessionId: string}) => h.sessionId === sHistory.id) ?? oldHit.hits[0];
+    ok('群聊可明确选用历史对话原文，未挂载继续检索工具', !!chosen?.pickToken &&
+      await post(true, '@Claude Code 解释这段话', { knowledgePicks: [chosen.pickToken] }) &&
+      turns.every(ctx => !ctx.historySearchTool && ctx.prompt.includes(`[KB:${chosen.citationId}]`)));
+    ok('群聊普通后续回合收回选段', !(await post(true, '@Claude Code 你好')) && turns.every(ctx => !ctx.historySearchTool));
+    const research = makeSession({ id: 'research-picks', kind: 'group', cwd: sA.cwd, projectId: projectA.id });
+    chat.updateSession(research.id, { orchestration: 'research' });
+    const queuePath = `/api/research/${research.id}`;
+    const forQueue = await (await jsonPost('/api/knowledge/native-search', { ...nativeSelection, sessionId: research.id, forComposer: true })).json();
+    const queued = await jsonPost(queuePath + '/follow-up', { text: '请解释选中的片段', mode: 'queue', knowledgePicks: [forQueue.hits[0].pickToken] });
+    const item = (await queued.json()).items?.[0];
+    const sidecar = chat.default.prepare('SELECT citations FROM research_queue_knowledge WHERE item_id=?');
+    ok('研究队列在提交时保存真实片段，稍后执行仍能引用', queued.status === 201 && !!item &&
+      JSON.parse(String(sidecar.get(item.id)?.citations))[0].sourceId === source.id);
+    const cancelled = await fetch(`http://127.0.0.1:${address.port}${queuePath}/queue/${item.id}`, { method: 'DELETE' });
+    ok('取消已排队的提问同时撤回其证据', cancelled.ok && !sidecar.get(item.id));
+    removeKnowledgeSource(source.id);
+    const revoked = await jsonPost('/api/chat', { sessionId: sA.id, message: '解释一下', knowledgePicks: [nativeToken] });
+    ok('解除绑定后未发送的旧选段失效', revoked.status === 400);
+  } finally {
+    registry.stream = originalStream;
+    registry.get = originalGet;
+    server.close();
+  }
 
   /* ═══════════ 汇总 ═══════════ */
   console.log(`\n结果: ${checks - failures.length}/${checks} 通过`);

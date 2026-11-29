@@ -58,6 +58,8 @@ interface RunResult {
 }
 
 export interface VerifyPanelProps {
+  defaultExpanded?: boolean;
+  embedded?: boolean;
   sessionId: string;
   messageId: string;
   /** 会话绑定的工作目录；空 = 无法验证 */
@@ -94,7 +96,7 @@ const STATUS_KEY: Record<VerifyStatus, MessageKey> = {
   error: 'chat.verify.error',
 };
 
-export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated }: VerifyPanelProps) {
+export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated, defaultExpanded = false, embedded = false }: VerifyPanelProps) {
   const { t } = useTranslation();
   const [detected, setDetected] = useState<DetectResult | null>(null);
   const [detectError, setDetectError] = useState<string | null>(null);
@@ -103,7 +105,7 @@ export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated }: Veri
   const [live, setLive] = useState<Record<string, RunResult>>({});
   const [runningId, setRunningId] = useState<string | null>(null);
   const [tail, setTail] = useState('');
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const abortRef = useRef<AbortController | null>(null);
 
   // 探测：只在有 cwd 时做，且只做一次
@@ -250,7 +252,7 @@ export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated }: Veri
 
   return (
     <div className="tc-verify" data-verify-status={overall} data-verify-message={messageId}>
-      <button
+      {!embedded && <button
         type="button"
         className="tc-verify-bar"
         onClick={() => setExpanded(v => !v)}
@@ -278,9 +280,9 @@ export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated }: Veri
         )}
         {!cwd && <span className="tc-verify-meta">{t('chat.verify.noCwd')}</span>}
         {expanded ? <ChevronDown size={13} className="tc-verify-chev" /> : <ChevronRight size={13} className="tc-verify-chev" />}
-      </button>
+      </button>}
 
-      {expanded && (
+      {(expanded || embedded) && (
         <div className="tc-verify-body">
           {detectError && <div className="tc-verify-note is-error">{detectError}</div>}
 

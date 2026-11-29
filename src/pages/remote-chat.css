@@ -1,0 +1,60 @@
+.remote-workspace-top { display: flex; flex: none; align-items: center; gap: 8px; min-height: 53px; padding: 5px 15px; background: var(--tc-layer-1); border-bottom: 1px solid var(--tc-edge-strong); }
+.remote-workspace-name { font-size: var(--text-title-lg); font-weight: var(--tc-fw-bold); }
+.remote-host-mark, .remote-run-label { display: inline-flex; flex: none; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 999px; font-size: var(--text-secondary); }
+.remote-host-mark { background: var(--tc-fill-hover); color: var(--td-text-color-secondary); }
+.remote-host-mark > span { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.remote-run-label { background: var(--td-warning-color-1); color: color-mix(in srgb, var(--td-warning-color) 45%, var(--td-text-color-primary)); }
+.remote-icon-control { display: grid; flex: 0 0 36px; width: 36px; height: 36px; place-items: center; border-radius: var(--td-radius-medium); }
+.remote-conversations { display: flex; flex-direction: column; flex-shrink: 0; min-height: 0; gap: 12px; padding: 16px 12px; border-right: 1px solid var(--tc-edge); background: var(--tc-layer-1); }
+.remote-session-list-title { padding-inline: 2px; font-size: var(--text-display); font-weight: var(--tc-fw-bold); }
+.remote-search { display: flex; flex: 1; min-width: 0; min-height: 37px; align-items: center; gap: 8px; padding: 4px 9px; border-color: var(--tc-edge-strong); color: var(--td-text-color-secondary); }
+.remote-search svg { flex: none; }
+.remote-search input { width: 100%; min-width: 0; outline: none; background: transparent; color: var(--td-text-color-primary); font-size: var(--text-body); }
+.remote-session-item { display: flex; width: 100%; min-width: 0; min-height: 49px; align-items: center; gap: 10px; margin-bottom: 5px; padding: 6px 9px; border: 1px solid var(--tc-edge); border-radius: var(--td-radius-medium); background: var(--tc-surface-raised); text-align: start; font-size: var(--text-body-lg); }
+.remote-session-item.is-active { background: var(--tc-fill-selected); border-color: var(--tc-edge-strong); }
+.remote-item-chevron { flex: none; color: var(--td-text-color-secondary); }
+.remote-thread-heading { display: flex; flex: none; align-items: center; gap: 8px; min-height: 52px; padding: 5px 16px; background: var(--tc-surface-content); }
+.remote-thread-heading h1 { font-size: var(--text-page); font-weight: var(--tc-fw-bold); }
+.remote-thread-location { flex: none; padding: 0 16px 8px; font-size: var(--text-secondary); border-bottom: 1px solid var(--tc-edge-strong); color: var(--td-text-color-secondary); }
+.remote-thread-location summary { display: flex; width: fit-content; align-items: center; gap: 5px; padding: 3px 8px; border-radius: var(--td-radius-default); background: var(--tc-layer-2); list-style: none; cursor: pointer; }
+.remote-thread-location summary::-webkit-details-marker { display: none; }
+.remote-thread-location[open] summary svg:last-child { transform: rotate(90deg); }
+.remote-thread { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 16px; background: var(--tc-layer-1); }
+.remote-thread .tc-chat-column { gap: 18px; }
+.remote-thread [data-message-id]:has(.tc-bubble-assistant):not([data-research-report]) { padding: 13px 14px; border: 1px solid var(--tc-edge-strong); border-radius: var(--td-radius-large); background: var(--tc-surface-content); }
+.remote-thread .tc-bubble-user { border: 1px solid var(--tc-edge); }
+.remote-composer { flex: none; padding: 9px 13px calc(9px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--tc-edge-strong); background: var(--tc-surface-content); }
+.remote-composer-field { display: flex; max-width: var(--tc-chat-column-max, 720px); align-items: end; gap: 8px; margin-inline: auto; padding: 5px; border: 1px solid var(--tc-edge-strong); border-radius: var(--td-radius-large); background: var(--tc-layer-1); }
+.remote-composer-field:focus-within { box-shadow: var(--tc-focus-shadow); }
+.remote-composer textarea { flex: 1; min-width: 0; resize: none; padding: 5px 7px; background: transparent; outline: none; font-size: var(--text-body-lg); line-height: var(--leading-normal); }
+.remote-composer-field button { flex: none; min-height: 36px; }
+
+@media (max-width: 699px) {
+  .remote-workspace-top { padding-inline: 13px; }
+  .remote-conversations { padding: 16px 14px; border-right: 0; }
+  .remote-thread-heading { padding-inline: 10px; }
+  .remote-thread-heading h1 { font-size: var(--text-title-lg); }
+  .remote-thread-location { padding-inline: 14px; }
+  .remote-thread { padding: 14px 12px; }
+  .remote-search input, .remote-composer textarea { font-size: 16px; }
+  .remote-icon-control { flex-basis: 44px; width: 44px; height: 44px; }
+  .remote-composer-field button { min-height: 42px; }
+}
+
+@media (max-width: 380px) {
+  .remote-workspace-top:has(button[aria-pressed]) .remote-host-mark { display: none; }
+}
+.remote-answer-sources {
+  width: min(460px, calc(100vw - 24px));
+  max-height: 80dvh;
+  margin: auto;
+  padding: 0;
+  color: var(--td-text-color-primary);
+  background: var(--tc-surface-raised);
+  border: 1px solid var(--tc-edge);
+  border-radius: 12px;
+}
+.remote-answer-sources::backdrop { background: rgb(0 0 0 / 35%); }
+.remote-answer-sources > section { padding: 16px 20px; }
+.remote-answer-sources header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+.remote-answer-sources h2 { margin: 0; font-size: 18px; }

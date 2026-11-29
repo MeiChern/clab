@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Input, MessagePlugin, Tag } from 'tdesign-react';
-import { Check, KeyRound, Network, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
-import type { AgentAvailability } from '../types';
+import { Check, CircleAlert, CircleCheck, Download, Eraser, LoaderCircle, Network, Pencil, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { CompactButton } from './CompactButton';
+import { SettingDisclosure } from './SettingDisclosure';
+import type { AgentAvailability, RegisteredAgent } from '../types';
 import { useTranslation, type MessageKey } from '../i18n';
 import { describeProvenance, asProvenance } from '../../shared/provenance';
 import { emitCredentialsChanged, subscribeCredentialChanges } from '../lib/credentialEvents';
 import { InfoHint } from './InfoHint';
+import { AgentAvatar } from './AgentAvatar';
+import { ModelAvatar } from './ModelAvatar';
 import { api } from '../api';
 
 /**
@@ -31,6 +35,7 @@ import { api } from '../api';
  */
 
 interface CredentialView {
+  sharedProviderName?: string;
   agentId: string;
   name: string;
   keyEnv: string;
@@ -41,6 +46,15 @@ interface CredentialView {
   masked: string;
   baseUrl: string;
   fromEnv: boolean;
+  gatewayHost?: string;
+  defaultModel?: string;
+}
+
+interface CcSwitchProvider {
+  id: string;
+  name: string;
+  host: string;
+  model?: string;
 }
 
 /** #15：账号列表里的每一项都只有掩码，明文 Key 从不进入前端。 */
@@ -49,6 +63,7 @@ interface ProfileItem {
   configured: boolean;
   masked: string;
   baseUrl?: string;
+  defaultModel?: string;
 }
 
 interface ModelOption {
@@ -63,6 +78,7 @@ interface AgentCredentialEditorProps {
   agentId: string;
   /** 保存/清除成功后通知父级刷新名册等 */
   onSaved?: () => void;
+  onStartChat?: (agent: RegisteredAgent) => void;
 }
 
 const AVAILABILITY_KEY: Record<AgentAvailability, MessageKey> = {
@@ -75,7 +91,17 @@ const AVAILABILITY_KEY: Record<AgentAvailability, MessageKey> = {
   unknown: 'settings.credential.availability.unknown',
 };
 
-export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEditorProps) {
+const MODEL_ACCESS_RESULT: Record<string, string> = {
+  'invalid-key': '服务商拒绝了模型清单请求',
+  'no-credential': '缺少用于检查的密钥',
+  'no-readonly-endpoint': '模型清单接口不可用',
+  'network-error': '无法连接服务商',
+  'unexpected-response': '服务商返回的模型清单无法读取',
+  'rate-limited': '服务商暂时限流',
+  'upstream-error': '服务商暂时无法返回模型清单',
+};
+
+export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCredentialEditorProps) {
   const { t } = useTranslation();
   const [item, setItem] = useState<CredentialView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -104,8 +130,11 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
     loading: boolean;
     result?: {
       verified: boolean;
+      reason?: string;
       error?: string;
       models?: string[];
+      source?: string;
+      httpStatus?: number;
       provenance?: unknown;
     };
   }>({ loading: false });
@@ -117,6 +146,22 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
   });
   const [newProfileName, setNewProfileName] = useState('');
   const [profileBusy, setProfileBusy] = useState<string | null>(null);
+  const [ccProviders, setCcProviders] = useState<CcSwitchProvider[] | null>(null);
+  const [ccLoading, setCcLoading] = useState(false);
+  const [ccImporting, setCcImporting] = useState<string | null>(null);
+  const [ccError, setCcError] = useState('');
+  const [claudePanel, setClaudePanel] = useState<'edit' | 'add' | 'checks' | null>(null);
+  const claudeCheck = useRef<AbortController | null>(null);
+
+  useEffect(() => () => claudeCheck.current?.abort(), []);
+
+  const cancelClaudeCheck = () => {
+    if (!claudeCheck.current) return;
+    claudeCheck.current.abort();
+    claudeCheck.current = null;
+    setProbe({ loading: false });
+    setVerification({ loading: false });
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -143,7 +188,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
     void load();
   }, [load]);
 
-  const save = async () => {
+  const save = async (startChat = false) => {
     if (!item) return;
     setBusy('save');
     try {
@@ -159,6 +204,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       MessagePlugin.success(t('settings.credential.saved', { name: item.name }));
+      setClaudePanel(null);
       setDraftKey('');
       // 保存后探测结果与模型清单都可能变，清掉旧的，让用户重新点
       setProbe({ loading: false });
@@ -166,8 +212,13 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
       setVerification({ loading: false });
       // #16：服务端已清缓存，通知平台模型清单 / 账号卡 / 各 Agent 模型清单重拉
       emitCredentialsChanged(agentId);
+      if (startChat && data.agent?.id === agentId && data.agent.status?.availability === 'ready') {
+        onStartChat?.(data.agent);
+        return;
+      }
       await load();
       onSaved?.();
+      if (startChat) MessagePlugin.info('配置已保存。请按 Agent 的状态提示完成接入。');
     } catch (err) {
       MessagePlugin.error((err as Error).message || t('settings.credential.saveFailed'));
     } finally {
@@ -196,19 +247,21 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
     }
   };
 
-  const testConnectivity = async () => {
+  const testConnectivity = async (signal?: AbortSignal) => {
     setProbe({ loading: true });
     try {
-      const res = await api.get(`/api/agents/${encodeURIComponent(agentId)}?probe=1`);
+      const res = await api.get(`/api/agents/${encodeURIComponent(agentId)}?probe=1`, { signal });
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       const status = data?.agent?.status;
+      if (signal?.aborted) return;
       setProbe({
         loading: false,
         availability: status?.availability,
         message: status?.message || status?.lastError,
       });
     } catch (err) {
+      if (signal?.aborted) return;
       setProbe({ loading: false, message: (err as Error).message });
     }
   };
@@ -250,8 +303,9 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
   // 详情页与设置页可能同时开着同一份编辑器；一处改了账号，另一处要跟着变
   useEffect(() => subscribeCredentialChanges(event => {
     if (event.agentId && event.agentId !== agentId) return;
+    void load();
     void loadProfiles();
-  }), [agentId, loadProfiles]);
+  }), [agentId, load, loadProfiles]);
 
   /** 用当前表单里的 Key 另存为一个新账号，并立刻激活它。 */
   const addAccount = async () => {
@@ -279,6 +333,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       MessagePlugin.success(t('settings.credential.saved', { name: item?.name ?? agentId }));
+      setClaudePanel(null);
       setDraftKey('');
       setNewProfileName('');
       setVerification({ loading: false });
@@ -294,6 +349,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
 
   const switchTo = async (name: string) => {
     if (!name || name === profiles.active || profileBusy) return;
+    cancelClaudeCheck();
     setProfileBusy(name);
     try {
       const res = await api.post(
@@ -307,6 +363,9 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       MessagePlugin.success(t('settings.credential.switchedAccount', { name }));
       setVerification({ loading: false });
+      setProbe({ loading: false });
+      setModels({ loading: false, fetched: false, list: [] });
+      setClaudePanel(null);
       emitCredentialsChanged(agentId);
       await Promise.all([load(), loadProfiles()]);
       onSaved?.();
@@ -314,6 +373,49 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
       MessagePlugin.error((err as Error).message || t('settings.credential.saveFailed'));
     } finally {
       setProfileBusy(null);
+    }
+  };
+
+  const toggleCcSwitch = async () => {
+    if (ccProviders !== null) {
+      setCcProviders(null);
+      setCcError('');
+      return;
+    }
+    cancelClaudeCheck();
+    setClaudePanel(null);
+    setCcLoading(true);
+    try {
+      const res = await api.get('/api/agent-credentials/claude/cc-switch');
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      setCcProviders(data.providers);
+    } catch (error) {
+      MessagePlugin.error((error as Error).message || '无法读取 CC Switch 配置');
+    } finally {
+      setCcLoading(false);
+    }
+  };
+
+  const importCcProvider = async (provider: CcSwitchProvider) => {
+    setCcImporting(provider.id);
+    setCcError('');
+    try {
+      const res = await api.post('/api/agent-credentials/claude/cc-switch', {
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: provider.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      setVerification({ loading: false });
+      setModels({ loading: false, fetched: false, list: [] });
+      setCcProviders(null);
+      emitCredentialsChanged(agentId);
+      await Promise.all([load(), loadProfiles()]);
+      onSaved?.();
+    } catch (error) {
+      setCcError((error as Error).message || '导入失败');
+    } finally {
+      setCcImporting(null);
     }
   };
 
@@ -343,16 +445,19 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
    * #16：拿已保存的 Key 向厂商发一次只读请求。结论无论好坏都要显示 ——
    * 「这家没有只读端点，验不了」比一个永远不变灰的「未校验」有用得多。
    */
-  const verifyNow = async () => {
+  const verifyNow = async (signal?: AbortSignal) => {
     setVerification({ loading: true });
     try {
       const res = await api.post(
-        `/api/agents/${encodeURIComponent(agentId)}/credential/verify`
+        `/api/agents/${encodeURIComponent(agentId)}/credential/verify`, { signal }
       );
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+      if (!data.verification) throw new Error(t('settings.credential.verifyFailed'));
+      if (signal?.aborted) return;
       setVerification({ loading: false, result: data.verification });
     } catch (err) {
+      if (signal?.aborted) return;
       setVerification({
         loading: false,
         result: { verified: false, error: (err as Error).message || t('settings.credential.verifyFailed') },
@@ -382,8 +487,39 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
     );
   }
 
+  if (item.sharedProviderName) return <p className="text-xs">当前使用共享配置「{item.sharedProviderName}」。可在设置 → 登录配置 → 共享模型配置中更换或解除绑定。</p>;
   const configured = item.configured;
   const canProbe = configured || item.fromEnv;
+  const claude = agentId === 'claude';
+  const adding = claudePanel === 'add';
+  const showForm = !claude || adding || claudePanel === 'edit';
+  const showChecks = canProbe && !claude;
+  const showClaudeCheck = canProbe && claude && claudePanel === 'checks';
+  const checkingClaude = probe.loading || verification.loading;
+  const checkedModelAccess = verification.result;
+  const checkTitle = checkingClaude ? '正在检查连接…'
+    : checkedModelAccess?.verified ? '模型清单可访问' : MODEL_ACCESS_RESULT[checkedModelAccess?.reason ?? ''] || '暂时无法确认连接';
+  const CheckIcon = checkingClaude ? LoaderCircle : checkedModelAccess?.verified ? CircleCheck : CircleAlert;
+  const runClaudeCheck = () => {
+    if (claudeCheck.current) return;
+    const controller = new AbortController();
+    claudeCheck.current = controller;
+    void Promise.all([testConnectivity(controller.signal), verifyNow(controller.signal)]).finally(() => {
+      if (claudeCheck.current === controller) claudeCheck.current = null;
+    });
+  };
+  const providerName = configured && profiles.active !== 'default'
+    ? profiles.active : item.gatewayHost || (configured ? '默认服务商' : item.fromEnv ? '本机连接' : '未配置服务商');
+  const providerDetail = [item.gatewayHost !== providerName && item.gatewayHost, item.defaultModel].filter(Boolean).join(' · ');
+  const chooseClaudePanel = (panel: typeof claudePanel) => {
+    if (claudePanel === 'checks') cancelClaudeCheck();
+    setCcProviders(null);
+    setCcError('');
+    setDraftBaseUrl(panel === 'add' ? '' : item.baseUrl);
+    setDraftKey('');
+    setNewProfileName('');
+    setClaudePanel(claudePanel === panel ? null : panel);
+  };
 
   return (
     <div
@@ -391,8 +527,8 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
       className="space-y-2"
     >
       {/* 配置状态行：已配置则显示掩码，否则显示「未配置」 */}
-      <div className="flex items-center gap-2">
-        <KeyRound size={14} style={{ color: 'var(--td-text-color-secondary)' }} />
+      {!claude && <div className="flex items-center gap-2">
+        <AgentAvatar id={agentId} name={item.name} tileSize={20} />
         <span className="text-sm" style={{ color: 'var(--td-text-color-primary)' }}>
           {item.name}
         </span>
@@ -412,22 +548,124 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
         {/* A222：原来这行下面常驻一句凭据说明。它只在第一次配置时需要，
             收进唯一的 info 图标里，标签行不再多占一行。 */}
         {item.hint && <InfoHint label={`${item.name} 凭据说明`} text={item.hint} />}
-      </div>
+      </div>}
 
+      {claude && <div className="space-y-2.5 border-t border-[var(--tc-edge)] pt-2.5" data-claude-service-provider>
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="break-words text-body font-medium" data-credential-active-profile>{providerName}</span>
+              {canProbe && <span className="inline-flex items-center gap-1 text-caption text-[var(--td-text-color-secondary)]">
+                <Check size={14} aria-hidden="true" /> 当前使用
+              </span>}
+            </div>
+            {providerDetail && <div className="truncate text-caption text-[var(--td-text-color-secondary)]" title={providerDetail}>{providerDetail}</div>}
+          </div>
+          {configured && <CompactButton variant="text" aria-expanded={claudePanel === 'edit'}
+            icon={<Pencil size={14} aria-hidden="true" />} onClick={() => chooseClaudePanel('edit')}>编辑凭据</CompactButton>}
+        </div>
+        {profiles.list.some(profile => profile.configured && profile.name !== profiles.active) &&
+          <div className="divide-y divide-[var(--tc-edge)] border-t border-[var(--tc-edge)]" data-credential-profiles={agentId}>
+            {profiles.list.filter(profile => profile.configured && profile.name !== profiles.active).map(profile => {
+              const detail = [profile.baseUrl?.replace(/^https?:\/\//, ''), profile.defaultModel].filter(Boolean).join(' · ');
+              return <div className="flex items-center justify-between gap-3 py-2" key={profile.name}>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-body">{profile.name}</div>
+                  {detail && <div className="truncate text-caption text-[var(--td-text-color-secondary)]" title={detail}>{detail}</div>}
+                </div>
+                <CompactButton variant="outline" loading={profileBusy === profile.name} disabled={profileBusy !== null}
+                  data-credential-profile={profile.name} aria-label={`切换到 ${profile.name}`}
+                  onClick={() => void switchTo(profile.name)}>切换</CompactButton>
+              </div>;
+            })}
+          </div>}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <CompactButton variant="outline" loading={ccLoading} disabled={ccImporting !== null}
+            icon={<Download size={14} aria-hidden="true" />} aria-expanded={ccProviders !== null}
+            onClick={() => void toggleCcSwitch()}>
+            从 CC Switch 导入
+          </CompactButton>
+          <CompactButton variant="text" aria-expanded={adding} icon={<Plus size={14} aria-hidden="true" />}
+            onClick={() => chooseClaudePanel('add')}>
+            添加服务商
+          </CompactButton>
+          {canProbe && <CompactButton variant="text" aria-expanded={claudePanel === 'checks'}
+            onClick={() => {
+              chooseClaudePanel('checks');
+              if (!showClaudeCheck) runClaudeCheck();
+            }}>{showClaudeCheck ? '收起检查' : '检查连接'}</CompactButton>}
+        </div>
+        {ccProviders !== null && <div className="divide-y divide-[var(--tc-edge)]">
+          {ccProviders.length === 0 && <p className="text-caption text-[var(--td-text-color-secondary)]">未找到可导入的 Claude Code 网关。</p>}
+          {ccProviders.map(provider => {
+            const saved = profiles.list.some(profile => profile.configured && profile.name === provider.name &&
+              profile.defaultModel === provider.model && profile.baseUrl?.replace(/^https?:\/\//, '').split('/')[0] === provider.host);
+            return <div key={provider.id} className="flex items-center gap-3 py-1.5">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-body">{provider.name}</div>
+                <div className="truncate text-caption text-[var(--td-text-color-secondary)]">
+                  {[provider.host, provider.model].filter(Boolean).join(' · ')}
+                </div>
+              </div>
+              {saved ? <span className="px-2 text-caption text-[var(--td-text-color-secondary)]">已添加</span> :
+                <CompactButton variant="outline" loading={ccImporting === provider.id} disabled={ccImporting !== null}
+                  aria-label={`导入并使用 ${provider.name}`} onClick={() => void importCcProvider(provider)}>
+                  导入并使用
+                </CompactButton>}
+            </div>;
+          })}
+          {ccError && <p role="alert" className="text-caption text-[var(--td-error-color)]">{ccError}</p>}
+        </div>}
+      </div>}
+
+      {showClaudeCheck && <div className="border-t border-[var(--tc-edge)] pt-2.5" data-claude-connection-check aria-busy={checkingClaude}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-start gap-2 text-body font-medium" role="status">
+            <CheckIcon size={16} aria-hidden="true" className={`mt-0.5 shrink-0 text-[var(--td-text-color-secondary)]${checkingClaude ? ' motion-safe:animate-spin' : ''}`} />
+            <span>{checkTitle}</span>
+          </div>
+          {!checkingClaude && <CompactButton variant="text" icon={<RefreshCw size={14} aria-hidden="true" />}
+            onClick={runClaudeCheck}>重新检查</CompactButton>}
+        </div>
+        {!checkingClaude && <SettingDisclosure key={checkedModelAccess?.source} label="检查详情"
+          className="mt-1 ml-6 text-caption text-[var(--td-text-color-secondary)]">
+          <dl className="space-y-1.5 pb-1 pl-5 pt-1">
+            <div className="flex items-baseline gap-2">
+              <dt className="shrink-0">本机 CLI</dt>
+              <dd>{probe.availability === 'ready' ? '已就绪' : probe.availability ? t(AVAILABILITY_KEY[probe.availability]) : '状态未知'}</dd>
+            </div>
+            {checkedModelAccess?.source && <div className="flex items-baseline gap-2">
+              <dt className="shrink-0">模型清单</dt>
+              <dd className="min-w-0 break-all">GET {checkedModelAccess.source}{checkedModelAccess.httpStatus !== undefined && ` · HTTP ${checkedModelAccess.httpStatus}`}</dd>
+            </div>}
+            {!!checkedModelAccess?.models?.length && <div className="flex items-baseline gap-2">
+              <dt className="shrink-0">返回模型</dt>
+              <dd className="min-w-0 break-all">{checkedModelAccess.models.join('、')}</dd>
+            </div>}
+          </dl>
+        </SettingDisclosure>}
+      </div>}
+
+      {showForm && <>
+      {adding && <label className="block text-caption text-[var(--td-text-color-secondary)]">
+        服务商名称
+        <Input value={newProfileName} onChange={value => setNewProfileName(value as string)}
+          data-credential-profile-name={agentId} />
+      </label>}
       {/* API Key */}
       <div>
         <label
           className="mb-1 block text-xs"
           style={{ color: 'var(--td-text-color-placeholder)' }}
         >
-          {item.keyEnvs.join(' / ')}
+          {claude ? 'API 密钥' : item.keyEnvs.join(' / ')}
         </label>
         <Input
           type="password"
           value={draftKey}
           onChange={v => setDraftKey(v as string)}
           placeholder={
-            configured ? t('settings.credential.keyKeepPlaceholder') : t('settings.credential.keyPlaceholder')
+            configured && !adding ? t('settings.credential.keyKeepPlaceholder') : t('settings.credential.keyPlaceholder')
           }
           data-credential-key={agentId}
         />
@@ -440,7 +678,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
             className="mb-1 block text-xs"
             style={{ color: 'var(--td-text-color-placeholder)' }}
           >
-            {item.baseUrlEnv}
+            {claude ? '网关地址' : item.baseUrlEnv}
           </label>
           <Input
             value={draftBaseUrl}
@@ -453,25 +691,31 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
 
       {/* 保存 / 清除 */}
       <div className="flex items-center gap-2">
-        <Button theme="primary" loading={busy === 'save'} onClick={() => void save()}>
-          {t('settings.credential.save')}
+        <Button theme="primary" size={claude ? 'small' : undefined} loading={busy === 'save' || profileBusy === 'add'}
+          onClick={() => void (adding ? addAccount() : save())}>
+          {adding ? '添加并使用' : t('settings.credential.save')}
         </Button>
-        {configured && (
+        {!adding && onStartChat && <CompactButton variant="outline"
+          disabled={busy !== null || profileBusy !== null} onClick={() => void save(true)} data-credential-save-and-chat>保存并发消息</CompactButton>}
+        {claude && <CompactButton variant="text" onClick={() => chooseClaudePanel(null)}>{t('settings.common.cancel')}</CompactButton>}
+        {configured && !adding && (
           <Button
             variant="text"
             theme="danger"
-            disabled={busy !== null}
-            onClick={() => void clear()}
+            size={claude ? 'small' : undefined}
+            disabled={busy !== null || profileBusy !== null}
+            onClick={() => void (claude && profiles.list.length > 1 ? removeAccount() : clear())}
           >
-            <Trash2 size={14} />
-            {t('settings.credential.clear')}
+            <Eraser size={14} />
+            {claude ? '移除此服务商' : t('settings.credential.clear')}
           </Button>
         )}
       </div>
+      </>}
 
       {/* #15 多账号：点账号名即切换，不用先开一个下拉再点确认。
           明文 Key 从不进前端，按钮上只显示掩码。 */}
-      {profiles.list.length > 0 && profiles.list.some(p => p.configured) && (
+      {!claude && profiles.list.length > 0 && profiles.list.some(p => p.configured) && (
         <div
           className="space-y-2 border-t pt-2"
           style={{ borderColor: 'var(--tc-edge)' }}
@@ -536,7 +780,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
       )}
 
       {/* 已配置后才出现：检测连通性 / 获取模型 */}
-      {canProbe && (
+      {showChecks && (
         <div className="flex flex-wrap items-center gap-2 border-t pt-2" style={{ borderColor: 'var(--tc-edge)' }}>
           <Button variant="outline" loading={probe.loading} onClick={() => void testConnectivity()}>
             <Network size={14} />
@@ -554,7 +798,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
       )}
 
       {/* 连通性结果：只显示真实状态，不写「成功」」 */}
-      {(probe.availability || probe.message) && !probe.loading && (
+      {showChecks && (probe.availability || probe.message) && !probe.loading && (
         <div
           className="rounded-md px-2.5 py-2 text-xs leading-relaxed"
           style={{
@@ -583,7 +827,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
 
       {/* #16 真实鉴权校验结论：verified 只可能来自一次真实只读请求；
           验不了也要把「为什么验不了」说清楚，绝不静默显示「未校验」。 */}
-      {verification.result && !verification.loading && (
+      {showChecks && verification.result && !verification.loading && (
         <div
           className="rounded-md px-2.5 py-2 text-xs leading-relaxed"
           style={{ backgroundColor: 'var(--td-bg-color-component)' }}
@@ -625,7 +869,7 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
 
       {/* 模型清单：点过「获取模型」后一定给反馈 —— 有清单列清单，
           没有就给一句实话（HTTP 类通常没有预设模型，要手动填接入点）。 */}
-      {models.fetched && (
+      {showChecks && models.fetched && (
         <div
           className="rounded-md px-2.5 py-2"
           style={{ backgroundColor: 'var(--td-bg-color-component)' }}
@@ -642,7 +886,10 @@ export function AgentCredentialEditor({ agentId, onSaved }: AgentCredentialEdito
               <div className="flex flex-wrap gap-1.5">
                 {models.list.slice(0, 30).map(m => (
                   <Tag key={m.modelId} size="small" variant="light">
-                    {m.name || m.modelId}
+                    <span className="inline-flex items-center gap-1">
+                      <ModelAvatar id={m.modelId} name={m.name || m.modelId} provider={m.providerName} size={14} />
+                      {m.name || m.modelId}
+                    </span>
                   </Tag>
                 ))}
               </div>

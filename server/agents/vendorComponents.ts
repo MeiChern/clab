@@ -10,15 +10,13 @@
  *
  * ## 为什么从 npm 镜像取，而不是自建 Release 资产
  *
- * `package-lock.json` 里已经记录了每个平台包的 tarball 地址与 sha512
- * integrity：直接按这份记录下载 + 校验，等于免掉「自己上传 1GB 资产、
- * 自己签清单、自己维护版本对应关系」这一整套。镜像优先 `npmmirror`
- * （国内速度），失败回退官方 `registry.npmjs.org`。
+ * Codex 和 Claude 使用 package-lock.json 里的 tarball 地址和 SHA-512。
+ * Antigravity 使用 Google Windows 安装器的发布清单和 SHA-512 直接下载可执行文件。
  *
  * ## 安全边界
  *
  * - 组件 id 只认白名单，路由层不接受自由字符串（不做路径拼接）；
- * - 下载先落 `.part`，sha512 与 lockfile 记录不一致即删除并 fail closed；
+ * - 下载到临时目录，校验后才放入安装目录；
  * - 解包前用 `tar -tf` 逐条检查条目名，出现绝对路径 / `..` 直接拒绝；
  * - 安装目录固定为 `<dataDir>/vendor/<id>/`，不写任何仓库或用户目录之外的位置。
  *
@@ -31,31 +29,39 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { finished } from 'node:stream/promises';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { dataDirPath } from '../paths.js';
 
-export type VendorComponentId = 'codex' | 'claude';
+export type VendorComponentId = 'codex' | 'claude' | 'antigravity';
 
-export interface VendorComponentSpec {
+interface VendorComponentBase {
   id: VendorComponentId;
   /** 展示名（与 Agent 名一致，避免同一组件两种叫法） */
   label: string;
   /** 需要这个组件的 Agent；界面按 agentId 反查 */
   agentIds: readonly string[];
-  /** npm 平台包名（只用于展示与排错） */
+  /** 运行组件或 npm 平台包名 */
   packageName: string;
   version: string;
-  /** 下载源，按顺序尝试；全部必须是 https */
-  tarballUrls: readonly string[];
-  /** npm tarball 的 sha512（SRI 格式，抄自 package-lock.json） */
-  integrity: string;
   /** 预估下载体积（字节），仅用于界面展示 */
   approxBytes: number;
-  /** 解包后必须存在的入口，相对安装根；`*` 匹配一层目录 */
+  /** 必须存在的入口，相对安装根；`*` 匹配一层目录 */
   entryPath: string;
 }
 
-const CODEX_SPEC: VendorComponentSpec = {
+interface NpmVendorComponentSpec extends VendorComponentBase {
+  tarballUrls: readonly string[];
+  integrity: string;
+}
+
+interface GoogleVendorComponentSpec extends VendorComponentBase {
+  manifestBaseUrl: string;
+}
+
+export type VendorComponentSpec = NpmVendorComponentSpec | GoogleVendorComponentSpec;
+
+const CODEX_SPEC: NpmVendorComponentSpec = {
   id: 'codex',
   label: 'Codex',
   agentIds: ['codex'],
@@ -72,7 +78,7 @@ const CODEX_SPEC: VendorComponentSpec = {
   entryPath: 'vendor/x86_64-pc-windows-msvc/bin/codex.exe',
 };
 
-const CLAUDE_SPEC: VendorComponentSpec = {
+const CLAUDE_SPEC: NpmVendorComponentSpec = {
   id: 'claude',
   label: 'Claude Code',
   agentIds: ['claude'],
@@ -88,14 +94,27 @@ const CLAUDE_SPEC: VendorComponentSpec = {
   entryPath: 'claude.exe',
 };
 
-export const VENDOR_COMPONENTS: Record<VendorComponentId, VendorComponentSpec> = {
+const ANTIGRAVITY_SPEC: GoogleVendorComponentSpec = {
+  id: 'antigravity',
+  label: 'Antigravity CLI',
+  agentIds: ['antigravity'],
+  packageName: 'agy',
+  version: '',
+  approxBytes: 245_000_000,
+  entryPath: 'agy.exe',
+  // Same release manifest used by Google's Windows installer.
+  manifestBaseUrl: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests',
+};
+
+export const VENDOR_COMPONENTS = {
   codex: CODEX_SPEC,
   claude: CLAUDE_SPEC,
-};
+  antigravity: ANTIGRAVITY_SPEC,
+} satisfies Record<VendorComponentId, VendorComponentSpec>;
 
 /** 组件 id 白名单。路由层拿到的是 URL 参数，必须先过这一关再谈路径。 */
 export function isVendorComponentId(value: unknown): value is VendorComponentId {
-  return value === 'codex' || value === 'claude';
+  return typeof value === 'string' && Object.hasOwn(VENDOR_COMPONENTS, value);
 }
 
 export function vendorComponentForAgent(agentId: string): VendorComponentSpec | null {
@@ -190,7 +209,7 @@ export function vendorComponentStatus(id: VendorComponentId): VendorComponentSta
     id: spec.id,
     label: spec.label,
     agentIds: spec.agentIds,
-    version: spec.version,
+    version: id === 'antigravity' && binaryPath ? installedVersion(id) : spec.version,
     approxBytes: spec.approxBytes,
     installed: Boolean(binaryPath),
     binaryPath,
@@ -213,7 +232,41 @@ export function vendorComponentStatus(id: VendorComponentId): VendorComponentSta
 export function listVendorComponentStatuses(): VendorComponentStatus[] {
   return Object.keys(VENDOR_COMPONENTS)
     .filter(isVendorComponentId)
+    .filter(id => id !== 'antigravity' || antigravityPlatform() !== null)
     .map(vendorComponentStatus);
+}
+
+function installedVersion(id: VendorComponentId): string {
+  try {
+    return fs.readFileSync(path.join(vendorComponentRoot(id), 'version.txt'), 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function antigravityPlatform(): 'amd64' | 'arm64' | null {
+  if (process.platform !== 'win32') return null;
+  if (process.arch === 'x64') return 'amd64';
+  if (process.arch === 'arm64') return 'arm64';
+  return null;
+}
+
+export function parseAntigravityManifest(value: unknown, arch: 'amd64' | 'arm64') {
+  const { version, url, sha512 } = (value ?? {}) as Record<string, unknown>;
+  const asset = arch === 'amd64' ? 'windows-x64/cli_windows_x64.exe' : 'windows-arm/cli_windows_arm64.exe';
+  if (
+    typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version) ||
+    typeof url !== 'string' ||
+    typeof sha512 !== 'string' || !/^[0-9a-f]{128}$/i.test(sha512)
+  ) throw new Error('Google Antigravity 下载清单格式异常');
+  const prefix = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}-`;
+  const [build, ...parts] = url.slice(prefix.length).split('/');
+  if (!url.startsWith(prefix) || !/^\d+$/.test(build) || parts.join('/') !== asset) {
+    throw new Error('Google Antigravity 下载地址与平台或版本不匹配');
+  }
+  const [major, minor] = version.split('.').map(Number);
+  if (major < 1 || (major === 1 && minor < 5)) throw new Error('Google Antigravity 运行时版本低于 ACP 的最低要求（1.5.0）');
+  return { version, url, digest: sha512.toLowerCase() };
 }
 
 /**
@@ -299,84 +352,47 @@ async function downloadTo(
   url: string,
   filePath: string,
   job: DownloadJob,
-  touch: () => void
+  touch: () => void,
+  redirect: 'follow' | 'error' = 'follow'
 ): Promise<void> {
-  const res = await fetch(url, { signal: job.controller.signal, redirect: 'follow' });
+  touch();
+  const res = await fetch(url, { signal: job.controller.signal, redirect });
   if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
   job.total = Number(res.headers.get('content-length') ?? 0) || 0;
-  const stream = fs.createWriteStream(filePath);
-  const reader = res.body.getReader();
-  // 只挂一个 error 监听：每次背压都挂一个会把 listeners 堆到上限（实测 11 个时告警）
-  const streamError = new Promise<never>((_, reject) => {
-    stream.once('error', reject);
-  });
-  // 边读边写：写盘失败（磁盘满等）时 finished / streamError 会 reject，不会留下未处理的 error 事件。
-  const writer = (async () => {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
+  const progress = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
       touch();
-      job.received += value.byteLength;
-      if (!stream.write(Buffer.from(value))) {
-        await Promise.race([
-          new Promise<void>(resolve => stream.once('drain', resolve)),
-          streamError,
-        ]);
-      }
-    }
-    stream.end();
-  })();
-  await Promise.all([writer, finished(stream)]);
+      job.received += chunk.byteLength;
+      done(null, chunk);
+    },
+  });
+  await pipeline(Readable.fromWeb(res.body), progress, fs.createWriteStream(filePath), { signal: job.controller.signal });
 }
 
 async function installComponent(id: VendorComponentId, job: DownloadJob): Promise<void> {
   const spec = VENDOR_COMPONENTS[id];
   const base = path.join(dataDirPath, 'vendor');
-  const workDir = path.join(base, `.tmp-${id}-${Date.now()}`);
-  const tgzPath = path.join(workDir, `${id}.tgz`);
-  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(base, { recursive: true });
+  const workDir = fs.mkdtempSync(path.join(base, `.tmp-${id}-`));
+  const signal = job.controller.signal;
+  const touch = () => {
+    clearIdleTimer(job);
+    job.idleTimer = setTimeout(() => {
+      job.controller.abort(new Error('网络 120 秒无数据，已中止下载'));
+    }, 120_000);
+  };
 
   try {
-    let lastError: unknown = null;
-    for (const url of spec.tarballUrls) {
-      job.received = 0;
-      try {
-        await downloadTo(url, tgzPath, job, () => {
-          clearIdleTimer(job);
-          job.idleTimer = setTimeout(() => {
-            job.controller.abort(new Error('网络 120 秒无数据，已中止下载'));
-          }, 120_000);
-        });
-        lastError = null;
-        break;
-      } catch (error) {
-        lastError = error;
-        if (job.cancelled) throw error;
-      }
-    }
-    if (lastError) throw lastError;
-
-    clearIdleTimer(job);
-    const data = fs.readFileSync(tgzPath);
-    if (!verifyTarballIntegrity(data, spec.integrity)) {
-      throw new Error('校验失败：下载文件与锁定版本不一致，已丢弃');
-    }
-
-    const unpackDir = path.join(workDir, 'unpack');
-    await extractTarball(tgzPath, unpackDir, job.controller.signal);
-
-    const pkgDir = path.join(unpackDir, 'package');
-    if (!fs.existsSync(pkgDir)) throw new Error('tarball 结构异常：缺少 package/ 目录');
+    const pkgDir = 'manifestBaseUrl' in spec
+      ? await stageAntigravity(spec, workDir, job, touch)
+      : await stageNpmComponent(spec, workDir, job, touch);
     if (!resolveEntryFile(pkgDir, spec.entryPath)) {
       throw new Error(`组件入口缺失（期望 ${spec.entryPath}）`);
     }
 
-    // 安装目录整体替换：先删旧目录再改名。这里只碰 <dataDir>/vendor/<id>/，
-    // 不与 chat.db、avatars 等用户数据交叉。
+    signal.throwIfAborted();
     const target = vendorComponentRoot(id);
     fs.rmSync(target, { recursive: true, force: true });
-    fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.renameSync(pkgDir, target);
   } finally {
     clearIdleTimer(job);
@@ -388,6 +404,52 @@ async function installComponent(id: VendorComponentId, job: DownloadJob): Promis
   }
 }
 
+async function stageAntigravity(spec: GoogleVendorComponentSpec, workDir: string, job: DownloadJob, touch: () => void) {
+  const arch = antigravityPlatform();
+  if (!arch) throw new Error('当前平台请使用 Google 官方安装方式');
+  touch();
+  const signal = job.controller.signal;
+  const res = await fetch(`${spec.manifestBaseUrl}/windows_${arch}.json`, { signal, redirect: 'error' });
+  if (!res.ok) throw new Error(`Google 下载清单返回 HTTP ${res.status}`);
+  const release = parseAntigravityManifest(await res.json(), arch);
+  const staged = path.join(workDir, 'runtime');
+  fs.mkdirSync(staged);
+  const binary = path.join(staged, spec.entryPath);
+  await downloadTo(release.url, binary, job, touch, 'error');
+  clearIdleTimer(job);
+  const hash = createHash('sha512');
+  for await (const chunk of fs.createReadStream(binary, { signal })) hash.update(chunk);
+  if (hash.digest('hex') !== release.digest) throw new Error('Antigravity 文件与 Google 发布清单的校验值不一致');
+  fs.writeFileSync(path.join(staged, 'version.txt'), release.version);
+  return staged;
+}
+
+async function stageNpmComponent(spec: NpmVendorComponentSpec, workDir: string, job: DownloadJob, touch: () => void) {
+  const tgzPath = path.join(workDir, `${spec.id}.tgz`);
+  let lastError: unknown = null;
+  for (const url of spec.tarballUrls) {
+    job.received = 0;
+    try {
+      await downloadTo(url, tgzPath, job, touch);
+      lastError = null;
+      break;
+    } catch (error) {
+      lastError = error;
+      if (job.controller.signal.aborted) throw error;
+    }
+  }
+  if (lastError) throw lastError;
+  clearIdleTimer(job);
+  if (!verifyTarballIntegrity(fs.readFileSync(tgzPath), spec.integrity)) {
+    throw new Error('校验失败：下载文件与锁定版本不一致，已丢弃');
+  }
+  const unpackDir = path.join(workDir, 'unpack');
+  await extractTarball(tgzPath, unpackDir, job.controller.signal);
+  const pkgDir = path.join(unpackDir, 'package');
+  if (!fs.existsSync(pkgDir)) throw new Error('tarball 结构异常：缺少 package/ 目录');
+  return pkgDir;
+}
+
 /**
  * 启动下载。同步返回是否受理：真正的下载在后台跑，前端轮询
  * `vendorComponentStatus` 拿进度。
@@ -396,8 +458,9 @@ export function startVendorComponentDownload(
   id: VendorComponentId
 ): { ok: true } | { ok: false; error: string } {
   if (resolveVendorComponentBinary(id)) return { ok: false, error: '组件已就绪，无需下载' };
+  if (id === 'antigravity' && !antigravityPlatform()) return { ok: false, error: '当前平台请使用 Google 官方安装方式' };
   const running = jobs.get(id);
-  if (running && !running.cancelled && !running.error) {
+  if (running && !running.error) {
     return { ok: false, error: '这个组件正在下载中' };
   }
 

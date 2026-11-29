@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-a98-'));
 process.env.CLAB_DATA_DIR = path.join(TMP, 'data');
@@ -247,9 +248,56 @@ console.log('\nA98 删项目');
   ok(db.deleteProject(pa.id) === false, '重复删除返回 false');
 }
 
+console.log('\nA98 项目记忆与归档资料');
+{
+  process.env.CHATMEM_DB_PATH = path.join(TMP, 'legacy.db');
+  const archive = new DatabaseSync(process.env.CHATMEM_DB_PATH);
+  archive.exec(`CREATE TABLE repos (repo_id TEXT, repo_root TEXT);
+    CREATE TABLE wiki_pages (repo_id TEXT, title TEXT, slug TEXT, body TEXT, updated_at TEXT);`);
+  archive.prepare('INSERT INTO repos VALUES (?, ?)').run('a', A);
+  archive.prepare('INSERT INTO repos VALUES (?, ?)').run('b', B);
+  const insert = archive.prepare('INSERT INTO wiki_pages VALUES (?, ?, ?, ?, ?)');
+  insert.run('a', '最近工作', 'recent-work', '会话摘录\n' + '长'.repeat(70_000), now);
+  insert.run('b', '乙项目资料', 'recent-work', '乙项目的正文', now);
+  archive.close();
+
+  const { createMemory, approveMemory, getMemory, listMemories, memorySummary, setMeta } = await import('../server/memstore/store.js');
+  const { readLocalProjectMemory, readLocalProjectReferences } = await import('../server/library/local-memory.js');
+  const evidence = [{ importRef: 'a98-fixture', quote: '项目来源' }];
+  const saveFact = (subject: string, claim: string) => createMemory({
+    subject, claim, type: 'fact', scope: 'project', scopeKey: A, author: 'local-migration', evidence,
+  })!;
+  const imported = saveFact('Installed the ChatMem Codex skill', 'On 2026-04-21, the skill was installed.');
+  const confirmed = saveFact('Updated another skill', 'On 2026-04-22, the user explicitly chose to retain this record.');
+  approveMemory(imported.id, 'chatmem-legacy-approval');
+  approveMemory(confirmed.id, 'user');
+  const handoff = createMemory({ subject: '旧版交接', claim: '保留这条旧版交接的原文。', type: 'handoff',
+    scope: 'project', scopeKey: A, author: 'local-migration', evidence })!;
+  setMeta('memory-import:chatmem:handoff:fixture', handoff.id);
+  const liveHandoff = createMemory({ subject: '手动交接', claim: '继续维护项目校验脚本。', type: 'handoff',
+    scope: 'project', scopeKey: A, author: 'clab-memory-mcp', evidence })!;
+
+  const project = readLocalProjectMemory(A);
+  ok(project.approved_memories.length === 1 && project.approved_memories[0]?.text === confirmed.claim,
+    '默认项目记忆跳过自动迁入的安装流水，保留人工确认');
+  ok(project.pending_count === 1 && listMemories({ status: 'candidate' })[0]?.id === liveHandoff.id,
+    '旧交接包归入资料，显式保存的交接仍可确认');
+  ok(memorySummary().byStatus.active === 1 && getMemory(imported.id)?.status === 'active',
+    '默认记忆统计排除旧流水，数据库原始记录保留');
+
+  const { documents } = readLocalProjectReferences(A);
+  ok(documents.some(doc => doc.name === '最近工作' && doc.text.endsWith('\n…')) &&
+    documents.some(doc => doc.text === imported.claim) && documents.some(doc => doc.text === handoff.claim),
+    '展开资料可查到旧 Wiki、安装流水和历史交接');
+  ok(!documents.some(doc => doc.name === '乙项目资料'), '项目资料按目录隔离');
+}
+
 // ── 汇总 ────────────────────────────────────────────────────────────
 try {
-  fs.rmSync(TMP, { recursive: true, force: true });
+  const target = fs.realpathSync(TMP);
+  if (path.dirname(target) === fs.realpathSync(os.tmpdir()) && path.basename(target).startsWith('clab-a98-')) {
+    fs.rmSync(target, { recursive: true, force: true });
+  }
 } catch {
   /* 临时目录删不掉不影响结论 */
 }

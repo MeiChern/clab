@@ -1,3 +1,4 @@
+import { CompactButton } from './CompactButton';
 import { useState } from 'react';
 import { 
   Dialog, 
@@ -355,10 +356,9 @@ export function AgentConfigDialog({
                               {/* A137：这里的 24 指**按钮**的 size="small"，不是 lucide 图标。
                                   图标按 A141 定档给 14：按钮本身 24，图标别再占满整行。
                                   别因为"看着小"就把按钮升 32：行内动作比行高还高会撑开每一行。 */}
-                              <Button 
+                              <CompactButton 
                                 variant="text" 
-                                shape="circle" 
-                                size="small"
+                                shape="circle"
                                 icon={<PencilLine size={14} />}
                                 onClick={() => handleEdit(agent)}
                               />
@@ -368,10 +368,9 @@ export function AgentConfigDialog({
                               onConfirm={() => handleDelete(agent.id)}
                             >
                               <Tooltip content={t('settings.agents.deleteTooltip')}>
-                                <Button 
+                                <CompactButton 
                                   variant="text" 
-                                  shape="circle" 
-                                  size="small"
+                                  shape="circle"
                                   icon={<Trash2 size={14} />}
                                 />
                               </Tooltip>

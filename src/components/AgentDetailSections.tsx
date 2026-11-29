@@ -1,15 +1,14 @@
 import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
-import { Loader2, RefreshCw } from 'lucide-react';
 import { InstallCard } from './InstallCard';
 import { VendorComponentRow } from './VendorComponentCard';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
 import { InfoHint } from './InfoHint';
-import { describeProbeFeedback, type AgentProbeFeedback } from '../agentProbe';
 import { describeProvenance, asProvenance } from '../../shared/provenance';
 import { subscribeCredentialChanges } from '../lib/credentialEvents';
 import { useAgentLogin } from '../agentLogin';
 import { agentStatusCopy } from '../agentStatusCopy';
+import { useTranslation } from '../i18n';
 import {
   AVAILABILITY_META,
   CAPABILITY_META,
@@ -17,7 +16,8 @@ import {
   EVENT_CAPABILITY_ORDER,
   REGION_META,
   SURFACE_META,
-  availabilityLabelOf,
+  agentEntryAction,
+  agentStatusViewOf,
   type AgentAccount,
   type RegisteredAgent,
 } from '../types';
@@ -56,9 +56,9 @@ export function AgentDetailSections({
   agent,
   onSelectAgent,
   onReprobe,
-  probing,
-  probeFeedback,
   onOpenCredential,
+  onPersonalAccountLogin,
+  onStartChat,
 }: {
   agent: RegisteredAgent;
   /**
@@ -66,12 +66,10 @@ export function AgentDetailSections({
    * A177：参数是 agentId，调用方只会探测**这一个**条目。
    */
   onReprobe?: (agentId: string) => void;
-  /** 当前 Agent 是否正在探测（按钮 loading + 禁用重复点击） */
-  probing?: boolean;
-  /** 当前 Agent 最近一次单探测的反馈（时间戳 / 耗时 / 失败原因） */
-  probeFeedback?: AgentProbeFeedback;
   /** 跳设置页对应凭据行（`method:'key'` 的条目用） */
   onOpenCredential?: (agentId: string) => void;
+  onPersonalAccountLogin?: () => void;
+  onStartChat?: (agent: RegisteredAgent) => void;
   /**
    * 点同族条目跳过去。**可选** —— 通讯录资料页能跳（`App` 直接换 `detailAgentId`），
    * 聊天里的详情弹窗跳不了（换了 Agent 就脱离了当前会话的上下文）。
@@ -79,19 +77,21 @@ export function AgentDetailSections({
    */
   onSelectAgent?: (agentId: string) => void;
 }) {
+  const { t } = useTranslation();
   const capabilities = agent.capabilities
     .map(cap => ({ key: cap, meta: CAPABILITY_META[cap] }))
     .filter((c): c is { key: typeof c.key; meta: NonNullable<typeof c.meta> } => !!c.meta);
 
-  /**
-   * D1-1：探测说 ready 但从未跑过真实检测（lastCanary 为空）——
-   * 状态显示降为「未验证」，不再声称「在线」。与 AgentDetailPanel
-   * 顶部徽标同一判定，两处口径必须一致（弹窗版共用本组件，随之统一）。
-   */
-  const unverifiedReady =
-    agent.status.availability === 'ready' && !agent.status.lastCanary;
+  const view = agentStatusViewOf(agent);
+  const entry = agentEntryAction(agent, view.key);
   /** 状态文案统一走 token 层：主行只有结论，解释性文字只在必要时出现 */
   const statusCopy = agentStatusCopy(agent);
+  const environmentStatus = agent.id === 'antigravity' && agent.status.installed
+    ? view.key === 'diag-network' || view.key === 'unreachable' ? 'agentDetail.environmentNetwork'
+      : entry === 'login' ? 'agentDetail.environmentLogin'
+      : view.key === 'ready' ? 'agentDetail.environmentReady'
+      : entry === 'chat' ? 'agentDetail.environmentUnconfirmed' : undefined
+    : undefined;
 
   /**
    * 账号与权益（A152）。按需拉 `/api/agents/:id/account`，不塞进名册接口 ——
@@ -155,8 +155,14 @@ export function AgentDetailSections({
   const isKeyOnly = agent.install?.method === 'key';
   const showInstallCard = isKeyOnly
     ? agent.status.availability === 'needs-auth'
-    : agent.status.availability === 'not-installed' ||
+    : entry === 'install' || agent.status.availability === 'not-installed' ||
       agent.status.availability === 'needs-setup';
+  const vendorComponent = (
+    !agent.status.sdkMissing && !(agent.id === 'claude' && agent.status.binaryPath) && <VendorComponentRow
+      agentId={agent.id}
+      onInstalled={onReprobe ? () => onReprobe(agent.id) : undefined}
+    />
+  );
 
   const hasIdentity = Boolean(
     agent.familyName ||
@@ -219,89 +225,35 @@ export function AgentDetailSections({
 
   return (
     <>
-      {/* 基本信息。D1-2（审查报告）：原来的「重新探测」是一整行操作，
-          夹在状态 / 版本 / 接入方式三行信息表中间 —— 信息卡里混操作行，
-          读的时候容易把它当成又一条字段。现在按钮移到卡头右侧
-          （探测反馈仍然在卡下方给一行，只有真有反馈时才出现）。 */}
-      <section className="mt-6 first:mt-0">
-        <div className="mb-2 flex items-center justify-between gap-3">
-          <h3 className="tc-section-title">基本信息</h3>
-          {onReprobe && (
-            <button
-              type="button"
-              className="tc-btn-secondary shrink-0"
-              onClick={() => onReprobe(agent.id)}
-              disabled={probing}
-              aria-busy={probing}
-              data-agent-reprobe
-              title="只探测当前条目，其他 Agent 的状态与时间戳保持不变"
-            >
-              {probing ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <RefreshCw size={14} />
-              )}
-              {probing ? '探测中…' : '重新探测'}
-            </button>
-          )}
-        </div>
+      <section className="mt-6 first:mt-0" data-agent-connection tabIndex={-1}>
+        <h3 className="tc-section-title mb-2">基本信息</h3>
         <div className={`tc-detail-rows overflow-hidden ${CARD}`} style={{ backgroundColor: 'var(--td-bg-color-container)' }}>
-          <DetailRow
-            label="状态"
-            // 状态词永远在第一位；结论与排查提示分层由 agentStatusCopy 统一裁定
-            // —— 它是所有 Agent 共用的唯一出口，新增适配器不必再各自拼句子。
-            value={
-              <span data-agent-unverified={unverifiedReady ? 'true' : undefined}>
-                {statusCopy.primary}
-                {statusCopy.detail && (
-                  <span
-                    className="mt-1 block text-secondary"
-                    style={{ color: 'var(--td-text-color-placeholder)' }}
-                    data-agent-status-detail
-                  >
-                    {statusCopy.detail}
-                  </span>
-                )}
-              </span>
-            }
-          />
-          {/* D1-1（审查报告）：探测说 ready 但从未真实检测过 → 「状态」行同步为
-              「未验证」（由 agentStatusCopy 统一裁决），这里不再重复第二条说明行：
-              「还没做过真实检测」这句由状态行的次级提示承担，避免同一件事说两遍。
-              未验证时行上仍带 `data-agent-unverified`，闸门据此断言。 */}
-          {/* 每个非 ready 的 Agent 都给一句「怎么恢复」：401/403 去重登、
-              429 是额度/限流、ENOENT 是没装好。文案由后端按 id 下发，
-              前端不做猜测（自建 Agent 也有兜底话术）。 */}
-          {agent.status.availability !== 'ready' && agent.recoveryHint && (
-            <DetailRow label="怎么恢复" value={agent.recoveryHint} />
+          {environmentStatus && (
+            <DetailRow label={t('agentDetail.environment')} value={<span data-agent-environment>{t(environmentStatus)}</span>} />
           )}
-          {/* A177 探测反馈：按钮已上移到卡头，反馈结果仍贴在卡下方 ——
-              只在「正在探测 / 有反馈」时出现，空闲时不占一行。 */}
-          {onReprobe && (probing || probeFeedback) && (
-            <div
-              className={`${ROW_X} ${ROW_Y} border-t`}
-              style={{ borderColor: 'var(--tc-edge)' }}
-              data-agent-probe-row
-            >
-              <div
-                className="text-secondary break-words"
-                style={{ color: 'var(--td-text-color-placeholder)' }}
-                data-agent-probe-result
-                data-agent-probe-state={
-                  probing ? 'probing' : probeFeedback?.state === 'done' ? 'done' : 'idle'
-                }
-              >
-                {probing
-                  ? describeProbeFeedback({ state: 'probing' })
-                  : describeProbeFeedback(probeFeedback) || ''}
-              </div>
-            </div>
+          {entry === 'details' && statusCopy.detail && (
+            <DetailRow label={t('agentDetail.connectionDetails')} value={<span data-agent-status-detail>{statusCopy.detail}</span>} />
+          )}
+          {agent.status.desktopInstallations?.length ? (
+            <DetailRow label={t('agentDetail.detectedDesktopApps')} value={
+              <ul className="space-y-2">
+                {agent.status.desktopInstallations.map(({ name, path }) => (
+                  <li key={path}>
+                    <span className="block">{name}</span>
+                    <span className="block break-all text-secondary">{path}</span>
+                  </li>
+                ))}
+              </ul>
+            } />
+          ) : null}
+          {agent.status.desktopSignedIn && view.key !== 'cli-auth-required' && (
+            <DetailRow label={t('agentDetail.desktopApp')} value={t('agentDetail.desktopSignedIn')} />
           )}
           {/* 需要登录时给一个一键入口。
               地址由探测以结构化字段给出，不从文案里抠 URL；
               target=_blank 会被主进程的 setWindowOpenHandler 转交
               系统浏览器打开（不在应用内开新窗口）。 */}
-          {agent.status.availability === 'needs-auth' && agent.status.authUrl && (
+          {entry === 'login' && !agent.login && agent.status.authUrl && (
             <div className={`${ROW_X} ${ROW_Y}`}>
               <button
                 type="button"
@@ -323,11 +275,16 @@ export function AgentDetailSections({
               )}
             </div>
           )}
+          {entry === 'login' && !agent.login && !agent.status.authUrl && (
+            <p className={`${ROW_X} ${ROW_Y} text-body`} data-agent-login-guide tabIndex={-1}>
+              {(agent.kind === 'cli' && agent.recoveryHint) || t('agentDetail.loginGuide', { name: agent.name })}
+            </p>
+          )}
           <DetailRow
             label="版本"
             value={agent.status.version ? `v${agent.status.version}` : '未上报'}
           />
-          <DetailRow label="接入方式" value={kindLabel(agent.kind)} />
+          <DetailRow label="接入方式" value={kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection'))} />
           {/* A71：没装（或装了起不来）时仍由「获取」卡片承担具体安装说明；
               已装状态的接入方式只留结论，不再重复一段灰色散文。 */}
           {/* A71：没装（或装了起不来）时，把「接入说明」这句散文升级成「获取」卡片。
@@ -341,7 +298,9 @@ export function AgentDetailSections({
                  「边界保险」档。安装卡有自己的底色，不需要 10% 的墨线。 */
               style={{ borderColor: 'var(--tc-edge)' }}
               data-agent-install
+              tabIndex={-1}
             >
+              {agent.id === 'antigravity' && vendorComponent}
               {/* A222：删掉「获取」这个常驻小标签 —— 下面那张卡有命令、有安装
                   按钮、有来源核实，布局本身已经说清这是什么，不需要再挂个标题。 */}
               <InstallCard
@@ -355,22 +314,18 @@ export function AgentDetailSections({
             </div>
           )}
 
-          {/* 瘦身批次 2：Codex / Claude 的运行组件按需下载。
-              组件已就绪或不适用时本行返回 null，其他 Agent 布局不变。 */}
-          <VendorComponentRow
-            agentId={agent.id}
-            onInstalled={onReprobe ? () => onReprobe(agent.id) : undefined}
-          />
+          {agent.id !== 'antigravity' && vendorComponent}
 
           {/* key 类 Agent：就地凭据配置（取 / 存 / 清 + 连通性 + 模型）。
               不论 availability 是什么都显示 —— 已配置时用户可能想换 Key 或
               测连通性，未配置时这就是唯一入口。编辑器与设置页「登录配置」
               是同一块代码、同一份数据。 */}
-          {isKeyOnly && (
+          {(isKeyOnly || agent.apiKeyOnly) && (
             <div
               className="border-t"
               style={{ borderColor: 'var(--tc-edge)' }}
               data-agent-credential-inline
+              tabIndex={-1}
             >
               {/* A222：同理删掉「凭据配置」小标签；编辑器自己的输入框标签
                   已经说明这一块管什么。 */}
@@ -378,8 +333,16 @@ export function AgentDetailSections({
                 <AgentCredentialEditor
                   agentId={agent.id}
                   onSaved={onReprobe ? () => onReprobe(agent.id) : undefined}
+                  onStartChat={onStartChat}
                 />
               </div>
+            </div>
+          )}
+          {onPersonalAccountLogin && (
+            <div className={`${ROW_X} ${ROW_Y} border-t`} style={{ borderColor: 'var(--tc-edge)' }}>
+              <button type="button" className="tc-btn-secondary" onClick={onPersonalAccountLogin}>
+                {t('agentDetail.googlePersonalLogin')}
+              </button>
             </div>
           )}
         </div>
@@ -913,7 +876,7 @@ export function DetailRow({
 }
 
 /** 接入形态的人话表述。原始 kind 是 sdk/cli/acp 这种实现细节，用户看不懂。 */
-export function kindLabel(kind: string): string {
+export function kindLabel(kind: string, apiLabel = 'API 接入'): string {
   switch (kind) {
     case 'sdk':
       return 'SDK 接入';
@@ -921,6 +884,8 @@ export function kindLabel(kind: string): string {
       return 'CLI 子进程';
     case 'acp':
       return 'ACP 协议';
+    case 'http':
+      return apiLabel;
     default:
       return '未接入';
   }

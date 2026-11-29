@@ -3,7 +3,7 @@
  *
  * 层次：
  *   [F] 服务端实跑 —— 自定义回声 CLI + 假登录命令（node）：
- *       登录进程退出 → 自动 canary 复检闭环（真实通道跑通）；
+ *       登录进程退出 → 自动检查本机连接；
  *       def.login 缺失 → startLogin 拒绝（没有按钮好过有假按钮）
  *   [S] 源码契约 —— opencode 已核实登录命令（含溯源字段）、退出自动复检接线、
  *       端点存在、不经 shell（spawn shell:false）
@@ -63,7 +63,7 @@ const MUTATIONS: Record<string, { file: string; apply: (src: string) => string }
   // 坏形态①：登录退出后不再自动复检——闭环断裂，名册不会自己点亮
   'no-closure': {
     file: 'server/agents/loginRunner.ts',
-    apply: src => src.replace('void runCanary(agentId)', 'void Promise.resolve()'),
+    apply: src => src.replace('void registry.probeOne(agentId, true)', 'void Promise.resolve()'),
   },
   // 坏形态②：没有 login 表也能拉起——等于对没核实过的 Agent 画假按钮
   'no-guard': {
@@ -77,16 +77,20 @@ function contracts(mutate?: (src: string, file: string) => string): void {
 
   check('opencode 的登录命令已核实（command + 溯源字段齐全）', () => {
     const src = S('server/agents/definitions.ts');
-    assert.ok(src.includes("command: 'opencode',\n      args: ['auth', 'login'],"), 'opencode login 命令缺失');
+    assert.match(src, /command: 'opencode',\s+args: \['auth', 'login'\],/, 'opencode login 命令缺失');
     assert.ok(src.includes("checkedFrom: '本机 opencode auth login --help"), '缺溯源（checkedFrom）');
   });
 
+  check('Antigravity 使用官方 ACP 登录命令', () => {
+    assert.match(S('server/agents/definitions.ts'), /command: 'agy',\s+args: \['acp', '--login'\],/);
+    assert.match(S('server/agents/loginRunner.ts'), /managedComponent \? resolveAcpBin\(def\)/);
+  });
+
   if (!probe || probe === 'no-closure') {
-    check('登录退出后必须自动 canary 复检（闭环）', () => {
+    check('登录退出后自动检查本机连接', () => {
       const src = S('server/agents/loginRunner.ts');
-      // 必须是**调用点**（void runCanary(agentId)），不是 import 里的字样
-      assert.match(src, /void runCanary\(agentId\)/, '退出路径未接 canary');
-      assert.ok(src.includes('复检'), '复检语义缺失');
+      assert.match(src, /void registry\.probeOne\(agentId, true\)/, '退出后需使用新凭据检查连接');
+      assert.doesNotMatch(src, /runCanary\(/, '登录完成后不需要再发测试消息');
     });
   }
 
@@ -114,12 +118,12 @@ async function serverRoundTrip(): Promise<void> {
   console.log('\n[F] 服务端实跑（临时 data 目录 + 假登录命令）');
 
   const { registry } = await import('../server/agents/registry.js');
-  const { registerCustomDefs } = await import('../server/agents/definitions.js');
+  const { findDef, registerCustomDefs } = await import('../server/agents/definitions.js');
   const { customCliSpecToDefinition } = await import('../server/agents/customCliAgents.js');
   const { startLogin, getLoginState, stopLogin } = await import('../server/agents/loginRunner.js');
   const node = process.execPath;
 
-  // 回声 Agent（canary 用）：登录命令是另一个假的 node 进程
+  // 假登录命令与 CLI 各用一个 node 进程。
   const spec = {
     id: 'customcli-lr',
     name: '登录测试',
@@ -142,7 +146,7 @@ async function serverRoundTrip(): Promise<void> {
   registry.registerCustom(def);
   await registry.probeOne(spec.id, true);
 
-  const waitState = async (pred: (s: { running: boolean; exitCode: number | null }) => boolean, ms: number) => {
+  const waitState = async (pred: (s: ReturnType<typeof getLoginState>) => boolean, ms: number) => {
     const deadline = Date.now() + ms;
     for (;;) {
       const st = getLoginState();
@@ -158,22 +162,16 @@ async function serverRoundTrip(): Promise<void> {
     assert.ok('error' in r, '应拒绝');
   });
 
-  await checkAsync('login：拉起 → 退出 → 自动 canary 复检（闭环）', async () => {
+  await checkAsync('login：登录完成后刷新本机状态', async () => {
+    const previous = registry.get(spec.id)?.status.probedAt;
     const r = startLogin(spec.id);
     assert.ok('started' in r && r.started, `应启动：${JSON.stringify(r)}`);
-    // 等登录进程退出（约 0.5s）+ canary 复检（回声 CLI ~2s）
-    const st = await waitState(s => !s.running && s.exitCode === 0, 8000);
+    const st = await waitState(s => !s.running && !s.rechecking && s.exitCode === 0, 8000);
     assert.equal(st.exitCode, 0, `登录进程应正常退出，实际 ${st.exitCode}`);
-    // 复检是异步的，再等 lastCanary 出现 ok 结论
-    const deadline = Date.now() + 15000;
-    for (;;) {
-      const info = registry.get(spec.id);
-      if (info?.status.lastCanary?.state === 'ok') break;
-      if (Date.now() > deadline) throw new Error(`15s 内未收到复检结论：${JSON.stringify(info?.status.lastCanary)}`);
-      await new Promise(r2 => setTimeout(r2, 300));
-    }
     const info = registry.get(spec.id);
-    assert.equal(info!.status.lastCanary!.state, 'ok', '复检应通过（回声 Agent 通道正常）');
+    assert.equal(info?.status.availability, 'ready');
+    assert.notEqual(info?.status.probedAt, previous);
+    assert.equal(info?.status.lastCanary, undefined);
     stopLogin();
   });
 
@@ -183,6 +181,95 @@ async function serverRoundTrip(): Promise<void> {
     const r2 = startLogin(spec.id);
     assert.ok('started' in r2 && r2.started === false, '同一 Agent 运行中再点应幂等');
     stopLogin();
+  });
+
+  await checkAsync('浏览器登录：ACP 授权完成后复检，并在复检完成前保持等待状态', async () => {
+    const stopped = await waitState(s => !s.running && !s.rechecking, 12_000);
+    assert.ok(!stopped.running && !stopped.rechecking);
+    const previous = registry.get(spec.id)?.status.probedAt;
+    const rpcScript = `
+      const assert = require('node:assert/strict');
+      const {createInterface} = require('node:readline');
+      createInterface({input:process.stdin}).on('line', line => {
+        const request = JSON.parse(line);
+        const reply = result => console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,result}));
+        if (request.method === 'initialize') {
+          reply({authMethods:[{id:'oauth-personal'}]});
+        } else if (request.method === 'authenticate') {
+          assert.equal(request.params.methodId, 'oauth-personal');
+          assert.equal(process.env.NO_BROWSER, undefined);
+          reply(null);
+        }
+      });
+    `;
+    def.login = {
+      command: node, args: ['-e', rpcScript], acpMethodId: 'oauth-personal',
+      checkedAt: '2026-11-28', checkedFrom: 'ACP 授权测试',
+    };
+    const started = startLogin(spec.id);
+    assert.ok('started' in started && started.started && !started.pty);
+    stopLogin('different-agent');
+    const done = await waitState(s => !s.running && !s.rechecking, 15_000);
+    assert.equal(done.exitCode, 0);
+    assert.equal(done.rechecking, false);
+    const checked = registry.get(spec.id)?.status;
+    assert.equal(checked?.availability, 'ready');
+    assert.notEqual(checked?.probedAt, previous, '完成授权后刷新名册');
+    assert.equal(checked?.lastCanary, undefined);
+  });
+
+  await checkAsync('Qoder：复用已确认登录，只在缺少授权时打开官方页面', async () => {
+    const qoder = findDef('qoder')!;
+    const originalLogin = qoder.login!;
+    const originalGet = registry.get.bind(registry);
+    const originalProbe = registry.probeOne.bind(registry);
+    const agent = originalGet('qoder')!;
+    let signedIn = true;
+    let modelsVerified = true;
+    const info = () => ({
+      ...agent,
+      status: {
+        ...agent.status,
+        binaryPath: node,
+        availability: signedIn ? 'ready' as const : 'needs-auth' as const,
+        credentialVerified: signedIn && modelsVerified ? true as const : undefined,
+      },
+    });
+    registry.get = id => id === 'qoder' ? info() : originalGet(id);
+    registry.probeOne = async (id, force) => id === 'qoder' ? info() : originalProbe(id, force);
+    qoder.login = {
+      ...originalLogin,
+      args: ['-e', 'console.log("  https://qoder.com/device/selectAccounts?state=fixture"); setTimeout(() => process.exit(), 800)'],
+    };
+    try {
+      startLogin('qoder', 'existing');
+      const existing = await waitState(s => !s.running, 3000);
+      assert.equal(existing.connectionVerified, true);
+      assert.equal(existing.browserAuthUrl, undefined);
+
+      signedIn = false;
+      startLogin('qoder', 'new');
+      stopLogin('qoder', 'existing');
+      const waiting = await waitState(s => Boolean(s.browserAuthUrl), 3000);
+      assert.equal(waiting.running, true, '旧弹窗的取消请求不能结束当前授权');
+      assert.equal(waiting.browserAuthUrl, 'https://qoder.com/device/selectAccounts?state=fixture');
+      assert.equal(waiting.output, '', '授权地址不能出现在通用终端输出里');
+      signedIn = true;
+      modelsVerified = false;
+      const authorized = await waitState(s => !s.running && !s.rechecking, 5000);
+      assert.equal(authorized.connectionVerified, true, '官方登录成功，名册变为可用后弹窗应同步');
+      assert.equal(authorized.browserAuthUrl, undefined);
+
+      startLogin('qoder', 'reuse');
+      const reused = await waitState(s => !s.running, 3000);
+      assert.equal(reused.connectionVerified, true, '模型列表未返回时，仍可复用已保存的登录');
+      assert.equal(reused.browserAuthUrl, undefined);
+    } finally {
+      stopLogin('qoder');
+      registry.get = originalGet;
+      registry.probeOne = originalProbe;
+      qoder.login = originalLogin;
+    }
   });
 
   // 清理

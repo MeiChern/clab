@@ -6,11 +6,16 @@
  */
 
 import type { AgentDescriptor, AgentEvent, AgentInstall, SendContext } from './types.js';
+import type { VendorComponentId } from './vendorComponents.js';
+import { CLAUDE_SDK_INSTALL_HINT, CLAUDE_SDK_PACKAGE } from './claudeSdkLocator.js';
+import { CLAUDE_STDIO_APPROVAL_ARGS } from './adapters/claude-control.js';
 import type { ScenarioTool } from '../../shared/scenarios.js';
 import type { EventSource } from '../../shared/blocks.js';
 import { codexSandboxFor } from './permissions.js';
 import { mcpArgsFor, skillArgsFor } from '../extensions/distribute.js';
 import { kbMcpArgsFor, KB_MCP_ALLOWED_TOOL_IDS } from '../kb/tool.js';
+import { PROVIDER_CONTACT_DEFS, PROVIDER_CONTACT_HOSTS } from './provider-contacts.js';
+import { isOpenCodeFreeModel } from './opencode-free-limit.js';
 
 /**
  * Claude Code 系（claude / cursor-agent）的 stream-json 行映射。
@@ -103,11 +108,13 @@ export interface CliSpec {
    *   - 'text'        原样当文本（会流式吐出来）
    *   - 'jsonl'       每行一个 JSON（流式事件）
    *   - 'json-object' 整个 stdout 是**一个** JSON 对象，进程结束时整体解析
-   *                   （ZCode `--json` 就是这种：结束时一次性给
+   *                   （旧版 ZCode `--json` 就是这种：结束时一次性给
    *                   `{sessionId, response, usage}`。逐行解析会把
    *                   漂亮打印的多行 JSON 全当成纯文本显示出来。）
    */
   parse: 'text' | 'jsonl' | 'json-object';
+  /** 已探测到旧 CLI 版本时，可选用该版本支持的输出参数和解析方式。 */
+  legacyOutput?(version: string): Pick<CliSpec, 'parse' | 'buildArgs'> | undefined;
   /**
    * A206：该 CLI **自己的**日志目录（相对用户主目录可用 `~` 写法）。
    *
@@ -329,6 +336,17 @@ export interface AgentDefinition {
    */
   acp?: {
     args?: string[];
+    managedComponent?: VendorComponentId;
+    probeSession?: boolean;
+    resumeSessions?: boolean;
+    clientApprovesFullAccess?: boolean;
+    sessionOptions?: {
+      model: string;
+      reasoning: string;
+      defaultReasoning?: string;
+      mode: string;
+      modes: Partial<Record<PermissionMode, string>>;
+    };
     /**
      * 追加环境变量（在 `process.env` 与启动垫片 env 之后合并）。
      * DSH 需要 `ELECTRON_RUN_AS_NODE=1`：让桌面 exe 以 node 模式跑 cli.js，
@@ -355,6 +373,8 @@ export interface AgentDefinition {
   login?: {
     command: string;
     args?: string[];
+    /** 通过 ACP 请求厂商在系统浏览器中完成授权。 */
+    acpMethodId?: string;
     /** 装完/登完之后用户该知道什么（如实一句话） */
     note?: string;
     checkedAt: string;
@@ -446,6 +466,8 @@ export interface AgentDefinition {
   credential?: {
     /** 变量名候选（按优先级；第一个用于写入） */
     keyEnv: string[];
+    /** 模型直连可在请求时读取保存的 Key，避免将其传给其他 Agent 的子进程。 */
+    injectEnv?: false;
     /**
      * 可选的接入地址变量（部分 CLI/服务支持自定义网关）。
      * 例如 gemini CLI 读 `GOOGLE_GEMINI_BASE_URL`。
@@ -570,7 +592,7 @@ function makeQoderCliArgs(agentId: string) {
     /* A176：知识库 kb.search。与扩展分发同机制（`--mcp-config`），
        但配置文件单独命名，避免两条线程互相覆盖；sessionId 由 CLI 子进程
        继承的环境变量注入，不落盘。 */
-    args.push(...kbMcpArgsFor(agentId));
+    if (ctx.historySearchTool) args.push(...kbMcpArgsFor(agentId));
     /* P5-D：OPC 共享技能。同样零写入 —— 聚合 plugin 壳 + 把镜像**拷贝**进
        `data/extensions/clab-skill-plugin/skills/`，经 `--plugin-dir` 传入。
        qoder-cli 会自动扫描 plugin 内的 skills/ 子目录。 */
@@ -672,7 +694,7 @@ function claudeAllowedTools(tools: readonly ScenarioTool[] | undefined): string[
   return names.size > 0 ? [...names] : null;
 }
 
-// ============= A65：pi / Antigravity CLI / Kimi Code CLI 的行映射 =============
+// ============= A65：pi / Kimi Code CLI 的行映射 =============
 
 /**
  * pi（`@earendil-works/pi-coding-agent`）的 `--mode json` 事件流。
@@ -747,87 +769,6 @@ function mapPiLine(obj: unknown): AgentEvent | AgentEvent[] | null {
 }
 
 /**
- * Antigravity CLI（`agy`）的 `--output-format stream-json` 事件流。
- *
- * 依据：官方 headless 文档（antigravity.google/docs/cli/headless）逐字给出的
- * 三类事件与字段；本机 1.1.20 实测 `agy --help` 的 flag 集合与之一致。
- *
- * 行形状（真实）：
- *   {"event":"init","conversation_id":"...","init":{"cwd":"...","tools":[...],"permission_mode":"request-review"}}
- *   {"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"...","usage":{...}}}
- *   {"event":"step_update","step_update":{"step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{...},"output":"..."}}}
- *   {"event":"result","result":{"status":"SUCCESS","response":"...","usage":{"total_tokens":11007}}}
- *
- * ⚠️ 两个必须记住的细节：
- *   1. 文本是 `text_delta` **增量**，ACTIVE 与 DONE 都会带（短回复只有 DONE 那一条）；
- *      所以要无条件拼接，不能只认某一种 state。
- *   2. `result.response` 是**整轮全文**。若已经拼过 delta 再发它，正文会重复一遍 ——
- *      因此只在「一个 delta 都没收到」时才用它兜底（有状态映射器负责判断）。
- */
-function createAgyMapper(): (obj: unknown) => AgentEvent | AgentEvent[] | null {
-  let sawText = false;
-  return obj => {
-    const o = obj as any;
-    if (!o || typeof o !== 'object') return null;
-
-    if (o.event === 'step_update') {
-      const s = o.step_update ?? {};
-      const events: AgentEvent[] = [];
-
-      if (typeof s.text_delta === 'string' && s.text_delta) {
-        sawText = true;
-        events.push({ type: 'text', content: s.text_delta });
-      }
-
-      // 工具步骤在 DONE 时一次性给全（参数 + 输出），拆成「调用 + 结果」两个事件
-      if (s.step_type === 'tool' && s.state === 'DONE') {
-        const info = s.tool_info ?? {};
-        const id = `agy-step-${String(s.step_index ?? '')}`;
-        const failed = !!info.error;
-        events.push({
-          type: 'tool',
-          id,
-          name: String(info.name ?? s.tool_name ?? 'tool'),
-          input: info.parameters,
-        });
-        events.push({
-          type: 'tool_result',
-          toolId: id,
-          content: failed
-            ? String(info.error?.message ?? info.error?.type ?? '工具执行失败')
-            : typeof info.output === 'string'
-              ? info.output
-              : JSON.stringify(info.output ?? ''),
-          isError: failed,
-        });
-      }
-
-      return events.length ? events : null;
-    }
-
-    if (o.event === 'result') {
-      const r = o.result ?? {};
-      if (typeof r.status === 'string' && r.status !== 'SUCCESS') {
-        return {
-          type: 'error',
-          message: String(r.error ?? `Antigravity 本轮状态 ${r.status}`),
-        };
-      }
-      const events: AgentEvent[] = [];
-      if (!sawText && typeof r.response === 'string' && r.response) {
-        events.push({ type: 'text', content: r.response });
-      }
-      const tokens = Number(r.usage?.total_tokens ?? 0);
-      if (tokens > 0) events.push({ type: 'usage', tokens });
-      return events.length ? events : null;
-    }
-
-    // init 只用于取 conversation_id（见 extractResumeToken），不产生内容
-    return null;
-  };
-}
-
-/**
  * Kimi Code CLI（`kimi -p --output-format stream-json`）的行映射。
  *
  * 依据分两半，必须分清（不能把文档当成实测）：
@@ -897,9 +838,6 @@ function mapKimiLine(obj: unknown): AgentEvent | AgentEvent[] | null {
 
 /** pi 的 `--thinking` 取值（`pi --help` 实测：off,minimal,low,medium,high,xhigh,max） */
 const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-
-/** agy 的 `--effort` 取值（官方 headless 文档：low|medium|high，只有三档） */
-const AGY_EFFORT_LEVELS = ['low', 'medium', 'high'];
 
 // ============= 定义表 =============
 
@@ -1053,6 +991,64 @@ export function createCodexLineageMapper(errorLabel: string): (obj: unknown) => 
   };
 }
 
+function zcodeArgs(prompt: string, ctx: SendContext, outputArgs: string[]): string[] {
+  // 模型由 ZCode 自己的配置决定。
+  const args = ['--prompt', prompt, ...outputArgs, '--no-color'];
+  if (ctx.cwd) args.push('--cwd', ctx.cwd);
+  const mode = ctx.permissionMode;
+  const disabled = ctx.allowedTools?.length === 0 ? ['Agent', 'Read', 'Bash', 'Execute', 'WebSearch', 'WebFetch'] : [];
+  if (mode === 'plan') disabled.push('ExitPlanMode');
+  if (disabled.length) args.push('--disallowed-tools', disabled.join(' '));
+  args.push(
+    '--mode',
+    mode === 'plan' ? 'plan' : mode === 'acceptEdits' ? 'edit' : mode === 'bypassPermissions' ? 'yolo' : 'build'
+  );
+  if (ctx.resumeToken) args.push('--resume', ctx.resumeToken);
+  return args;
+}
+
+function createZCodeMapper() {
+  let sawTextDelta = false;
+  return (obj: unknown): AgentEvent | AgentEvent[] | null => {
+    if (!obj || typeof obj !== 'object') return null;
+    const line = obj as {
+      type?: string;
+      eventId?: string;
+      sessionId?: string;
+      payload?: { kind?: string; delta?: string; error?: { message?: string } };
+      response?: string;
+      is_error?: boolean;
+      error?: string;
+      usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+    };
+
+    if (line.type === 'model.streaming') {
+      const { kind, delta } = line.payload ?? {};
+      if (kind !== 'text_delta' || typeof delta !== 'string' || !delta) return [];
+      sawTextDelta = true;
+      return { type: 'text', content: delta };
+    }
+    if (line.type === 'turn.failed' && typeof line.payload?.error?.message === 'string') {
+      return { type: 'error', message: line.payload.error.message };
+    }
+    // 事件信封还包含回放快照及内部状态。只用正文增量与最终汇总。
+    if (line.eventId) return [];
+    if (line.type !== 'result' && typeof line.sessionId !== 'string' && !line.is_error) return null;
+    if (line.is_error) {
+      return { type: 'error', message: String(line.error ?? line.response ?? 'ZCode 执行失败') };
+    }
+
+    const events: AgentEvent[] = [];
+    if (!sawTextDelta && typeof line.response === 'string' && line.response) {
+      events.push({ type: 'text', content: line.response, fullMessage: true });
+    }
+    const u = line.usage;
+    const tokens = Number(u?.totalTokens ?? 0) || Number(u?.inputTokens ?? 0) + Number(u?.outputTokens ?? 0);
+    if (tokens > 0) events.push({ type: 'usage', tokens });
+    return events;
+  };
+}
+
 const RAW_DEFS: AgentDefinition[] = [
   // ---------- 首批就绪 ----------
   {
@@ -1177,6 +1173,7 @@ const RAW_DEFS: AgentDefinition[] = [
         // `--json`：输出 JSONL 事件流（thread/turn/item）。不加就退化成纯文本，
         // 工具与思考永远进不了 UI —— 这是 codex 之前「只有一坨文字」的根因。
         const args = ['exec', '--skip-git-repo-check', '--json'];
+        if (ctx.liveWebSearch) args.push('-c', 'web_search="live"');
         if (ctx.model) args.push('-m', ctx.model);
         // P4-5：权限模式必须落到 codex 的沙箱策略上。
         // 之前这里完全忽略 permissionMode —— 于是「问答」场景（plan = 只读）配 codex 时，
@@ -1228,23 +1225,21 @@ const RAW_DEFS: AgentDefinition[] = [
       name: 'Gemini',
       vendor: 'Google',
       kind: 'cli',
-      // 与 antigravity **同族同账号**（都是 Google 账号），差别是代际不是区域：
-      // Google 官方在 Gemini CLI 文档里直接写「未针对最新模型优化，建议用 Antigravity CLI」。
-      // 同族不等于同一形态：两条都是 CLI，所以是两个条目而不是一个。
       family: 'google',
       familyName: 'Google',
       surface: 'cli',
       region: 'intl',
       regionName: '国际站',
-      authScope: 'google',
-      authScopeName: 'Google 账号',
+      authScope: 'google-ai-studio',
+      authScopeName: 'Google AI Studio API Key',
+      apiKeyOnly: true,
       capabilities: ['chat', 'code', 'write', 'search'],
       eventCapabilities: ['tool', 'usage'],
       description: 'Google 官方 CLI Agent，上下文窗口大，适合长文档分析与方案评审',
       icon: 'gemini',
       color: '#3C3489',
       command: 'gemini',
-      installHint: 'npm i -g @google/gemini-cli，并设置 GEMINI_API_KEY',
+      installHint: 'npm i -g @google/gemini-cli，安装后填写 Google AI Studio API Key',
     },
     cli: {
       bin: 'gemini',
@@ -1330,19 +1325,14 @@ const RAW_DEFS: AgentDefinition[] = [
     backendHosts: ['generativelanguage.googleapis.com'],
     // 若用户填了网关地址，可达性按网关判（否则填了也仍报「不可达」）
     backendHostOverrideEnv: 'GOOGLE_GEMINI_BASE_URL',
-    // 本机实测：~/.gemini/settings.json 声明了 selectedType=gemini-api-key，
-    // 但 GEMINI_API_KEY 未设置、也无 oauth_creds.json → 判定为未登录
     authEnvs: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
-    authFiles: ['.gemini/oauth_creds.json'],
+    probeBudgetMs: 10_000,
     // A30：可在设置页填 Key（与 CLI 的 `export GEMINI_API_KEY=...` 等价），
     // 并可填 GOOGLE_GEMINI_BASE_URL 指向可达的 Gemini 兼容网关
     credential: {
       keyEnv: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
       baseUrlEnv: 'GOOGLE_GEMINI_BASE_URL',
-      // A105：gemini-cli 有两条登录路 —— API Key，或在终端跑 `gemini` 走
-      // Google 账号 OAuth（凭据写 ~/.gemini/oauth_creds.json）。只写 Key
-      // 那条，用户会以为「登录过 Google 账号」不算数，从而反复重登。
-      hint: 'Google AI Studio 申请 API Key，或在终端运行 gemini 完成 Google 账号 OAuth 登录；若官方端点不可达，可在「接入地址」填兼容网关',
+      hint: '在 Google AI Studio 创建 API Key。使用 Google 个人账号时，请选择 Antigravity。',
     },
   },
   {
@@ -1401,6 +1391,7 @@ cli: {
         // 所以 `ctx.reasoningEffort` 在这里没有落点。若某个模型本身不支持
         // 思考，CLI 不会报错，只是不发事件 —— 前端据此什么都不渲染。
         const args = ['run', '--format', 'json', '--thinking'];
+        if (isOpenCodeFreeModel(ctx.model)) args.push('--print-logs', '--log-level', 'ERROR');
         if (ctx.resumeToken) args.push('--session', ctx.resumeToken);
         if (ctx.model) args.push('-m', ctx.model);
         args.push(prompt);
@@ -1505,6 +1496,15 @@ cli: {
       'GEMINI_API_KEY',
     ],
     authFiles: ['.local/share/opencode/auth.json'],
+    probeBudgetMs: 6_000,
+    extraPaths: ['~/.opencode/bin', '~/.local/bin'],
+    shortcutNames: ['OpenCode.lnk'],
+    engineCandidates: [
+      '{root}\\resources\\opencode-cli.exe',
+      '%LOCALAPPDATA%\\Programs\\OpenCode\\resources\\opencode-cli.exe',
+      '%ProgramFiles%\\OpenCode\\resources\\opencode-cli.exe',
+      '%ProgramFiles(x86)%\\OpenCode\\resources\\opencode-cli.exe',
+    ],
     // 逐个真实调用验证过能返回文本的模型（`opencode run -m <id>`）。
     // 只列验证过的：列一个跑不通的，等于把失败甩给用户。
     models: [
@@ -1514,7 +1514,7 @@ cli: {
       'minimax-cn-coding-plan/MiniMax-M3.1-Flash',
       'opencode/deepseek-v4.1-flash-free',
     ],
-    defaultModel: 'minimax-cn-coding-plan/MiniMax-M3.1-Flash',
+    defaultModel: 'opencode/deepseek-v4.1-flash-free',
   },
 
   // ---------- 待接入 ----------
@@ -1529,8 +1529,9 @@ cli: {
       surface: 'cli',
       region: 'intl',
       regionName: '国际站',
-      authScope: 'anthropic',
-      authScopeName: 'Anthropic 账号',
+      authScope: 'anthropic-console',
+      authScopeName: 'Claude Console API Key',
+      apiKeyOnly: true,
       capabilities: ['chat', 'code', 'write', 'tools'],
       description: 'Anthropic 官方编码 Agent，长文本与代码理解见长',
       eventCapabilities: ['thinking', 'tool', 'usage', 'cost'],
@@ -1543,7 +1544,7 @@ cli: {
       // 若日后再遇到同样症状（claude --version 报 native binary not installed），
       // 修复命令：在 node_modules/@anthropic-ai/claude-code 下
       // npm i @anthropic-ai/claude-code-win32-x64@<版本> --no-save && node install.cjs
-      installHint: '需要登录：运行 claude 后执行 /login（本机暂无凭据，无法代登录）',
+      installHint: '安装 Claude 运行组件并填写 Claude Console API Key',
     },
     /**
      * A156：改走官方 `@anthropic-ai/claude-agent-sdk`（自带平台二进制）。
@@ -1552,20 +1553,21 @@ cli: {
      * 都直接读 `def.cli`，它是这两条通道的对照基线，不是死代码。
      */
     sdk: { provider: 'claude' },
+    login: {
+      command: 'claude', args: ['auth', 'login'],
+      checkedAt: '2026-11-29', checkedFrom: '本机 Claude Code 2.1.284 的 auth 子命令帮助',
+    },
     cli: {
       bin: 'claude',
       buildArgs: (prompt, ctx) => {
-        // stream-json 才能拿到 content blocks（thinking / tool_use）；
-        // `-p` 模式下 claude 要求 stream-json 必须配 --verbose，缺了直接报错。
-        const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
-        // A106：双向模式（本条目 bidi: true 时适配器会注入 inputFormat）。
-        // stdin 保持打开，权限请求经 control 协议逐次问我们 —— 见
-        // adapters/cli.ts 的 control 处理与 adapters/claude-control.ts。
         const bidi = ctx.inputFormat === 'stream-json';
-        if (bidi) args.push('--input-format', 'stream-json');
-        // 权限模式落到 --permission-mode（claude 2.1.291 --help 实测六个取值，
-        // 此前完全没用过这个开关，「只读」在 claude 身上也是空承诺）。
-        args.push('--permission-mode', claudeApproval(ctx.permissionMode));
+        const args = ['-p', ...(bidi ? [] : [prompt]), '--output-format', 'stream-json', '--verbose'];
+        if (bidi) {
+          // Keep vendor rules and user allowlists from skipping the Clab permission bridge.
+          args.push(...CLAUDE_STDIO_APPROVAL_ARGS);
+        }
+        args.push('--permission-mode', claudeApproval(bidi && ctx.permissionMode !== 'plan' ? 'default' : ctx.permissionMode));
+        if (ctx.systemPrompt) args.push('--append-system-prompt', ctx.systemPrompt);
         if (ctx.model) args.push('--model', ctx.model);
         // A106：`-r/--resume <session-id>`（claude --help 实测）。
         // 位置有讲究：必须在 --allowedTools **之前** —— 那是 variadic，
@@ -1573,7 +1575,7 @@ cli: {
         if (ctx.resumeToken) args.push('--resume', ctx.resumeToken);
         /* A176：知识库 MCP。双向模式下靠 can_use_tool 放行；非双向靠
            --allowedTools，见下面的追加。 */
-        args.push(...kbMcpArgsFor('claude'));
+        if (ctx.historySearchTool) args.push(...kbMcpArgsFor('claude'));
         if (bidi) {
           // 双向模式下**不能再发** --allowedTools：预授权通过的工具不会触发
           // can_use_tool 控制请求，场景白名单与高危门禁就被绕过了
@@ -1585,7 +1587,7 @@ cli: {
         const allow = claudeAllowedTools(ctx.allowedTools);
         // 只白名单非空时才追加：null 表示「不限制」，此时再传 --allowedTools
         // 会把范围意外收窄到只剩知识库。
-        if (allow) args.push('--allowedTools', ...allow, ...KB_MCP_ALLOWED_TOOL_IDS);
+        if (allow) args.push('--allowedTools', ...allow, ...(ctx.historySearchTool ? KB_MCP_ALLOWED_TOOL_IDS : []));
         return args;
       },
       parse: 'jsonl',
@@ -1603,8 +1605,12 @@ cli: {
           : null;
       },
     },
-    authEnvs: ['ANTHROPIC_API_KEY'],
-    authFiles: ['.claude/.credentials.json', '.claude.json'],
+    credential: {
+      keyEnv: ['ANTHROPIC_API_KEY'],
+      baseUrlEnv: 'ANTHROPIC_BASE_URL',
+      injectEnv: false,
+      hint: '可填写 Claude Console API Key，或填写同一供应商的 API Key 与 Anthropic 兼容地址。',
+    },
   },
   {
     descriptor: {
@@ -1802,11 +1808,11 @@ cli: {
       // 仍**不**标 'search'：qoder 的 WebSearch 结果只出现在 tool 事件里，
       // 没有独立的 search 事件。
       eventCapabilities: ['thinking', 'tool', 'usage'],
-      description: '阿里 Qoder Agent，经本机 qodercli 接入（需自行安装并登录）',
+      description: '通过本机 Qoder CLI 聊天。授权后可由 Clab 后台启动。',
       icon: 'qoder',
       color: '#444441',
       command: 'qodercli',
-      installHint: '安装 Qoder CLI（安装器会落到 %USERPROFILE%\\.qoder\\bin\\qodercli），然后 qodercli login',
+      installHint: '安装官方 Qoder CLI，然后在 Clab 重新探测并授权。',
     },
     cli: {
       // 二进制名不是 `qoder`。`qoder` 是 **IDE 启动器**（bin\\qoder.cmd →
@@ -1852,7 +1858,16 @@ cli: {
     // 2026-10-30 因授权依据不足移除，理由见上面 `SdkSpec` 那段注释。
     // qodercli 装在 PATH 之外，必须显式加搜索目录（目录名与可执行名同名）
     extraPaths: ['%USERPROFILE%\\.qoder\\bin\\qodercli'],
-    // 登录态在 ~/.qoder/.auth/（实测 user 文件存在即为已登录，qodercli login 写入）
+    probeBudgetMs: 8_000,
+    authEnvs: ['QODER_PERSONAL_ACCESS_TOKEN'],
+    login: {
+      command: 'qodercli',
+      args: ['login'],
+      note: '按 Qoder 的提示完成一次 CLI 授权。之后可以直接在 Clab 发消息。',
+      checkedAt: '2026-11-28',
+      checkedFrom: 'Qoder CLI 1.1.84 login --help 与 Qoder 官方认证文档',
+    },
+    // 登录文件是线索。文件缺失时由 Qoder CLI 检查自己的授权。
     authFiles: ['.qoder/.auth/user'],
   },
   {
@@ -2010,14 +2025,13 @@ cli: {
       authScope: 'bigmodel-or-zai',
       authScopeName: 'BigModel 或 Z.ai 账号',
       capabilities: ['chat', 'code', 'tools'],
-      description:
-        '智谱 GLM 的官方 CLI（2026-09 全量开源）。headless 单次执行：结束时一次性给出 JSON',
+      description: '智谱 GLM 的官方 CLI，支持流式回复',
       eventCapabilities: ['usage'],
       icon: 'zcode',
       color: '#534AB7',
       command: 'zcode',
       installHint:
-        '安装 ZCode 桌面版即可（应用会自动在开始菜单快捷方式与默认安装目录里找引擎 resources/glm/zcode.cjs，也可手动把引擎软链到 PATH）；模型在 ~/.zcode/cli/config.json 里配，本应用不代管',
+        '安装 ZCode 桌面版后可使用它的本机配置，或到 Clab 设置 → 登录配置绑定第三方共享配置。',
     },
     cli: {
       bin: 'zcode',
@@ -2025,75 +2039,27 @@ cli: {
       // 不加这项，findExecutable 按 PATHEXT 找不到它，装好的桌面版也会
       // 被报成「PATH 中未找到命令 zcode」。
       binExts: ['.cjs'],
-      buildArgs: (prompt, ctx) => {
-        // 依据 zcode 0.14.5 实测（Open ACE 的集成手册，与本文件其他 CLI 同规格）：
-        //   --prompt <text>   单次执行，不开 TUI
-        //   --json            结束时输出一个完整 JSON（response + usage + sessionId）
-        //   --no-color        免得 ANSI 颜色码混进解析
-        //   --mode            yolo / build / edit / plan
-        // ⚠️ 没有 --model：实测该 flag 会让 zcode 打印帮助后退出，模型只能走
-        //    ~/.zcode/cli/config.json。这里**不**把 ctx.model 编进 argv ——
-        //    编了就是给用户一个静默失效的选项。
-        const args = ['--prompt', prompt, '--json', '--no-color'];
-        if (ctx.cwd) args.push('--cwd', ctx.cwd);
-        const mode = ctx.permissionMode ?? 'default';
-        args.push(
-          '--mode',
-          mode === 'plan'
-            ? 'plan'
-            : mode === 'acceptEdits'
-              ? 'edit'
-              : mode === 'bypassPermissions'
-                ? 'yolo'
-                : 'build'
-        );
-        // 续接：上一轮 JSON 里的 sessionId（sess_...）
-        if (ctx.resumeToken) args.push('--resume', ctx.resumeToken);
-        return args;
+      buildArgs: (prompt, ctx) => zcodeArgs(prompt, ctx, ['--output-format', 'stream-json']),
+      parse: 'jsonl',
+      legacyOutput: version => {
+        // 0.17.1 是确认过 stream-json 事件格式的最低版本。
+        const match = version.match(/^0\.(\d+)\.(\d+)/);
+        if (!match) return;
+        const minor = Number(match[1]);
+        const patch = Number(match[2]);
+        if (minor < 17 || (minor === 17 && patch < 1)) {
+          return { parse: 'json-object', buildArgs: (prompt, ctx) => zcodeArgs(prompt, ctx, ['--json']) };
+        }
       },
-      // A210：这一档是本项目**唯一**「等进程退出才出第一个字」的通道。
-      //
-      // 2026-11-12 生态调研确证 `zcode` 已有 `--output-format stream-json`，
-      // 但同一份调研也明确：zcode / mimo / mcode / dsh 的 NDJSON 与 Claude Code
-      // **不保证同构**，必须每家单列解析器。手上没有一条真机原始输出样本，
-      // 直接把 parse 切成 'jsonl' + 复用别家 mapLine，等于猜格式 ——
-      // 一旦猜错，zcode 会从「慢」变成「整轮无输出 / 全是 raw 噪音」。
-      //
-      // 所以本轮保持原样，先让 A210 的 t0–t4 埋点把这个阻塞**量化**出来
-      // （这一档的 serverFirstTokenMs 会接近整轮时长，就是证据）。
-      // 解除条件：拿到一条 `zcode --prompt "hi" --output-format stream-json`
-      // 的原始 stdout，据此单写 mapLine，再配版本探测 + 旧版回退。
-      parse: 'json-object',
       extractResumeToken: obj => {
-        const o = obj as { sessionId?: unknown };
-        return typeof o.sessionId === 'string' ? o.sessionId : null;
+        const line = obj as { type?: unknown; sessionId?: unknown } | null;
+        return (line?.type === 'result' || line?.type === undefined) && typeof line?.sessionId === 'string'
+          ? line.sessionId
+          : null;
       },
-      mapLine: obj => {
-        const o = obj as {
-          response?: unknown;
-          is_error?: unknown;
-          error?: unknown;
-          usage?: {
-            inputTokens?: unknown;
-            outputTokens?: unknown;
-            totalTokens?: unknown;
-            cacheReadTokens?: unknown;
-          };
-        };
-        // headless 模式下错误也走这个 JSON（或以非零退出 + stderr 收场）
-        if (o.is_error) {
-          return { type: 'error', message: String(o.error ?? o.response ?? 'ZCode 执行失败') };
-        }
-        const events: AgentEvent[] = [];
-        if (typeof o.response === 'string' && o.response) {
-          events.push({ type: 'text', content: o.response });
-        }
-        const u = o.usage ?? {};
-        const tokens = Number(u.totalTokens ?? 0) || Number(u.inputTokens ?? 0) + Number(u.outputTokens ?? 0);
-        if (tokens > 0) events.push({ type: 'usage', tokens });
-        return events.length ? events : null;
-      },
-      // 单次模式没有增量输出，超时按最长档：自主任务确实可能跑十几分钟
+      createMapper: createZCodeMapper,
+      // stdout 的非 JSON 行是 CLI 诊断，避免混进正文。
+      ignoreLine: () => true,
       timeoutMs: 15 * 60 * 1000,
       // 这几个错误重试一万次也不会好，直接fail fast
       fatalStderrPattern: /ZCODE_RUNTIME_MODEL_UNAVAILABLE|Unknown option|Unknown command|MODEL_UNAVAILABLE/i,
@@ -2101,6 +2067,8 @@ cli: {
     // 凭据不在环境变量里：zcode login（OAuth）或 ~/.zcode/cli/config.json 的
     // provider.options.apiKey。探测阶段只看配置文件在不在。
     authFiles: ['.zcode/v2/credentials.json', '.zcode/cli/config.json'],
+    // The bundled JS engine took over four seconds just to return --version on Windows.
+    probeBudgetMs: 12_000,
     // A105：ZCode **只通过桌面版分发**，官方设计就是引擎不进 PATH。
     // 安装目录由用户自选（常见装在 `D:\Apps\ZCode`，默认在
     // `%LOCALAPPDATA%\Programs\ZCode`），没有任何环境变量记录它 ——
@@ -2253,76 +2221,46 @@ cli: {
       id: 'antigravity',
       name: 'Antigravity CLI',
       vendor: 'Google',
-      kind: 'cli',
-      // 与 gemini **同族同账号**（Google 账号，登录态在系统钥匙串 → 探测判不出来），
-      // 但它是 Google 明确推荐的**新一代** CLI，不是 Gemini 的区域版本。
-      // 产品本身是 Antigravity IDE，我们接的是 `agy` 这个 headless CLI 面 → surface=cli。
+      kind: 'acp',
       family: 'google',
       familyName: 'Google',
-      surface: 'cli',
+      surface: 'acp',
       region: 'intl',
       regionName: '国际站',
       authScope: 'google',
       authScopeName: 'Google 账号',
       capabilities: ['chat', 'code', 'write', 'tools'],
-      eventCapabilities: ['tool', 'usage'],
-      description:
-        'Google Antigravity 的终端 Agent（agy），与 IDE 共用引擎；支持 headless 事件流、计划模式与推理强度',
+      eventCapabilities: ['thinking', 'tool', 'tool_output', 'usage', 'permission'],
+      description: '通过 Google 官方 ACP 接入 Antigravity。支持流式对话、工具审批和会话续接。',
       icon: 'antigravity',
       color: '#4285F4',
       command: 'agy',
-      installHint:
-        'irm https://antigravity.google/cli/install.ps1 | iex（落到 %LOCALAPPDATA%\\agy\\bin），然后先交互运行一次 agy 完成 Google 登录',
+      installHint: '在 Clab 下载 Antigravity 运行组件，或安装支持 ACP 的 Google Antigravity CLI（1.5.0 及以上）。',
     },
-    cli: {
-      bin: 'agy',
-      buildArgs: (prompt, ctx) => {
-        // 依据：官方 headless 文档 + 本机 1.1.20 `agy --help` 实测。
-        const args = ['-p', prompt, '--output-format', 'stream-json'];
-
-        // ⚠️ 这一条不是「可选优化」，是**正确性前提**：
-        //    不带 --add-dir 时 agy 会在 ~/.gemini/antigravity-cli/scratch/ 里跑，
-        //    既不是会话工作目录、也不触发项目 hooks，而且**照样 exit 0**。
-        //    传相对路径也会被拒（同样 exit 0）—— 所以必须传绝对路径。
-        if (ctx.cwd) args.push('--add-dir', ctx.cwd);
-
-        if (ctx.model) args.push('--model', ctx.model);
-        // 只有 low/medium/high 三档，其余值不传（传错 agy 直接报 invalid model selection）
-        if (ctx.reasoningEffort && AGY_EFFORT_LEVELS.includes(ctx.reasoningEffort)) {
-          args.push('--effort', ctx.reasoningEffort);
-        }
-
-        // 权限：agy 的 --mode 只有 accept-edits / plan 两个取值；
-        // 「逐次询问」是它的默认（request-review），不需要传参。
-        if (ctx.permissionMode === 'plan') args.push('--mode', 'plan');
-        else if (ctx.permissionMode === 'acceptEdits') args.push('--mode', 'accept-edits');
-        else if (ctx.permissionMode === 'bypassPermissions') {
-          args.push('--dangerously-skip-permissions');
-        }
-
-        // 续接：result/init 里的 conversation_id
-        if (ctx.resumeToken) args.push('--conversation', ctx.resumeToken);
-        return args;
+    acp: {
+      args: ['acp'],
+      managedComponent: 'antigravity',
+      probeSession: true,
+      resumeSessions: true,
+      clientApprovesFullAccess: true,
+      sessionOptions: {
+        model: 'model',
+        reasoning: 'thought_level',
+        defaultReasoning: 'medium',
+        mode: 'mode',
+        modes: { default: 'default', acceptEdits: 'accept-edits', plan: 'plan' },
       },
-      parse: 'jsonl',
-      createMapper: createAgyMapper,
-      extractResumeToken: obj => {
-        const o = obj as { event?: string; conversation_id?: unknown; result?: { conversation_id?: unknown } };
-        if (o.event === 'init' && typeof o.conversation_id === 'string') return o.conversation_id;
-        if (o.event === 'result' && typeof o.result?.conversation_id === 'string') {
-          return o.result.conversation_id;
-        }
-        return null;
-      },
-      // 未登录时它会打印授权 URL 然后**等 60 秒**再报错（stdin 已关也不会提前退出）。
-      // 命中这句就立刻判死，别让用户白等一分钟。
-      fatalStderrPattern: /authentication required|authentication failed/i,
     },
-    extraPaths: ['%LOCALAPPDATA%\\agy\\bin'],
-    // ⚠️ 登录态在**系统钥匙串**里（官方文档：authenticates via the system keyring），
-    // 磁盘上没有可判定的凭据文件，所以这里不声明 authEnvs / authFiles ——
-    // 声明了只会得到假的「未登录」或假的「已就绪」。运行期未登录由
-    // fatalStderrPattern 与适配器的 auth 文案兜住。
+    login: {
+      command: 'agy',
+      args: ['acp', '--login'],
+      note: '打开终端中的 Google 登录地址，再把 Google 页面显示的授权码粘贴回来。',
+      checkedAt: '2026-11-27',
+      checkedFrom: 'Google ACP 文档与 Windows Antigravity CLI 1.5.18 acp --help',
+    },
+    modelSelection: 'client',
+    defaultModel: 'gemini-4-neon',
+    extraPaths: ['%LOCALAPPDATA%\\agy\\bin', '~/.local/bin'],
   },
   {
     descriptor: {
@@ -2596,7 +2534,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     command: 'npm i -g @google/gemini-cli',
     url: 'https://github.com/google-gemini/gemini-cli',
     requires: 'node',
-    note: '装完设置 GEMINI_API_KEY，或运行 gemini 走浏览器登录',
+    note: '装完后填写 Google AI Studio API Key。使用 Google 个人账号时，请选择 Antigravity。',
     checkedAt: CHECKED,
     checkedFrom: 'npm registry 实查 @google/gemini-cli@0.65.0，homepage 指向该仓库',
   },
@@ -2622,15 +2560,12 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
   },
   claude: {
     method: 'npm',
-    pkg: '@anthropic-ai/claude-code',
-    command: 'npm i -g @anthropic-ai/claude-code',
-    url: 'https://github.com/anthropics/claude-code',
+    pkg: CLAUDE_SDK_PACKAGE,
+    command: CLAUDE_SDK_INSTALL_HINT,
     requires: 'node',
-    // 原来这条的 installHint 写的是「需要登录」，被摆在"接入说明"里，
-    // 新用户会以为要装。现在安装归安装、登录归这里。
-    note: '装完运行 claude，在交互模式里执行 /login',
+    note: '安装 Clab 接入使用的 Claude Agent SDK，再重新探测。',
     checkedAt: CHECKED,
-    checkedFrom: 'npm registry 实查 @anthropic-ai/claude-code@2.1.308',
+    checkedFrom: 'Clab 实际加载的 SDK 包与入口',
   },
 
   // ── 厂商 PowerShell 脚本：只在终端里由用户自己跑 ──────────────
@@ -2639,7 +2574,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     command: 'irm https://antigravity.google/cli/install.ps1 | iex',
     url: 'https://antigravity.google/docs/getting-started?tab=cli',
     requires: 'powershell',
-    note: '装完先交互运行一次 agy 完成 Google 登录',
+    note: '安装 1.5.0 或更高版本，再从 Clab 打开 Google 登录',
     checkedAt: CHECKED,
     checkedFrom: '官方文档 Get Started 页实读，命令逐字抄录；脚本 URL 与定义里的一致',
   },
@@ -2666,7 +2601,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     command: 'irm https://qoder.com/install.ps1 | iex',
     url: 'https://qoder.com/cli',
     requires: 'powershell',
-    note: '装完运行 qodercli login',
+    note: '安装后回到 Clab 重新探测，再点「授权 CLI」。',
     checkedAt: CHECKED,
     checkedFrom: 'qoder.com/cli 实读，页面 Windows PowerShell 区块逐字给出该命令',
   },
@@ -2687,7 +2622,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     // 不给 url：没有核实到可写进白名单的独立下载页，界面不画「去下载」。
     // 本机桌面版已实测能作为 node 解释器跑内置 cli.js 的 ACP profile
     // （2026-11-24 探针）；安装目录由官方安装器决定，OPC 从快捷方式反推。
-    note: '安装 DeepSeek Harness 桌面版后即可被 OPC 发现；无需 PATH，OPC 从桌面快捷方式反推安装目录并通过 ACP profile 接入',
+    note: '安装 DeepSeek Harness 桌面版后，Clab 会通过桌面快捷方式找到安装目录，并通过 ACP 接入',
     checkedAt: '2026-11-24',
     checkedFrom:
       '本机桌面版实测：exe 以 ELECTRON_RUN_AS_NODE=1 启动 dsh-desktop-host 内置 cli.js 的 ACP profile；未核实到可公开给出的独立下载页，故不画按钮',
@@ -2707,7 +2642,52 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
  * 合并发生在模块加载时，而不是让每个消费方自己去查 `INSTALL_INFO` ——
  * 否则 registry / HTTP 层 / 验收脚本各查一次，迟早有一处忘掉。
  */
-export const AGENT_DEFS: AgentDefinition[] = RAW_DEFS.map(def => {
+const NATIVE_CONTACT_DEFS: AgentDefinition[] = [
+  {
+    descriptor: {
+      id: 'github-copilot', name: 'GitHub Copilot CLI', vendor: 'GitHub', kind: 'acp',
+      family: 'github-copilot', familyName: 'GitHub Copilot', surface: 'acp',
+      region: 'any', regionName: '按账号', authScope: 'github-copilot', authScopeName: 'GitHub Copilot 账号',
+      capabilities: ['chat', 'code', 'write', 'tools'], eventCapabilities: ['tool', 'permission'],
+      description: '通过 GitHub Copilot CLI 的 ACP 接口对话和协作。',
+      command: 'copilot', installHint: '安装 GitHub Copilot CLI 后运行 copilot login。',
+      install: {
+        method: 'npm', pkg: '@github/copilot', command: 'npm install -g @github/copilot', requires: 'node',
+        url: 'https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli',
+        note: '需要 Node.js 22 或以上。Windows 也支持 WinGet。安装后运行 copilot login。',
+        checkedAt: '2026-11-29', checkedFrom: 'GitHub Docs 安装说明与 ACP stdio 文档',
+      },
+    },
+    acp: { args: ['--acp', '--stdio'], probeSession: true },
+    login: {
+      command: 'copilot', args: ['login'], note: '按终端中的提示授权 GitHub Copilot。',
+      checkedAt: '2026-11-29', checkedFrom: 'GitHub Docs Copilot CLI 登录说明',
+    },
+  },
+  {
+    descriptor: {
+      id: 'qwen-code', name: 'Qwen Code', vendor: 'Alibaba', kind: 'acp',
+      family: 'qwen', familyName: '通义千问', surface: 'acp',
+      region: 'any', regionName: '跟随模型平台', authScope: 'qwen-code', authScopeName: 'Qwen Code 登录或模型平台凭据',
+      capabilities: ['chat', 'code', 'write', 'tools'], eventCapabilities: ['tool', 'permission'],
+      description: '通过通义千问 Qwen Code CLI 的 ACP 接口对话和协作。',
+      command: 'qwen', installHint: '安装 Qwen Code 后运行 qwen，按提示连接模型平台。',
+      install: {
+        method: 'npm', pkg: '@qwen-code/qwen-code', command: 'npm install -g @qwen-code/qwen-code', requires: 'node',
+        url: 'https://github.com/QwenLM/qwen-code',
+        note: '安装后运行 qwen，按提示登录或配置模型平台。',
+        checkedAt: '2026-11-29', checkedFrom: 'Qwen Code 官方安装及 --acp 文档',
+      },
+    },
+    acp: { args: ['--acp'], probeSession: true },
+    login: {
+      command: 'qwen', note: '在 Qwen Code 中选择账号或模型平台。',
+      checkedAt: '2026-11-29', checkedFrom: 'Qwen Code 官方快速入门',
+    },
+  },
+];
+
+export const AGENT_DEFS: AgentDefinition[] = [...RAW_DEFS, ...NATIVE_CONTACT_DEFS, ...PROVIDER_CONTACT_DEFS].map(def => {
   const install = INSTALL_INFO[def.descriptor.id];
   return install
     ? { ...def, descriptor: { ...def.descriptor, install } }
@@ -2741,6 +2721,8 @@ export const INSTALL_HOSTS = [
   'cursor.com',
   'qoder.com',
   'www.trae.com.cn',
+  'docs.github.com',
+  ...PROVIDER_CONTACT_HOSTS,
 ] as const;
 
 /** 按 id 快速查找 */
@@ -2785,9 +2767,9 @@ export function findDef(id: string): AgentDefinition | undefined {
  *
  * 实测（2026-10-30）：
  *   认 —— codex / gemini / opencode / claude / cursor / qoder / qoder-cn /
- *         pi / antigravity / kimicli
+ *         pi / kimicli
  *   不认 —— zcode（argv 里根本没有 model 位；它只读自己的配置）
- *   没有 cli 通道 —— workbuddy（SDK）/ hermes / doubao / kimicode
+ *   没有 cli 通道 —— workbuddy（SDK）/ antigravity（ACP）/ hermes / doubao / kimicode
  */
 export function agentAcceptsModel(id: string): boolean {
   const def = findDef(id);

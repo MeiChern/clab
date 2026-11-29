@@ -1,6 +1,9 @@
 import { useState, useCallback, useRef } from 'react';
+import { MessagePlugin } from 'tdesign-react';
 import { v4 as uuidv4 } from 'uuid';
-import { Message, OrchestrationMode } from '../types';
+import { Message, type MessageDelivery, OrchestrationMode } from '../types';
+import { isOrchestrationMode } from '../../shared/orchestration';
+import type { GroupReplyTarget } from '../../shared/group-addressing';
 import { groupWorktreeState } from '../sessionFlags';
 // A132：与单聊共用同一个待授权队列与唯一答复出口
 import { push as pushPermission, markSessionEnded } from '../permissions/permissionStore';
@@ -47,6 +50,7 @@ import { readSseStream } from '../lib/sse-parse';
  */
 
 interface RunState {
+  providerReceipt?: Message['providerReceipt'];
   runId: string;
   messageId: string;
   agentId: string;
@@ -56,12 +60,9 @@ interface RunState {
   error?: string;
   /** 失败分类（服务端盖章；'auth' → 错误卡渲染「去登录 / 重新探测」） */
   errorKind?: string;
-  /** A175：首轮知识库引用；undefined = 本轮没注入，UI 不显示 */
+  /** 用户明确要求检索的回合，记录实际提供给助手的片段。 */
   kbRefs?: KbCitationRef[];
 }
-
-/** 五种编排模式。group_init 里的值必须落在这里面才算合法 */
-const KNOWN_MODES: OrchestrationMode[] = ['dispatch', 'broadcast', 'relay', 'debate', 'mention'];
 
 interface UseGroupChatOptions {
   currentSessionId: string | null;
@@ -71,6 +72,8 @@ interface UseGroupChatOptions {
   /** 追加或合并一条消息到当前会话（按 id 匹配，命中则合并字段） */
   upsertMessage: (message: Message) => void;
   onOrchestrationSync?: (mode: OrchestrationMode) => void;
+  onInviteSync?: (sessionId: string, members: string[], mode: OrchestrationMode) => void;
+  onDelivery?: (event: MessageDelivery) => void;
 }
 
 /**
@@ -83,6 +86,8 @@ function createEventStreamSession(opts: {
   upsertMessage: (message: Message) => void;
   currentSessionId: string | null;
   onOrchestrationSync?: (mode: OrchestrationMode) => void;
+  onInviteAccepted?: (sessionId: string, members: string[], mode: OrchestrationMode, userMessageId: string) => void;
+  onGroupInit?: (sessionId: string, userMessageId: string, knowledgePicksAccepted: boolean) => void;
 }) {
   const { upsertMessage } = opts;
 
@@ -114,9 +119,11 @@ function createEventStreamSession(opts: {
       id: r.messageId,
       role: 'assistant',
       agentId: r.agentId,
+      groupPhase: r.phase,
       timestamp: new Date(),
       isStreaming: r.streaming,
       blocks: [...r.blocks],
+      ...(r.providerReceipt && { providerReceipt: r.providerReceipt }),
       // 兼容字段：列表预览、导出、旧组件仍读
       content: textOfBlocks(r.blocks),
       toolCalls: toolCallsOfBlocks(r.blocks),
@@ -172,10 +179,17 @@ function createEventStreamSession(opts: {
   const handleEvent = (data: any) => {
     switch (data.type) {
       case 'group_init':
-        // 工作流的 group_init 带的是 'workflow'（不在五种模式里）——
+        if (data.sessionId === opts.currentSessionId && typeof data.userMessageId === 'string') {
+          opts.onGroupInit?.(data.sessionId, data.userMessageId, data.knowledgePicksAccepted === true);
+        }
+        // 工作流的 group_init 带的是 'workflow'（不在群聊模式里）——
         // 只有合法模式才回写，否则会用脏值覆盖用户的模式选择
-        if (data.orchestration && (KNOWN_MODES as string[]).includes(data.orchestration) && opts.onOrchestrationSync) {
-          opts.onOrchestrationSync(data.orchestration);
+        if (isOrchestrationMode(data.orchestration)) {
+          if (data.invited && data.sessionId === opts.currentSessionId && Array.isArray(data.members)) {
+            opts.onInviteAccepted?.(data.sessionId, data.members, data.orchestration, data.userMessageId);
+          } else {
+            opts.onOrchestrationSync?.(data.orchestration);
+          }
         }
         break;
 
@@ -206,11 +220,21 @@ function createEventStreamSession(opts: {
         break;
       }
 
+      case 'run_end': {
+        if (typeof data.seq === 'number') lastSeq.set(data.runId, data.seq);
+        const r = runs.get(data.runId);
+        if (r && data.providerReceipt) {
+          r.providerReceipt = data.providerReceipt;
+          schedule(r.messageId);
+        }
+        break;
+      }
       case 'turn_done': {
         const runId = data.runId || runByMessage.get(data.messageId);
         const r = runId ? runs.get(runId) : undefined;
         if (!r) break;
         r.streaming = false;
+        if (data.providerReceipt) r.providerReceipt = data.providerReceipt;
         // 用量随 turn_done 下发；没有就是没有，不写 0 冒充「免费」
         pushMessage(r);
         upsertMessage({
@@ -249,15 +273,15 @@ function createEventStreamSession(opts: {
       }
 
       case 'group_note':
-        // 编排叙述只进内存不落库：刷新后重放会让用户以为重新发生了。
-        // 同时包成一个 note 块，渲染层不必为它单开一条分支。
         upsertMessage({
-          id: uuidv4(),
+          id: data.messageId || uuidv4(),
           role: 'assistant',
+          groupPhase: data.messageId ? undefined : 'note',
           content: data.text || '',
           timestamp: new Date(),
           note: true,
-          blocks: [{ id: uuidv4(), type: 'note', text: data.text || '', level: 'info' }],
+          blocks: [{ id: uuidv4(), type: 'note', text: data.text || '', level: 'info',
+            speaker: data.speaker === 'clab' ? 'clab' : undefined }],
         });
         break;
 
@@ -374,6 +398,8 @@ export function useGroupChat(options: UseGroupChatOptions) {
     title,
     upsertMessage,
     onOrchestrationSync,
+    onInviteSync,
+    onDelivery,
   } = options;
 
   const [isLoading, setIsLoading] = useState(false);
@@ -393,19 +419,45 @@ export function useGroupChat(options: UseGroupChatOptions) {
     });
 
   const sendGroupMessage = useCallback(
-    async (messageContent: string) => {
+    async (messageContent: string, options?: { invite?: boolean; onAccepted?: () => void; replyTarget?: GroupReplyTarget; knowledgePicks?: string[] }) => {
       if (!messageContent.trim() || isLoading) return;
-      if (!currentSessionId || agentIds.length === 0) return;
+      if (!currentSessionId || (!options?.invite && agentIds.length === 0)) return;
 
-      upsertMessage({
-        id: uuidv4(),
+      const clientMessageId = uuidv4();
+      let deliveryPending = !!onDelivery && !options?.invite;
+      const reportDelivery = (status: MessageDelivery['status']) => {
+        onDelivery?.({ sessionId: currentSessionId, messageId: clientMessageId, text: messageContent, status });
+        if (status !== 'pending') deliveryPending = false;
+      };
+      const addUserMessage = (id: string) => upsertMessage({
+        id,
         role: 'user',
         content: messageContent,
         timestamp: new Date(),
       });
+      if (deliveryPending) reportDelivery('pending');
+      else if (!options?.invite) addUserMessage(clientMessageId);
 
       setIsLoading(true);
-      const stream = newSession();
+      let inviteAccepted = false;
+      const stream = createEventStreamSession({
+        upsertMessage,
+        currentSessionId,
+        onOrchestrationSync,
+        onGroupInit: (_id, userMessageId, knowledgePicksAccepted) => {
+          if (knowledgePicksAccepted && !options?.invite) options?.onAccepted?.();
+          if (!deliveryPending) return;
+          addUserMessage(userMessageId);
+          reportDelivery('accepted');
+        },
+        onInviteAccepted: (id, members, mode, userMessageId) => {
+          if (inviteAccepted) return;
+          inviteAccepted = true;
+          onInviteSync?.(id, members, mode);
+          addUserMessage(userMessageId);
+          options?.onAccepted?.();
+        },
+      });
       streamRef.current = stream;
 
       try {
@@ -416,7 +468,12 @@ export function useGroupChat(options: UseGroupChatOptions) {
           signal: stream.signal,
           body: JSON.stringify({
             sessionId: currentSessionId,
+            requireExistingSession: !!currentSessionId,
+            clientMessageId,
             message: messageContent,
+            knowledgePicks: options?.knowledgePicks,
+            inviteFromMessage: options?.invite,
+            replyTarget: options?.replyTarget,
             agentIds,
             orchestration,
             title,
@@ -424,10 +481,19 @@ export function useGroupChat(options: UseGroupChatOptions) {
             //（JSON.stringify 会丢弃该字段）→ 服务端走自动策略（并行模式 + git
             // 仓库 → 开）；true/false 是用户的明确选择，服务端原样尊重。
             worktree: groupWorktreeState(currentSessionId),
+            reviewWorktrees: true,
           }),
         });
 
         if (!response.ok) {
+          if (deliveryPending) {
+            reportDelivery(response.status >= 500 || response.status === 408 ? 'unknown' : 'rejected');
+            return;
+          }
+          if (options?.invite) {
+            const result = await response.json().catch(() => null);
+            throw new Error(result?.error || `HTTP ${response.status}`);
+          }
           const text = await response.text().catch(() => '');
           throw new Error(`HTTP ${response.status} ${text.slice(0, 200)}`);
         }
@@ -439,6 +505,11 @@ export function useGroupChat(options: UseGroupChatOptions) {
         // 用户按的停止不是失败：各路气泡已由 stop() 解除流式态，
         // 这里再补一条「请求失败」等于把用户的主动操作报成故障
         if (stream.isStopped()) return;
+        if (deliveryPending) return;
+        if (options?.invite && !inviteAccepted) {
+          MessagePlugin.error((error as Error).message || '邀请失败');
+          return;
+        }
         console.error('[GroupChat] 请求失败:', error);
         upsertMessage({
           id: uuidv4(),
@@ -448,11 +519,12 @@ export function useGroupChat(options: UseGroupChatOptions) {
           error: `请求失败：${(error as Error).message || '未知错误'}`,
         });
       } finally {
+        if (deliveryPending) reportDelivery('unknown');
         stream.dispose();
         setIsLoading(false);
       }
     },
-    [currentSessionId, agentIds, orchestration, title, isLoading, upsertMessage, onOrchestrationSync]
+    [currentSessionId, agentIds, orchestration, title, isLoading, upsertMessage, onOrchestrationSync, onInviteSync, onDelivery]
   );
 
   /**

@@ -76,10 +76,10 @@ function colorAlpha(color) {
  * 记忆面板塞 6 条技能。
  *
  * 这不是为了好看：本脚本有一条「切分区后内容区回到顶部」，它需要**至少两个
- * 分区的内容真的比容器高**。只给 1 条技能时记忆面板不满一屏，那条断言会
+ * 分区的内容真的比容器高**。只给几行记忆正文时，滚动距离太短，那条断言会
  * 永远绿 —— 典型的空断言。
  */
-const SKILLS = Array.from({ length: 6 }, (_, i) => ({ name: `skill-${i + 1}`, tokens: 120 + i * 10 }));
+const CORE_MEMORY = '# 核心记忆\n\n' + Array.from({ length: 14 }, (_, i) => `- 项目约定 ${i + 1}`).join('\n');
 
 const server = createServer(async (req, res) => {
   try {
@@ -192,6 +192,15 @@ async function newPage(viewport, opts = {}) {
     if (url.includes('/api/runs/active')) return json({ runs: [] });
     if (/\/api\/agents\/custom/.test(url)) return json({ agents: [] });
     if (/\/api\/agent-credentials/.test(url)) return json({ credentials: [] });
+    if (url.endsWith('/api/shared-providers')) return json({ providers: [], bindings: {} });
+    if (url.endsWith('/api/remote-access/hosted')) return json({ configured: false, online: false, origin: '', devices: [] });
+    if (url.endsWith('/api/remote-access/ssh-hosts')) return json({ hosts: [] });
+    if (url.endsWith('/api/remote-access')) return json({ enabled: false, running: false, origin: '', devices: [] });
+    if (url.endsWith('/api/im/wechat/models')) {
+      const model = { agentId: 'codex', label: 'Codex' };
+      return json({ default: model, options: [model], followsDefault: true });
+    }
+    if (url.endsWith('/api/im/wechat')) return json({ connected: false });
     if (/\/api\/agents(\/|$)/.test(url) && !/probe/.test(url)) {
       return json({
         agents: [
@@ -201,9 +210,8 @@ async function newPage(viewport, opts = {}) {
     }
     if (/\/api\/memory/.test(url)) {
       return json({
-        core: '# 核心记忆\n\n- 用户偏好简体中文\n- 项目在 E 盘\n- 用 pnpm 而非 npm',
+        core: CORE_MEMORY,
         user: '# 用户画像\n\n- 在做 Clab\n- 关注设计系统一致性\n- 喜欢先看数据再动手',
-        skills: SKILLS,
         budget: { used: 720, limit: 800 },
       });
     }
@@ -278,7 +286,7 @@ console.log('\n[1] 切换每个分区，弹窗的位置与尺寸都不许变');
     await page.waitForTimeout(400);
     const s = await snapshot(page);
     if (!s) {
-      ok(false, `分区 ${key} 量不到弹窗`);
+      ok(false, `分区 ${key} 量不到弹窗`, errors.at(-1));
       continue;
     }
     rows.push({ key, ...s });
@@ -329,7 +337,7 @@ console.log('\n[2] 固定高度后「还有更多」的信号仍按真实溢出�
     return snapshot(page);
   };
 
-  // 记忆：6 条技能 + 两段记忆正文，700 容器下必然溢出
+  // 使用较长的核心记忆正文，覆盖可滚动的设置分区。
   const memory = await pick('memory');
   ok(memory && memory.overflow > 50, '「记忆」分区在固定高度下真的溢出了（否则下一条是空断言）',
     memory ? `溢出 ${memory.overflow}px` : '量不到');

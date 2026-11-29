@@ -71,7 +71,7 @@ const ANSWER = [
   '',
   '| 阶段 | 说明 | 耗时 |',
   '| :--- | --- | ---: |',
-  '| 解析 | 行级切分 | 12 |',
+  '| 解析时按行识别表格的表头和对齐分隔线，校验分隔线和每一行的列数，再把解析好的内容交给表格组件渲染。 | 行级切分 | 12 |',
   '| 渲染 | 卡片组件 | 8 |',
   '| 校验 | 闸门 | 3 |',
   '',
@@ -105,6 +105,11 @@ const ANSWER = [
   '| 净变化 | 35 |',
   '',
   '其余内容保持行内，不做任何转换。',
+  '',
+  '### 行内代码',
+  '',
+  '1. **官方 `A\\` 图标精确矢量还原**：尺寸 `24×24`，末尾是反斜杠 `\\`。',
+  '2. **官方 `ANTHROP\\C` 几何字标**：字母 `I` 与 `A\\` 的倾角一致。',
 ].join('\n');
 
 const now = Date.now();
@@ -192,7 +197,9 @@ async function resolveChrome() {
 /* ── 页面：桥桩 + /api 夹具 ─────────────────────────────────────────── */
 
 async function newPage(browser, opts = {}) {
-  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  const ctx = await browser.newContext({
+    viewport: { width: opts.touch ? 680 : 1440, height: 900 }, deviceScaleFactor: 2, hasTouch: !!opts.touch,
+  });
   const page = await ctx.newPage();
   const pageErrors = [];
   page.on('pageerror', e => pageErrors.push(String(e)));
@@ -238,6 +245,7 @@ async function newPage(browser, opts = {}) {
     if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
     if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: AGENTS });
     if (/\/api\/models/.test(url)) return json({ models: MODELS });
+    if (new URL(url).pathname.endsWith('/forwards')) return json({ forwards: [] });
     if (/\/api\/sessions\/[^/?]+(\?|$)/.test(url)) {
       const id = url.split('/api/sessions/')[1].split('?')[0];
       return json({
@@ -332,6 +340,26 @@ try {
     ok((await page.locator('[data-answer-evidence]').count()) === 1, '证据块出现 1 个');
     ok((await page.locator('[data-answer-code-card]').count()) === 1, '代码改动卡出现 1 个');
 
+    const ready = await page.waitForFunction(() => {
+      for (const host of document.querySelectorAll('[data-answer-markdown] t-chat-md-content')) {
+        const lists = host.shadowRoot?.querySelectorAll('ol') ?? [];
+        for (const list of lists) {
+          if (!list.textContent.includes('的倾角一致。')) continue;
+          return [...list.querySelectorAll('li')].map(row => ({
+            strong: row.querySelector('strong')?.textContent,
+            code: [...row.querySelectorAll('code')].map(code => code.textContent),
+            rawMarkers: row.textContent.includes('**'),
+          }));
+        }
+      }
+      return null;
+    });
+    const items = await ready.jsonValue();
+    ok(JSON.stringify(items) === JSON.stringify([
+      { strong: '官方 A\\ 图标精确矢量还原', code: ['A\\', '24×24', '\\'], rawMarkers: false },
+      { strong: '官方 ANTHROP\\C 几何字标', code: ['ANTHROP\\C', 'I', 'A\\'], rawMarkers: false },
+    ]), '反斜杠保留在行内代码，列表的粗体与普通正文不会串位', JSON.stringify(items));
+
     // —— 链接卡视觉口径：2 列等宽、11px 域名、13px 标题
     const grid = await page.evaluate(() => {
       const g = document.querySelector('[data-answer-links]');
@@ -407,18 +435,24 @@ try {
     ok(code.text.includes('+42') && code.text.includes('−7'), '卡片带 +42 −7', code.text);
     ok(code.border === '1px' && code.bg === 'none', '不做按钮感（无阴影，只有发丝边）');
 
-    // —— 表格卡：吸顶 / 首列不换行 / 数值右对齐 / 横向可滚 / 折叠阈值
+    // —— 表格卡：吸顶 / 首列长文换行 / 数值右对齐 / 横向可滚 / 折叠阈值
     const tbl = await page.evaluate(() => {
       const cards = [...document.querySelectorAll('[data-answer-table]')];
       const first = cards[0];
       const th = first.querySelector('thead th');
       const scroll = first.querySelector('[data-answer-table-scroll]');
       const rightCell = first.querySelector('td[data-align="right"]');
+      const firstCell = first.querySelector('tbody td');
+      const cellRect = firstCell.getBoundingClientRect();
+      const textRange = document.createRange();
+      textRange.selectNodeContents(firstCell);
+      const lines = [...textRange.getClientRects()];
       return {
         count: cards.length,
         sticky: getComputedStyle(th).position,
         headBg: getComputedStyle(th).backgroundColor,
-        firstColWrap: getComputedStyle(first.querySelector('td[data-first-col="1"]')).whiteSpace,
+        firstColWraps: new Set(lines.map(line => line.top)).size > 1,
+        firstColFits: lines.every(line => line.right <= cellRect.right && line.left >= cellRect.left),
         rightAlign: rightCell ? getComputedStyle(rightCell).textAlign : null,
         rightText: rightCell ? rightCell.textContent.trim() : null,
         overflowX: getComputedStyle(scroll).overflowX,
@@ -426,7 +460,7 @@ try {
     });
     ok(tbl.count === 4, '四张结构化表格卡（阶段 / 宽表 / 十二行 / 负值回退）', tbl.count);
     ok(tbl.sticky === 'sticky', '表头 position: sticky（吸顶）', tbl.sticky);
-    ok(tbl.firstColWrap === 'nowrap', '首列不换行', tbl.firstColWrap);
+    ok(tbl.firstColWraps && tbl.firstColFits, '首列长文字在单元格内换行');
     ok(tbl.rightAlign === 'right', '数值列右对齐', `${tbl.rightAlign} / ${tbl.rightText}`);
     ok(tbl.overflowX === 'auto', '表格滚动容器可横向滚动', tbl.overflowX);
 
@@ -439,6 +473,31 @@ try {
 
     const foldCard = page.locator('[data-answer-table][data-table-rows="12"]');
     ok((await foldCard.count()) === 1, '十二行表格存在');
+    const actions = foldCard.locator('[data-answer-table-actions]');
+    const copy = actions.getByRole('button').first();
+    const actionOpacity = () => copy.evaluate(button => getComputedStyle(button).opacity);
+    await foldCard.locator('thead th').first().hover();
+    ok((await actionOpacity()) === '0', '鼠标在表头左侧时隐藏表格工具');
+    await actions.hover();
+    ok((await actionOpacity()) === '1', '移到表格右上角时显示复制和放大');
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: async text => { window.__copiedTable = text; } },
+    }));
+    await copy.click();
+    const tableCopy = await page.evaluate(() => window.__copiedTable);
+    ok(tableCopy?.split('\n').length === 13 && tableCopy.includes('12\t第 12 项检查\t通过'),
+      '复制包含表头和折叠中的所有行，列以制表符分隔');
+    await actions.getByRole('button').last().click();
+    const tableDialog = foldCard.getByRole('dialog');
+    ok((await tableDialog.locator('tbody tr').count()) === 12, '放大后可查看完整表格');
+    await tableDialog.getByRole('button', { name: '关闭表格', exact: true }).click();
+    await tableDialog.waitFor({ state: 'hidden' });
+    await foldCard.locator('thead th').first().hover();
+    ok((await actionOpacity()) === '0', '移开后表格工具收起');
+    await foldCard.locator('[data-answer-table-scroll]').focus();
+    await page.keyboard.press('Shift+Tab');
+    ok((await actionOpacity()) === '1', '键盘聚焦时显示表格工具');
+    await foldCard.locator('[data-answer-table-scroll]').focus();
     ok((await foldCard.getAttribute('data-table-visible')) === '8', '默认只显示 8 行（折叠阈值生效）');
     ok(/展开全部 12 行/.test(await foldCard.locator('[data-answer-table-fold]').innerText()), '折叠按钮文案是「展开全部 12 行」');
     await foldCard.locator('[data-answer-table-fold]').click();
@@ -639,6 +698,18 @@ try {
     ok(darkStyle.fg.length > 0, '深色主题令牌存在', darkStyle.fg);
 
     ok(pageErrors.length === 0, '没有运行时报错', pageErrors.join(' | '));
+    await ctx.close();
+  }
+
+  {
+    const { ctx, page } = await newPage(browser, { touch: true });
+    await openChat(page);
+    const card = page.locator('[data-answer-table]').first();
+    const expand = card.locator('[data-answer-table-actions] button').last();
+    ok(await expand.evaluate(button => matchMedia('(hover: none)').matches && getComputedStyle(button).opacity === '1'),
+      '触屏上无需悬停即可使用表格工具');
+    await expand.tap();
+    ok(await card.getByRole('dialog').isVisible(), '触屏可点开放大的表格');
     await ctx.close();
   }
 

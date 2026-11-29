@@ -1,0 +1,22 @@
+name = "clab-connect"
+main = "worker.mjs"
+compatibility_date = "2026-11-28"
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "connect.clab.work"
+custom_domain = true
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = true
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "ConnectRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConnectRoom"]

@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Tag } from 'tdesign-react';
-import { Check, ChevronDown, KeyRound } from 'lucide-react';
+import { Check, ChevronDown } from 'lucide-react';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
-import { useTranslation } from '../i18n';
+import { SharedProviderSettings } from './SharedProviderSettings';
+import { agentEntryAction, agentStatusViewOf, type RegisteredAgent } from '../types';
+import { AgentAvatar } from './AgentAvatar';
+import { useTranslation, type MessageKey } from '../i18n';
 import { api } from '../api';
 
 /**
- * 「Agent API Key」列表 —— 设置页的批量管理视图。
+ * 登录配置中的 Agent 列表。
  *
  * 单行的**编辑表单**已经抽到 `AgentCredentialEditor` 里（详情页也用同一份），
  * 这里只负责：列出行、收起/展开、把展开后的那一行交给 Editor。
@@ -16,19 +19,29 @@ import { api } from '../api';
  */
 
 interface CredentialView {
+  sharedProviderName?: string;
   agentId: string;
   name: string;
   keyEnvs: string[];
   configured: boolean;
   masked: string;
   fromEnv: boolean;
+  activeProfile?: string;
 }
 
 interface AgentCredentialSettingsProps {
+  agents: RegisteredAgent[];
+  hiddenAgents: RegisteredAgent[];
+  workbuddyStatus: string;
+  workbuddyContent: ReactNode;
+  onViewAgent: (agentId: string) => void;
   onSaved?: () => void;
+  onStartChat?: (agent: RegisteredAgent) => void;
 }
 
-export function AgentCredentialSettings({ onSaved }: AgentCredentialSettingsProps) {
+export function AgentCredentialSettings({
+  agents, hiddenAgents, workbuddyStatus, workbuddyContent, onViewAgent, onSaved, onStartChat,
+}: AgentCredentialSettingsProps) {
   const { t } = useTranslation();
   const [list, setList] = useState<CredentialView[]>([]);
   const [loading, setLoading] = useState(true);
@@ -54,51 +67,67 @@ export function AgentCredentialSettings({ onSaved }: AgentCredentialSettingsProp
     void load();
   }, [load]);
 
-  if (loading) {
-    return (
-      <div className="text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
-        {t('settings.credential.loading')}
-      </div>
-    );
+  const credentials = new Map(list.map(item => [item.agentId, item]));
+  const visibleAgents = agents.filter(agent => !agent.custom && (agent.kind !== 'http' || credentials.has(agent.id))).sort((a, b) =>
+    Number(agentEntryAction(b) === 'chat') - Number(agentEntryAction(a) === 'chat'));
+  const roster = new Map<string, { id: string; name: string; agent?: RegisteredAgent }>(
+    visibleAgents.map(agent => [agent.id, { id: agent.id, name: agent.name, agent }]),
+  );
+  const hidden = new Set(hiddenAgents.map(agent => agent.id));
+  for (const item of list) {
+    if (!roster.has(item.agentId) && !hidden.has(item.agentId)) {
+      roster.set(item.agentId, { id: item.agentId, name: item.name, agent: undefined });
+    }
   }
-  if (error) {
-    return (
-      <div className="text-xs" style={{ color: 'var(--td-error-color)' }}>
-        {t('settings.credential.loadFailed', { error })}
-      </div>
-    );
+  if (!roster.has('workbuddy') && !hidden.has('workbuddy')) {
+    roster.set('workbuddy', { id: 'workbuddy', name: 'WorkBuddy', agent: undefined });
   }
-  if (list.length === 0) return null;
 
   return (
     <div className="space-y-2" data-agent-credentials>
-      {list.map(item => {
-        const isEditing = editing === item.agentId;
+      <SharedProviderSettings onSaved={() => { void load(); onSaved?.(); }} />
+      {loading && <p className="text-xs text-[var(--td-text-color-placeholder)]">{t('settings.credential.loading')}</p>}
+      {error && <p className="text-xs text-[var(--td-error-color)]">{t('settings.credential.loadFailed', { error })}</p>}
+      {[...roster.values()].map(({ id, name, agent }) => {
+        const item = credentials.get(id);
+        const isEditing = editing === id;
+        const workbuddy = id === 'workbuddy';
+        const status = agent && agentStatusViewOf(agent);
+        const statusLabel = status?.labelKey ? t(status.labelKey as MessageKey) : status?.label;
         return (
           <div
-            key={item.agentId}
+            key={id}
             className="rounded-lg"
             style={{
               backgroundColor: 'var(--tc-surface-raised)',
               border: '1px solid var(--tc-edge)',
             }}
-            data-credential-row={item.agentId}
+            data-credential-row={id}
+            data-credential-key-configurable={item ? '' : undefined}
           >
             <button
               type="button"
-              onClick={() => setEditing(isEditing ? null : item.agentId)}
+              onClick={() => setEditing(isEditing ? null : id)}
               aria-expanded={isEditing}
               className="flex w-full items-center gap-2 px-3 py-2.5 text-left"
-              data-credential-toggle={item.agentId}
+              data-credential-toggle={id}
             >
-              <KeyRound size={14} style={{ color: 'var(--td-text-color-secondary)' }} />
+              <AgentAvatar id={id} name={name} icon={agent?.icon} src={agent?.logoUrl} tileSize={22} />
               <span
                 className="min-w-0 flex-1 truncate text-sm"
                 style={{ color: 'var(--td-text-color-primary)' }}
               >
-                {item.name}
+                {name}
               </span>
-              {item.configured ? (
+              {item?.sharedProviderName ? <span className="text-caption">共享 · {item.sharedProviderName}</span> : workbuddy || !item ? (
+                <span className="max-w-40 truncate text-caption text-[var(--td-text-color-secondary)]">
+                  {workbuddy ? workbuddyStatus : statusLabel}
+                </span>
+              ) : item.agentId === 'claude' && item.configured ? (!isEditing && (
+                <span className="max-w-36 truncate text-caption text-[var(--td-text-color-secondary)]">
+                  {item.activeProfile && item.activeProfile !== 'default' ? item.activeProfile : '已配置'}
+                </span>
+              )) : item.configured ? (
                 <Tag size="small" variant="light" theme="success" icon={<Check size={11} />}>
                   {item.masked}
                 </Tag>
@@ -122,14 +151,21 @@ export function AgentCredentialSettings({ onSaved }: AgentCredentialSettingsProp
             </button>
 
             {isEditing && (
-              <div className="px-3 pb-3">
-                <AgentCredentialEditor
-                  agentId={item.agentId}
+              <div className="space-y-4 px-3 pb-3">
+                {workbuddy && workbuddyContent}
+                {item && <AgentCredentialEditor
+                  agentId={id}
+                  onStartChat={onStartChat}
                   onSaved={() => {
                     onSaved?.();
                     void load();
                   }}
-                />
+                />}
+                {!workbuddy && !item && (
+                  <button type="button" className="tc-btn-secondary" onClick={() => onViewAgent(id)}>
+                    {t('agentDetail.connectionDetails')}
+                  </button>
+                )}
               </div>
             )}
           </div>

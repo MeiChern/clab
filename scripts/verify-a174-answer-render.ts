@@ -24,16 +24,22 @@ import path from 'node:path';
 
 import {
   MAX_TABLE_ROWS,
+  answerImagePath,
   chartOf,
   countHttpLinks,
+  isCitationLabel,
+  normalizeAnswerMarkdown,
   parseCodeRefLine,
   parseLinkLine,
   parseNumericCell,
   planAnswer,
+  readAnswerDocument,
   sanitizeHttpUrl,
   splitTableRow,
 } from '../src/answer/renderPlan.js';
 import { normalizePrefs, validatePrefsPatch } from '../server/preferences.js';
+import { chatVideoFile } from '../shared/chat-video.js';
+import { chatImageFile } from '../shared/markdown-image.js';
 
 let pass = 0;
 let fail = 0;
@@ -54,6 +60,79 @@ function section(title: string): void {
 
 const ROOT = process.cwd();
 const read = (rel: string): string => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+
+section('技术回复与引用');
+{
+  const source = [String.raw`行内 \(x^2\)`, String.raw`\[`, String.raw`\frac{a}{b}`, String.raw`\]`,
+    '`\\(literal\\)`', '```text', String.raw`\[keep\]`, '```'].join('\n');
+  const output = normalizeAnswerMarkdown(source);
+  ok(output.includes('$x^2$') && output.includes('$$\n\\frac{a}{b}\n$$'), '聊天常见 LaTeX 定界符能进入数学渲染');
+  ok(output.includes('`\\(literal\\)`') && output.includes('```text\n\\[keep\\]\n```'), '行内代码和围栏中的反斜线保留');
+  ok(isCitationLabel('S1') && isCitationLabel('A-aral') && !isCitationLabel('原始数据'), '引用编号与普通链接有独立样式');
+}
+
+section('行内代码末尾的反斜杠');
+{
+  const source = '1. **官方 `A\\` 图标**：说明 `24×24` / `\\`。';
+  ok(normalizeAnswerMarkdown(source) === '1. **官方 `A\\ ` 图标**：说明 `24×24` / `\\ `。',
+    '只填充行内代码的结束分隔符，保留粗体和普通正文');
+  const nested = '代码 ``A\\`B\\``，普通文字 \\`。';
+  ok(normalizeAnswerMarkdown(nested) === '代码 ``A\\`B\\ ``，普通文字 \\`。',
+    '按相同数量的反引号结束，保留正文转义和代码内部的反引号');
+  for (const code of ['~~~md\n' + source + '\n~~~', '> ```md\n> ' + source + '\n> ```', '    ' + source]) {
+    ok(normalizeAnswerMarkdown(code) === code, '保留围栏和缩进代码中的 Markdown 源文');
+  }
+}
+
+section('章节稿：审稿段号、插图及图注');
+{
+  const input = '[P01] # 一张照片能回答什么\n\n[P02] 正文见 [P01]。\n\n[P03] ![标注示意](../visuals/标注.png)\n\n[P04] *图 4.1 同一张照片。*\n\n```md\n[P05] ![代码](test.png)\n```';
+  const manuscript = readAnswerDocument(input);
+  const parts = planAnswer(manuscript.text, { figures: true });
+  const figure = parts.find(part => part.kind === 'figure');
+  ok(manuscript.manuscript && manuscript.text.startsWith('# 一张照片能回答什么'), '章节标题前的审稿段号消失');
+  ok(manuscript.text.includes('见 [P01]') && manuscript.text.includes('[P05] ![代码]'), '行内编号与代码原样保留');
+  ok(readAnswerDocument('[P01] 优先级说明').text === '[P01] 优先级说明', '单独出现的业务编号保留');
+  ok(figure?.caption === '图 4.1 同一张照片。' && parts.length === 3, '独立插图与其图注成组，代码不拆分');
+  ok(figure && answerImagePath(figure.source, true) === 'visuals/标注.png', '历史稿件的图件引用按工作区解析');
+  ok(answerImagePath('../visuals/%2e%2e/%2e%2e/private.png', true) === null &&
+    answerImagePath('C:/private.png', true) === null, '拒绝工作区之外的图片路径');
+}
+
+section('回答中的聊天图片');
+{
+  const options = { figures: true, imageLinks: true };
+  const samples = '- **抽帧确认**：[final_logo_open.png](file:///D:/clab/previews/final_logo_open.png)（片头 7.2s）、' +
+    '[final_logo_close.png](file:///D:/clab/previews/final_logo_close.png)（片尾 74.6s）';
+  const gallery = planAnswer(samples, options)[0];
+  ok(gallery?.kind === 'image-gallery' && gallery.title === '抽帧确认' &&
+    gallery.images.map(image => image.note).join('|') === '片头 7.2s|片尾 74.6s', '同一组本地图片保留标题和图注');
+  const mixed = planAnswer('看这张[片头](<out/shot 01.png>)的左上角，再看[参考](https://example.com/ref.png)。', options);
+  ok(mixed[0]?.kind === 'md' && mixed[0].text === '看这张片头的左上角，再看[参考](https://example.com/ref.png)。' &&
+    mixed[1]?.kind === 'image-gallery' && mixed[1].images[0].source === 'out/shot 01.png', '带空格的图片链接形成缩略图，保留正文和普通外链');
+  ok(planAnswer('看 `[参考](shot.png)`\n\n~~~md\n' + samples + '\n~~~', options)
+    .every(segment => segment.kind === 'md'), '代码中的图片示例维持原样');
+  ok(chatImageFile('file:///D:/output/a%20b.png') === 'D:/output/a b.png' &&
+    !chatImageFile('file://remote/share/a.png') && !chatImageFile('out/%2e%2e/a.png'), '本地路径支持转义并保持工作区边界');
+}
+
+section('回答中的本地视频');
+{
+  const link = '- **最终可播放视频**：[anthropic-story.mp4](file:///D:/clab/anthropic-story-animation/anthropic-story.mp4)';
+  const segments = planAnswer(`渲染完成。\n\n${link}\n- [配乐](soundtrack.wav)`, { videos: true });
+  const video = segments.find(segment => segment.kind === 'video');
+  ok(video?.label === 'anthropic-story.mp4' && segments.length === 3, '生成的媒体链接显示为单独的视频卡，邻近内容保留');
+  const updatedVideo = planAnswer(link + '（已覆盖更新）', { videos: true })[0];
+  ok(updatedVideo.kind === 'video' && updatedVideo.note === '已覆盖更新', '视频链接后的补充说明随卡片展示');
+  ok(planAnswer(link, { videos: true, streaming: true }).every(segment => segment.kind === 'md') &&
+    planAnswer(link).every(segment => segment.kind === 'md'), '流式或无持久消息的回答保留原文，视频卡等待消息落库');
+  ok(planAnswer('~~~md\n' + link + '\n~~~', { videos: true }).every(segment => segment.kind === 'md'), '代码围栏中的示例不转播放器');
+  ok(planAnswer('![录像](<导出/试播 文件.webm>)', { videos: true, figures: true })[0]?.kind === 'video',
+    '支持带空格的本地视频嵌入');
+  ok(chatVideoFile('file:///D:/output/a%20b.mp4') === 'D:/output/a b.mp4' &&
+    !chatVideoFile('file://remote/share/a.mp4') && !chatVideoFile('out/%2e%2e/a.mp4') &&
+    !chatVideoFile('https://remote/video.mp4') && !chatVideoFile('video.mp4:stream'), '本地路径解码，拒绝远程、目录跳转和数据流路径');
+}
 
 /* ══════════════ ① 协议白名单 ══════════════ */
 
@@ -283,6 +362,19 @@ section('表格卡：解析、对齐、数值列、折叠阈值');
   ok(t?.rows[0].length === 3 && t?.rows[0][2] === '', '少列的行走位补空（渲染层不用管列数）');
 }
 
+section('表格卡：日期区间表注');
+
+{
+  const statement = '日期筛选采用左闭右开区间，采集日等于起始日时纳入，等于结束日时排除。';
+  const text = [statement + '区间内没有观测记录。', '', '| 起始日（含） | 结束日（不含） | 命中的采集日 |',
+    '| --- | --- | --- |', '| 2020-01-01 | 2021-01-01 | 无 |'].join('\n');
+  const table = tableOf(text);
+  ok(table?.header.join(',') === '起始日,结束日,采集日' && table.note === '起始日计入，结束日不计入。', '明确的日期区间缩短表头并保留表注');
+  ok(planAnswer(text).some(s => s.kind === 'md' && s.text.trim() === '区间内没有观测记录。'), '移走重复日期规则，保留相邻解释');
+  const unpaired = tableOf(text.replace('结束日（不含）', '结束日（含）'));
+  ok(unpaired?.header[0] === '起始日（含）' && !unpaired.note, '不改写其他区间边界');
+}
+
 section('表格卡：不合格的 `|` 文本不误判');
 
 {
@@ -442,7 +534,7 @@ section('接线：主进程 / preload / 装饰 / 设置项');
   ok(/\.tc-answer-table-scroll[\s\S]*?max-height: 360px/.test(cssBlock), '滚动容器有纵向上限（吸顶才有意义）');
   ok(/\.tc-answer-table-scroll[\s\S]*?overflow: auto/.test(cssBlock), '滚动容器双向可滚');
   ok(/data-align='right'/.test(cssBlock), '数值列右对齐有样式落点');
-  ok(/th:first-child[\s\S]*?white-space: nowrap/.test(cssBlock), '首列不换行');
+  ok(/\.tc-answer-table :is\(th, td\)\s*\{[^}]*overflow-wrap: anywhere/.test(cssBlock), '所有列允许长文字在单元格内换行');
   ok(/rgb\(var\(--color-/.test(cssBlock), '表格/图表卡颜色全部走 --color-* 令牌');
   ok(!/#[0-9a-fA-F]{3,8}/.test(cssBlock), '新增样式没有硬编码十六进制颜色');
 }

@@ -111,6 +111,13 @@ function readText(p: string): string | null {
   }
 }
 
+/** Qoder 写下的桌面账号快照，窗口退出后仍可读取。只使用登录标记。 */
+export function isQoderDesktopSignedIn(home: string, agentId: 'qoder' | 'qoder-cn'): boolean {
+  const cn = agentId === 'qoder-cn';
+  const status = readJson(join(home, cn ? '.qoder-cn' : '.qoder', '.qoder-app-status.json'));
+  return status?.product === (cn ? 'qodercn' : 'qoder') && status.logged_in === true;
+}
+
 /**
  * Qoder 国内版：`~/.qoder-cn`。
  *

@@ -489,6 +489,7 @@ async function main() {
       ok(!!sid, '[9] 造出一条空会话', `${sid} / ${first}`);
 
       await page.goto(`${base}/chat/${sid}`, { waitUntil: 'domcontentloaded' });
+      await page.locator("[data-draft-agent]").click();
       await page.waitForSelector(`[data-agent="${first}"]`, { timeout: 20000 });
       ok(
         (await page.getAttribute(`[data-agent="${first}"]`, 'aria-pressed')) === 'true',
@@ -519,6 +520,7 @@ async function main() {
         { timeout: 15000 }
       );
       await page.locator(`[data-agent="${secondAgent}"]`).click();
+      await page.locator("[data-draft-agent]").click();
       await page.waitForFunction(
         id => document.querySelector(`[data-agent="${id}"]`)?.getAttribute('aria-pressed') === 'true',
         secondAgent,
@@ -542,6 +544,7 @@ async function main() {
 
       // 刷新一次：改完的 Agent 要能挺过重载
       await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.locator("[data-draft-agent]").click();
       await page.waitForSelector(`[data-agent="${secondAgent}"]`, { timeout: 20000 });
       ok(
         (await page.getAttribute(`[data-agent="${secondAgent}"]`, 'aria-pressed')) === 'true',

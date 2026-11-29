@@ -1,0 +1,127 @@
+.tc-turn-rail {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  pointer-events: none;
+}
+
+.tc-turn-rail-track {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 50%;
+  translate: 0 -50%;
+  width: 28px;
+  max-height: calc(100% - 24px);
+  overflow: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+  pointer-events: auto;
+}
+
+.tc-turn-marker {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 18px;
+  padding-inline-start: 5px;
+  border: 0;
+  border-radius: var(--td-radius-default);
+  background: transparent;
+  color: var(--td-text-color-placeholder);
+  cursor: pointer;
+}
+
+.tc-turn-marker > span {
+  width: 20px;
+  height: 3px;
+  border-radius: 2px;
+  background: currentColor;
+  transform: scaleX(0.48);
+  transform-origin: left;
+  transition: transform 160ms ease-out, color 160ms ease-out;
+}
+.tc-turn-marker[aria-current] { color: var(--td-brand-color); }
+.tc-turn-marker[aria-current] > span { transform: scaleX(0.8); }
+.tc-turn-marker:is(:hover, :focus-visible) { color: var(--td-text-color-primary); }
+.tc-turn-marker:is(:hover, :focus-visible) > span { transform: scaleX(1); }
+.tc-turn-marker:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: -2px; }
+.tc-turn-marker:disabled { cursor: wait; opacity: 0.55; }
+
+.tc-turn-preview {
+  position: absolute;
+  inset-inline-start: 35px;
+  translate: 0 -50%;
+  width: min(18rem, calc(100% - 47px));
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--td-radius-large);
+  background: var(--tc-surface-raised);
+  background: rgb(from var(--tc-surface-raised) r g b / 1);
+  color: var(--td-text-color-primary);
+  box-shadow: var(--shadow-popup);
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.tc-turn-preview[data-edge="top"] { translate: 0 0; }
+.tc-turn-preview[data-edge="bottom"] { translate: 0 -100%; }
+.tc-turn-preview strong, .tc-turn-preview p {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+}
+.tc-turn-preview strong { -webkit-line-clamp: 2; font-weight: 600; }
+.tc-turn-preview p { margin: 0.25rem 0 0; -webkit-line-clamp: 3; color: var(--td-text-color-secondary); }
+
+.tc-round-picker { min-width: 0; }
+.tc-round-picker-label { display: block; margin-block-end: 4px; font-size: var(--text-caption); color: var(--td-text-color-secondary); }
+.tc-round-picker-trigger, .tc-round-option {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  gap: 8px;
+  text-align: start;
+  cursor: pointer;
+}
+.tc-round-picker-trigger {
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px solid var(--tc-edge);
+  border-radius: var(--td-radius-default);
+  background: var(--td-bg-color-component);
+}
+.tc-round-picker-trigger:disabled { opacity: 0.55; cursor: default; }
+.tc-round-picker-trigger:is(:hover, [aria-expanded="true"]) { background: var(--tc-fill-hover); }
+.tc-round-picker-trigger[aria-expanded="true"] :last-child:is(svg) { rotate: 180deg; }
+.tc-round-picker-list {
+  max-height: min(10.5rem, 32dvh);
+  margin-block-start: 4px;
+  padding: 4px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  border: 1px solid var(--tc-edge);
+  border-radius: var(--td-radius-default);
+  background: var(--td-bg-color-container);
+}
+.tc-round-option {
+  min-height: 32px;
+  padding: 5px 7px;
+  border-radius: var(--td-radius-default);
+}
+.tc-round-option:is(:hover, :focus-visible) { background: var(--tc-fill-hover); }
+.tc-round-option[aria-current] { background: var(--tc-fill-selected); }
+.tc-round-picker-trigger:focus-visible, .tc-round-option:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: -2px; }
+.tc-round-picker-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tc-round-picker time { flex: none; font-size: var(--text-caption); font-variant-numeric: tabular-nums; color: var(--td-text-color-secondary); }
+.tc-round-picker svg { flex: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .tc-turn-marker > span { transition: none; }
+}
+
+@media (max-width: 640px) {
+  .tc-turn-rail-track { width: 24px; }
+  .tc-turn-marker { height: 21px; padding-inline-start: 3px; }
+  .tc-turn-marker > span { width: 17px; }
+  .tc-turn-preview { inset-inline-start: 29px; }
+}

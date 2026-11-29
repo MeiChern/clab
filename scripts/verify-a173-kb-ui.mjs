@@ -17,8 +17,9 @@
  *
  * 运行：node scripts/verify-a173-kb-ui.mjs
  */
+import { pickEnum } from './lib/enum-select.mjs';
 import { createServer } from 'node:http';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { build } from 'esbuild';
@@ -101,10 +102,14 @@ function themeTokensFromIndexCss(css) {
 }
 
 const FIXTURE_ENTRY = String.raw`
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { KnowledgeBasePanel } from '../../../src/components/kb/KnowledgeBasePanel';
+import { KbAnswerCitations, kbCellText, useKbAnswerReferences } from '../../../src/components/kb/KbAnswerCitations';
+import { useComposerPicks } from '../../../src/components/kb/composerPicks';
+import { KB_PANEL_EVENT } from '../../../src/components/kb/panelEvents';
+import '../../../src/components/kb/composerPicks.css';
 import { ChatHeader } from '../../../src/components/ChatHeader';
 import { GroupChatHeader } from '../../../src/components/GroupChatHeader';
 import './tokens.css';
@@ -210,6 +215,12 @@ const HITS = [
   },
 ];
 
+let bindings = [
+  { id: 'my-zotero', kind: 'zotero', group: 'materials', label: '研究组 Zotero', path: 'D:/Library/zotero.sqlite',
+    indexedAt: '2026-11-03T02:18:00Z', documents: 12 },
+  { id: 'my-papers', kind: 'papers', group: 'papers', label: '光伏项目论文', path: 'D:/Library/papers',
+    indexedAt: '2026-11-03T02:18:00Z', documents: 6 },
+];
 function json(data, statusCode) {
   return new Response(JSON.stringify(data), {
     status: statusCode || 200,
@@ -226,6 +237,35 @@ window.fetch = async function (input, init) {
   }
   calls.push({ method: method, url: url, body: body });
 
+  if (url === '/api/knowledge/sources') {
+    if (method === 'GET') return json({ sources: bindings });
+    const source = { id: 'local-added', group: 'papers', documents: 0, indexedAt: null, ...body };
+    bindings.push(source);
+    return json({ source });
+  }
+  if (url === '/api/knowledge/sources/local-added/index' && method === 'POST') {
+    const source = bindings.find(item => item.id === 'local-added');
+    source.documents = 4;
+    source.indexedAt = '2026-11-04T02:18:00Z';
+    source.warningCount = 1;
+    source.warnings = ['扫描件暂未提取文字'];
+    return json({ source });
+  }
+  if (url === '/api/knowledge/sources/local-added' && method === 'DELETE') {
+    bindings = bindings.filter(source => source.id !== 'local-added');
+    return json({ ok: true });
+  }
+  if (url.includes('/api/knowledge/native-search') && method === 'POST') {
+    return json({ hits: bindings.filter(source => body.sourceIds.includes(source.id)).map(source => ({
+      source: source.group, sourceId: source.id, sourceLabel: source.label,
+      id: source.id + '-water', title: 'Soil water', snippet: 'Local evidence excerpt', locator: 'Section 2',
+      pickToken: body.forPreview ? source.id + '-receipt' : undefined
+    })), warnings: [] });
+  }
+  if ((url === '/api/knowledge/preview' && body.token === 'my-papers-receipt' && body.sessionId === 's1') ||
+    url === '/api/knowledge/citations/s1/fixture-answer/paper-evidence/original') {
+    return json({ kind: 'html', text: 'Local evidence excerpt' });
+  }
   if (url.indexOf('/api/kb/sessions/') >= 0 && method === 'PATCH') {
     disabledReason = body && body.indexed ? null : 'user';
     return json({ sessionId: 's1', chunks: 0, skipped: false, reason: null, state: null });
@@ -291,14 +331,34 @@ window.fetch = async function (input, init) {
   return json({});
 };
 
+const replyText = '论文证据 [KB:paper-evidence]';
+function FixtureAnswer() {
+  return <p>{kbCellText(replyText, useKbAnswerReferences(), text => text)}</p>;
+}
+
 function Fixture() {
   const [scope, setScope] = useState('workspace');
   // E1：夹具要能真实反映「关闭」—— 否则 Esc 关不掉也没人发现。
   const [open, setOpen] = useState(true);
+  const [request, setRequest] = useState();
+  const picks = useComposerPicks('s1');
+  useEffect(() => {
+    const handle = event => { setRequest(event.detail); setOpen(true); };
+    window.addEventListener(KB_PANEL_EVENT, handle);
+    return () => window.removeEventListener(KB_PANEL_EVENT, handle);
+  }, []);
   return (
     <MemoryRouter>
+      {picks.some(pick => pick.token === 'my-papers-receipt') && <KbAnswerCitations sessionId="s1" message={{
+        id: 'fixture-answer', content: replyText, kbRefs: [{
+          citationId: 'paper-evidence', sessionId: '', sourceType: 'native', sourceLabel: '光伏项目论文',
+          sessionTitle: 'Soil water', locator: 'Section 2', snippet: 'Local evidence excerpt', role: 'source', timeEnd: '',
+        }],
+      }}><FixtureAnswer /></KbAnswerCitations>}
       <KnowledgeBasePanel
         open={open}
+        request={request}
+        trace={request?.trace}
         sessionId="s1"
         sessionTitle="重构权限中间件"
         scope={scope}
@@ -353,8 +413,7 @@ function HeaderFixture() {
 /**
  * 群聊头部夹具：与单聊同一套容器宽度档位。
  *
- * 群的识别信息更多（成员头像堆叠 + 人数 + 编排模式 + 工作流），
- * 长群名用来验证「先挤名字以外的东西，名字有 6 汉字地板」。
+ * 用长群名验证头像、人数和唯一的设置入口能同时显示。
  */
 function GroupHeaderFixture() {
   const members = [
@@ -376,14 +435,10 @@ function GroupHeaderFixture() {
           title="产品与研发协作群 · 知识库索引与检索验收（这是一个用于验证群聊窄宽截断的长群名示例）"
           members={members}
           onlineCount={2}
-          orchestration="dispatch"
-          onOrchestrationChange={function () {}}
           onRename={function () {}}
           onShowAgentDetail={function () {}}
           settingsOpen={false}
           onSettingsOpenChange={function () {}}
-          onOpenWorkflow={function () {}}
-          sessionId="s1"
         />
       </div>
     </MemoryRouter>
@@ -453,6 +508,13 @@ const utilities = await postcss([
 ]).process('@tailwind utilities;', { from: undefined });
 await writeFile(join(FIXTURE_DIR, 'utilities.css'), utilities.css, 'utf8');
 
+// esbuild 单独运行时不会展开 Vite 的品牌图标 glob。
+const logosDir = join(ROOT, 'src/assets/brand-logos');
+const imageTypes = { '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webp': 'image/webp' };
+const logoUrls = Object.fromEntries(await Promise.all((await readdir(logosDir))
+  .filter(file => extname(file) in imageTypes)
+  .map(async file => [`./assets/brand-logos/${file}`,
+    `data:${imageTypes[extname(file)]};base64,${(await readFile(join(logosDir, file))).toString('base64')}`])));
 await build({
   entryPoints: [join(FIXTURE_DIR, 'entry.tsx')],
   outdir: FIXTURE_DIR,
@@ -461,7 +523,8 @@ await build({
   format: 'iife',
   platform: 'browser',
   jsx: 'automatic',
-  define: { 'process.env.NODE_ENV': '"production"' },
+  define: { 'process.env.NODE_ENV': '"production"', 'import.meta.glob': 'kbFixtureGlob' },
+  banner: { js: `const kbFixtureGlob = pattern => pattern.startsWith('./assets/brand-logos/') ? ${JSON.stringify(logoUrls)} : {};` },
   // 夹具在系统临时目录里，依赖解析必须显式指回项目 node_modules。
   nodePaths: [join(ROOT, 'node_modules')],
   // Agent 头像等静态资源：Vite 下由资源管线处理，esbuild 这里给个等价实现。
@@ -532,8 +595,11 @@ try {
       visible: !!document.querySelector('[data-kb-search-input]')?.getClientRects().length,
     };
   });
-  ok(!!layout.search && !!layout.stats && layout.search < layout.stats, '检索区排在索引概览之前', `search=${layout.search} stats=${layout.stats}`);
+  ok(layout.search !== null && layout.stats === null, '查资料首屏只显示检索，维护信息位于管理页');
   ok(layout.visible, '首屏可直接操作检索输入');
+  await ready.locator('[data-kb-view="references"]').click();
+  ok(await ready.getByText('这条回复没有知识库检索记录').isVisible(), '普通回复的出处页显示未检索');
+  await ready.locator('[data-kb-view="manage"]').click();
   ok(
     (await ready.locator('[data-kb-settings-fold]').getAttribute('data-open')) === 'false',
     '知识库设置默认收起'
@@ -596,6 +662,7 @@ try {
   ok(!!policyCall && policyCall.body && policyCall.body.allowProject === true, '确认后写入 allowProject=true');
 
   console.log('\n[3] 来源卡字段');
+  await ready.locator('[data-kb-view="search"]').click();
   await ready.locator('[data-kb-search-input]').fill('权限中间件');
   await ready.locator('[data-kb-search-action]').click();
   await ready.waitForSelector('[data-kb-hit]');
@@ -615,8 +682,84 @@ try {
   const opened = await ready.evaluate(() => window.__kbOpened);
   ok(!!opened && opened.sessionId === 's1' && opened.messageId === 'm1', '跳转参数来自 messageIds', JSON.stringify(opened));
 
+  const nativePage = await openPanel('ready');
+  await nativePage.locator('.kb-range-picker > summary').click();
+  await nativePage.locator('[data-kb-source="history"]').uncheck();
+  await nativePage.getByRole('checkbox', {name: '光伏项目论文'}).check();
+  await nativePage.locator('[data-kb-search-input]').fill('water');
+  const searches = () => nativePage.evaluate(() => window.__kbCalls.filter(call => call.url.endsWith('search')));
+  ok((await searches()).length === 0, '打开、勾选、输入都不触发知识库检索');
+  await nativePage.locator('[data-kb-search-action]').click();
+  const nativeCard = nativePage.locator('[data-kb-native-hit="my-papers"]');
+  const nativeText = await nativeCard.innerText();
+  const submitted = await searches();
+  ok(submitted.length === 1 && submitted[0].body.sourceIds.join() === 'my-papers', '提交时只查选中的绑定');
+  ok(nativeText.includes('光伏项目论文') && nativeText.includes('Local evidence excerpt') && nativeText.includes('Section 2'), '资料卡显示实际的绑定名称、命中的证据和位置');
+  const original = nativePage.getByRole('dialog', { name:'查看原文' });
+  await nativeCard.getByRole('button', { name:'查看原文' }).click();
+  await original.getByText('Local evidence excerpt', { exact:false }).waitFor();
+  ok(await original.getByText('定位到的原文', { exact:true }).isVisible(), '检索结果直接预览对应原文');
+  await nativePage.keyboard.press('Escape');
+  await original.waitFor({ state:'hidden' });
+  const shortSearch = await nativePage.addStyleTag({ content: '[data-kb-search-body]:not([hidden]) { flex: 0 0 140px; max-height: 140px; }' });
+  const checkbox = nativeCard.getByRole('checkbox', { name:'选用此片段' });
+  await checkbox.check();
+  const searchBody = nativePage.locator('[data-kb-search-body]');
+  const scrollBefore = await searchBody.evaluate(el => { el.scrollTop = 24; return el.scrollTop; });
+  await nativePage.locator('[data-kb-view="references"]').click();
+  await nativePage.locator('[data-kb-view="search"]').click();
+  ok(await checkbox.isChecked() && await nativePage.locator('[data-kb-search-input]').inputValue() === 'water' &&
+    await nativePage.getByRole('checkbox', {name:'光伏项目论文'}).isChecked() && (await searches()).length === 1,
+  '切换出处再回来保留输入、来源、结果和勾选');
+  const scrollAfter = await searchBody.evaluate(el => el.scrollTop);
+  ok(scrollBefore > 0 && scrollAfter === scrollBefore, '切换侧栏保留搜索滚动位置', `${scrollBefore} → ${scrollAfter}`);
+  await shortSearch.evaluate(el => el.remove());
+  await nativePage.getByRole('button', {name:'带入下一条提问（1）'}).click();
+  await nativePage.locator('[data-kb-panel]').waitFor({state:'hidden'});
+  const inline = nativePage.locator('[data-kb-inline="paper-evidence"]');
+  await inline.click();
+  const reference = nativePage.locator('[data-kb-citation="paper-evidence"]');
+  ok(await reference.getByRole('button', {name:/Soil water/}).getAttribute('aria-expanded') === 'true', '正文引文展开同一条带入证据');
+  await reference.getByRole('button', {name:'查看原文'}).click();
+  await original.getByText('Local evidence excerpt', { exact:false }).waitFor();
+  ok(await original.getByText('定位到的原文', { exact:true }).isVisible(), '从回答引用读出同一条原文');
+  await nativePage.keyboard.press('Escape');
+  await original.waitFor({state:'hidden'});
+  await nativePage.locator('[data-kb-view="search"]').click();
+  ok(await nativeCard.isVisible() && await nativePage.locator('[data-kb-search-input]').inputValue() === 'water', '带入提问关闭侧栏后可继续原搜索');
+  await nativePage.locator('[data-kb-view="manage"]').click();
+  await pickEnum(nativePage.getByRole('combobox', { name: '资料类型' }), 'papers');
+  await nativePage.getByLabel('资料源名称').fill('野外调查 PDF');
+  await nativePage.getByLabel('本机路径').fill('D:/Papers/fieldwork');
+  await nativePage.getByRole('button', {name:'添加资料源'}).click();
+  const added = nativePage.locator('[data-kb-binding="local-added"]');
+  await added.getByText('待建立索引').waitFor();
+  const mutations = () => nativePage.evaluate(() => window.__kbCalls.filter(c => c.url.includes('/knowledge/sources') && c.method !== 'GET'));
+  ok((await mutations()).length === 1 && (await mutations())[0].body.path === 'D:/Papers/fieldwork', '绑定原始论文目录不会自行建立索引');
+  await added.getByRole('button', {name: '建立索引'}).click();
+  await added.getByText('4 条证据', {exact:false}).waitFor();
+  await added.getByText('1 条索引提示').click();
+  ok(await added.getByText('扫描件暂未提取文字').isVisible(), '部分文件无法提取时显示索引提示');
+  ok(await added.getByRole('button', {name:'更新索引'}).isVisible(), '已建索引有更新入口');
+  await nativePage.locator('[data-kb-view="search"]').click();
+  if (!await nativePage.locator('.kb-range-picker[open]').count())
+    await nativePage.locator('.kb-range-picker > summary').click();
+  await nativePage.locator('[data-kb-source="history"]').uncheck();
+  await nativePage.getByRole('checkbox', {name: '野外调查 PDF'}).check();
+  await nativePage.locator('[data-kb-search-input]').fill('water');
+  await nativePage.locator('[data-kb-search-action]').click();
+  await nativePage.locator('[data-kb-native-hit="local-added"]').waitFor();
+  await nativePage.locator('[data-kb-view="manage"]').click();
+  await added.getByRole('button', {name:'解除绑定',exact:true}).click();
+  await added.getByRole('button', {name:'确认解除绑定'}).click();
+  await added.waitFor({state:'detached'});
+  await nativePage.locator('[data-kb-view="search"]').click();
+  ok((await nativePage.locator('[data-kb-native-hit]').count()) === 0, '解除绑定时已显示的结果清空');
+  await nativePage.close();
+
   console.log('\n[5] 自动停 / 手动关');
   const autoPage = await openPanel('auto');
+  await autoPage.locator('[data-kb-view="manage"]').click();
   await autoPage.locator('[data-kb-settings-toggle]').click();
   const autoBadge = await autoPage.locator('[data-kb-stop-reason]').innerText();
   ok(autoBadge.includes('自动停'), '自动停有独立标签');
@@ -635,6 +778,7 @@ try {
   ok(!!restoreCall && restoreCall.body.indexed === true, '恢复索引调用 PATCH indexed=true');
 
   const manualPage = await openPanel('manual');
+  await manualPage.locator('[data-kb-view="manage"]').click();
   await manualPage.locator('[data-kb-settings-toggle]').click();
   const manualText = await manualPage.locator('[data-kb-session-section]').innerText();
   ok(manualText.includes('你手动关'), '手动关有独立标签');
@@ -647,6 +791,7 @@ try {
   console.log('\n[6] 重建提示与空态');
   // A1 之后回填/重建收在设置分组里，这里新开一页并展开，避免被前面的交互状态干扰。
   const rebuildPage = await openPanel('ready');
+  await rebuildPage.locator('[data-kb-view="manage"]').click();
   await rebuildPage.locator('[data-kb-settings-toggle]').click();
   ok((await rebuildPage.locator('[data-kb-rebuild]').innerText()).includes('重建索引'), '重建入口可见');
   await rebuildPage.locator('[data-kb-rebuild]').click();
@@ -707,6 +852,7 @@ try {
   ok(true, '深色截图', join(SHOTS, 'dark.png'));
 
   const emptyPage = await openPanel('empty');
+  await emptyPage.locator('[data-kb-view="manage"]').click();
   await emptyPage.setViewportSize({ width: 1180, height: 1240 });
   ok(await emptyPage.locator('[data-kb-empty]').isVisible(), '空态不是空白页');
   ok((await emptyPage.locator('[data-kb-empty]').innerText()).includes('先建索引'), '空态给出「先建索引」动作');
@@ -817,23 +963,22 @@ try {
       fullName: el.querySelector('span[title]')?.getAttribute('title') || '',
     }));
     ok(
-      titleInfo.minWidth >= 96 && titleInfo.width >= titleInfo.minWidth - 0.5,
-      `群聊 ${width}px：群名保底约 6 个汉字宽`,
+      titleInfo.width >= 96,
+      `群聊 ${width}px：群名保留至少 6 个汉字的实际宽度`,
       `${titleInfo.width.toFixed(0)}px / min ${titleInfo.minWidth}px`
     );
     ok(
       titleInfo.fullName.includes('产品与研发协作群'),
       `群聊 ${width}px：群名截断后仍可读回全名（title）`
     );
-    // S2-2（审查报告）：群名与成员信息合并为「群名（N 人 · M 在线）」。
     ok(
-      titleInfo.text.includes('（5 人'),
+      statusInfo.text.includes('5 人'),
       `群聊 ${width}px：成员数未被挤掉`,
       titleInfo.text.slice(-10)
     );
     // textContent 里有不算数：必须真的落在 h1 的框内，不能被 overflow 裁掉。
     const countInfo = await page.locator('.chat-row h1').evaluate(el => {
-      const count = Array.from(el.querySelectorAll('span')).find(s => /（\d+ 人/.test(s.textContent || ''));
+      const count = el.querySelector('[data-chat-status] > span');
       if (!count) return null;
       const rect = count.getBoundingClientRect();
       return { width: rect.width, right: rect.right, boxRight: el.getBoundingClientRect().right };
@@ -845,16 +990,10 @@ try {
     );
 
     const avatarCount = await page.locator('[data-member-avatar]').count();
-    ok(avatarCount === 4, `群聊 ${width}px：成员头像堆叠保留 4 个`, `${avatarCount} 个`);
+    ok(avatarCount === 5, `群聊 ${width}px：成员头像堆叠保留 5 个`, `${avatarCount} 个`);
 
-    const kbLabelVisible = await page.locator('[data-kb-chip-label]').isVisible();
-    if (width <= 1024) {
-      ok(!kbLabelVisible, `群聊 ${width}px：知识库入口退化为单色图标`);
-      const ariaLabel = await page.locator('[data-kb-chip]').getAttribute('aria-label');
-      ok(!!ariaLabel && ariaLabel.includes('知识库'), `群聊 ${width}px：图标按钮保留 aria-label`, ariaLabel || '');
-    } else {
-      ok(kbLabelVisible, `群聊 ${width}px：知识库入口保留文字`);
-    }
+    ok(!(await page.locator('[data-kb-chip]').count()), `群聊 ${width}px：知识库入口收进群设置`);
+    ok(await page.getByRole('button', { name: '群聊设置' }).isVisible(), `群聊 ${width}px：群聊设置入口可见`);
 
     await page.screenshot({ path: join(HEADER_SHOTS, `group-${width}-light.png`) });
     await page.evaluate(() => document.documentElement.classList.add('dark'));
@@ -869,6 +1008,7 @@ try {
   // 而骨架的脉冲恰恰要验证「动效存在」。加载态本身是静态结构，不加冻结也稳定。
   const skel = await context.newPage();
   await skel.goto(`${base}/index.html?state=loading`, { waitUntil: 'load' });
+  await skel.locator('[data-kb-view="manage"]').click();
   await skel.waitForSelector('[data-kb-skeleton]');
   const skelInfo = await skel.evaluate(() => {
     const root = document.querySelector('[data-kb-skeleton]');
@@ -889,7 +1029,7 @@ try {
   ok(skelInfo.text === '', '骨架不显示可见文字（不再只有一句灰字）', JSON.stringify(skelInfo.text));
   ok(skelInfo.legacy === 0, '旧的单行加载语已移除');
   ok(skelInfo.stats === 5, '状态卡骨架按知识库实际 5 个区块铺满', `${skelInfo.stats} 个`);
-  ok(skelInfo.columns === 5, '骨架状态卡与真实 .kb-stats 同一套网格', `${skelInfo.columns} 列`);
+  ok(skelInfo.columns === 2, '侧栏的索引统计采用双列布局', `${skelInfo.columns} 列`);
   ok(!!skelInfo.animation && skelInfo.animation !== 'none', '骨架块带脉冲动效', skelInfo.animation || '');
   await skel.screenshot({ path: join(SHOTS, 'kb-skeleton-light.png') });
   await skel.evaluate(() => document.documentElement.classList.add('dark'));

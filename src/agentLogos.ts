@@ -1,185 +1,72 @@
-/**
- * Agent 官方 Logo 清单。
- *
- * 来源：https://asvg.app —— 每个条目的 `source` 字段记录了原始页面，
- * 便于日后核对版本或重新下载。
- *
- * 为什么用资源文件 + <img> 而不是把 path 内联进 JS：
- *   1. 这些是**彩色 logo**（gemini 5 色、doubao 3 色、workbuddy/codex 用渐变），
- *      内联成单条 path 并强制填充白色会丢掉品牌识别度；
- *   2. SVG 内部有 `url(#paint0_linear_...)` 这类渐变引用，若把多个 SVG
- *      内联进同一份 DOM，这些 id 会**互相冲突**，导致渲染串色。
- *      走 <img> 时每个 SVG 处于独立文档上下文，天然隔离；
- *   3. 浏览器可缓存，且支持任意 viewBox 与宽高比（object-fit 处理）。
- *
- * 商标归属各家厂商所有，此处仅用于标识对应的 Agent。
- */
+import { AGENT_LOGOS, type AgentLogo } from './basicAgentLogos';
+import brandSources from './assets/brand-logos/sources.json';
+export { AGENT_LOGOS, type AgentLogo } from './basicAgentLogos';
 
-import workbuddyLogo from './assets/agent-logos/workbuddy.svg';
-import codexLogo from './assets/agent-logos/codex.svg';
-import geminiLogo from './assets/agent-logos/gemini.svg';
-import opencodeLogo from './assets/agent-logos/opencode.svg';
-import claudeLogo from './assets/agent-logos/claude.svg';
-import hermesLogo from './assets/agent-logos/hermes.svg';
-import cursorLogo from './assets/agent-logos/cursor.svg';
-import qoderLogo from './assets/agent-logos/qoder.svg';
-import doubaoLogo from './assets/agent-logos/doubao.svg';
-import zcodeLogo from './assets/agent-logos/zcode.svg';
-import kimicodeLogo from './assets/agent-logos/kimicode.svg';
-import traeLogo from './assets/agent-logos/trae.svg';
-import piLogo from './assets/agent-logos/pi.png';
-import antigravityLogo from './assets/agent-logos/antigravity.png';
-import deepseekHarnessLogo from './assets/agent-logos/deepseek-harness.svg';
+/** 按 key 取 logo。服务商头像来自各自官网，随应用离线加载。 */
+const brandFiles = import.meta.glob<string>('./assets/brand-logos/*.{svg,png,ico,webp}', {
+  eager: true, query: '?url', import: 'default',
+});
+const brandLogos = new Map<string, AgentLogo>(Object.entries(brandSources).map(([key, { file, source }]) => [key, {
+  src: brandFiles[`./assets/brand-logos/${file}`], tile: 'light', fit: 'contain', source,
+}]));
 
-export interface AgentLogo {
-  /** Vite 解析后的资源地址 */
-  src: string;
-  /**
-   * 底衬：
-   *   'light' —— logo 本身透明或深色，需要浅色底才看得清
-   *   'none'  —— logo 自带背景（圆角方块/渐变），直接铺满头像
-   */
-  tile: 'light' | 'none';
-  /**
-   * 图形的铺法：
-   *   'contain' —— 居中留白，适合不规则图形
-   *   'cover'   —— 铺满并裁成圆形，适合自带方形底的 logo
-   */
-  fit: 'contain' | 'cover';
-  /** 品牌主色，用于兜底首字母色块与强调色 */
-  hex: string;
-  /** 原始页面，便于核对 */
-  source: string;
-}
-
-/** key 与 Agent 的 id 对齐，前端按 id 直接取用 */
-export const AGENT_LOGOS: Record<string, AgentLogo> = {
-  workbuddy: {
-    src: workbuddyLogo,
-    // 自带青绿渐变圆角方块，铺满裁圆后本身就是一枚 app 图标
-    tile: 'none',
-    fit: 'cover',
-    hex: '#0EC8A9',
-    source: 'https://asvg.app/icons/workbuddy',
-  },
-  codex: {
-    src: codexLogo,
-    // 自带白色圆角方块 + 蓝紫渐变字形；放在浅色底上只剩字形，干净
-    tile: 'light',
-    fit: 'contain',
-    hex: '#3941FF',
-    source: 'https://asvg.app/icons/codex',
-  },
-  gemini: {
-    src: geminiLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#3186FF',
-    source: 'https://asvg.app/icons/gemini',
-  },
-  opencode: {
-    src: opencodeLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#211E1E',
-    source: 'https://asvg.app/icons/opencode',
-  },
-  claude: {
-    src: claudeLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#D97757',
-    source: 'https://asvg.app/icons/claude-code',
-  },
-  hermes: {
-    src: hermesLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#5F5E5A',
-    source: 'https://asvg.app/icons/hermes-agent',
-  },
-  cursor: {
-    src: cursorLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#43413C',
-    source: 'https://asvg.app/icons/cursor',
-  },
-  qoder: {
-    src: qoderLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#2ADB5C',
-    source: 'https://asvg.app/icons/qoder',
-  },
-  doubao: {
-    src: doubaoLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#1E37FC',
-    source: 'https://asvg.app/icons/doubao',
-  },
-  zcode: {
-    src: zcodeLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#534AB7',
-    source: 'https://asvg.app/icons/zcode',
-  },
-  kimicode: {
-    src: kimicodeLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#1783FF',
-    source: 'https://asvg.app/icons/kimi-code',
-  },
-  trae: {
-    src: traeLogo,
-    // A104：补上 Trae 的官方符号（绿色「C 形机脸 + 双菱形眼」）。
-    // 之前 descriptor 里 `icon` 刻意留空、走首字母色块，是因为拿不到官方
-    // 素材；现在从 asvg.app 取到官方 SVG（与 favicon 同色 #32F08C，
-    // 已对照 trae.com.cn 的 favicon.png 核对过），不再需要那个兜底。
-    //
-    // 走 `light` 底衬而不是把 favicon 的深色底烤进去：项目里 11/13 个 logo
-    // 都是这条路径（浅色底衬 + contain），绿色符号在浅底上与 qoder 同档，
-    // 而一枚近黑圆点会是一片浅灰头像里最重的一块。官方深色版本见
-    // trae.com.cn 的 favicon，品牌识别由符号本身承担。
-    tile: 'light',
-    fit: 'contain',
-    hex: '#32F08C',
-    source: 'https://asvg.app/icons/trae',
-  },
-  pi: {
-    src: piLogo,
-    // 单色 logomark（官方只提供 mono 版本），浅底才看得清
-    tile: 'light',
-    fit: 'contain',
-    hex: '#3F3F46',
-    source: 'https://asvg.app/icons/pi',
-  },
-  antigravity: {
-    src: antigravityLogo,
-    tile: 'light',
-    fit: 'contain',
-    hex: '#4285F4',
-    source: 'https://asvg.app/icons/google-antigravity',
-  },
-  'deepseek-harness': {
-    src: deepseekHarnessLogo,
-    // DSH 官方 logomark（mono，fill=currentColor）：经 <img> 渲染时
-    // currentColor 不继承 CSS 颜色 → 落成黑色字形，需要浅色底衬。
-    tile: 'light',
-    fit: 'contain',
-    // 品牌色取 DSH 产品主色（与 descriptor.color 同源），用于兜底色块与强调
-    hex: '#378ADD',
-    source: '用户提供：DeepSeek Harness 官方 logomark-mono.svg（E:\\aiapp\\LOGO\\）',
-  },
+const agentBrands: Record<string, string> = {
+  'qoder-cn': 'qoder', kimicli: 'kimicode', kimicode: 'kimi',
+  'qwen-code': 'qwen', 'copilot-cli': 'github-copilot', 'kiro-cli': 'kiro',
+  'grok-build': 'grok', 'codebuddy-code': 'codebuddy', 'comate-cli': 'comate',
+  'mimo-code': 'mimo', 'minimax-code': 'minimax', 'devin-cli': 'devin',
+  'openai-api': 'openai', 'anthropic-api': 'anthropic', 'deepseek-api': 'deepseek',
+  'alibaba-model-studio': 'aliyun', 'zhipu-api': 'zhipu', 'minimax-api': 'minimax',
+  'tencent-tokenhub': 'tencentcloud', 'baidu-qianfan': 'baidu', 'xiaomi-mimo': 'mimo',
+  'mistral-api': 'mistral', 'xai-api': 'grok', 'perplexity-api': 'perplexity',
+  'together-ai': 'together', 'fireworks-ai': 'fireworks', 'nvidia-nim': 'nvidia',
+  'huggingface-inference': 'huggingface', 'vercel-ai-gateway': 'vercel', 'nebius-token-factory': 'nebius',
 };
 
-/** 按 key 取 logo；取不到返回 undefined，由调用方走首字母兜底 */
-export function getAgentLogo(icon?: string): AgentLogo | undefined {
-  if (!icon) return undefined;
-  return AGENT_LOGOS[icon];
+function logoForKey(key?: string): AgentLogo | undefined {
+  return key ? brandLogos.get(key) ?? AGENT_LOGOS[key] : undefined;
+}
+
+export function getAgentLogo(id?: string, icon?: string): AgentLogo | undefined {
+  return logoForKey(id && (agentBrands[id] ?? id)) ?? logoForKey(icon);
+}
+
+const modelFamilies: [brand: string, pattern: RegExp][] = [
+  ['openai', /^(?:openai|chatgpt|gpt|o[134](?:[\s.-]|$)|dall[- ]?e|text-embedding)/],
+  ['anthropic', /^(?:anthropic|claude)/],
+  ['gemini', /^(?:google|gemini|gemma|imagen|veo|nano[- ]banana)/],
+  ['deepseek', /^deep[- ]?seek/],
+  ['qwen', /^(?:qwen|通义|千问)/],
+  ['zhipu', /^(?:z[. -]?ai|zhipu|智谱|glm|chatglm|cogview)/],
+  ['kimi', /^(?:kimi|moonshot|月之暗面)/],
+  ['doubao', /^(?:doubao|豆包|seedream|seedance|seed[- ])/],
+  ['minimax', /^(?:mini[- ]?max|abab)/],
+  ['grok', /^(?:grok|x[. -]?ai)/],
+  ['mimo', /^(?:xiaomi|小米|mimo)/],
+  ['mistral', /^(?:mistral|mixtral|magistral|codestral|devstral|pixtral)/],
+  ['perplexity', /^(?:perplexity|sonar)/],
+  ['meta', /^(?:meta|llama)/],
+  ['baidu', /^(?:baidu|百度|ernie|文心)/],
+  ['stepfun', /^(?:stepfun|阶跃|step[- ])/],
+  ['sensenova', /^(?:sense(?:time|nova)|senssenova|商汤|日日新)/],
+  ['amazon', /^(?:amazon|aws|nova[- .])/],
+  ['cohere', /^(?:cohere|command[- ])/],
+  ['ai21', /^(?:ai21|jamba)/],
+  ['liquid', /^(?:liquid|lfm)/],
+  ['baichuan', /^(?:baichuan|百川)/],
+  ['yi', /^(?:01-ai|lingyi|零一万物|yi[- ])/],
+  ['tencentcloud', /^(?:tencent|腾讯|hunyuan|混元|hy[34](?:[\s.-]|$))/],
+];
+
+export function modelLogoKey(id: string, name?: string, provider?: string): string | undefined {
+  const candidates = [...id.toLowerCase().split('/').reverse(), name?.toLowerCase(), provider?.toLowerCase()];
+  for (const candidate of candidates) {
+    if (!candidate?.trim()) continue;
+    const value = candidate.trim();
+    const key = modelFamilies.find(([, pattern]) => pattern.test(value))?.[0]
+      ?? agentBrands[value] ?? value;
+    if (logoForKey(key)) return key;
+  }
 }
 
 /** 无 logo 时的兜底底色，按 id 稳定取色，保证同一个 Agent 每次颜色一致 */

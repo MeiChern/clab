@@ -240,6 +240,8 @@ async function main(): Promise<void> {
   /* ═══════════ 4. 启动 + 90 天回填 ═══════════ */
   section('启动与 90 天回填');
 
+  kb.attachPersistSink();
+  ok('启动监听不会建立知识库', !fs.existsSync(store.kbDbPath()));
   const boot = kb.bootKnowledgeBase({ backfill: false });
   ok('索引库已建立', fs.existsSync(store.kbDbPath()));
   ok('状态接口可读', boot.chunkCount === 0 && boot.dbPath.endsWith('kb.sqlite'));
@@ -418,6 +420,7 @@ async function main(): Promise<void> {
   msg('r-1', sRedact.id, 'user', '配置如下：\nOPENAI_API_KEY=sk-proj-LEAK9876543210\n请勿外传。');
 
   const leak = 'sk-proj-LEAK9876543210';
+  kb.indexSession(sRedact.id);
   const leakSearch = searchMod.searchKnowledge({
     query: leak,
     sessionId: sRedact.id,
@@ -463,7 +466,8 @@ async function main(): Promise<void> {
   const beforeIncremental = kb.debugChunkCount(sA.id);
   msg('a-3', sA.id, 'user', '新增一条增量写入验证消息。');
   const afterIncremental = kb.debugChunkCount(sA.id);
-  ok('消息落库后自动增量写切片', afterIncremental > beforeIncremental, `${beforeIncremental} -> ${afterIncremental}`);
+  ok('普通发言不写知识库', afterIncremental === beforeIncremental);
+  kb.indexSession(sA.id);
 
   const incrementalSearch = searchMod.searchKnowledge({
     query: '增量写入验证',
@@ -471,12 +475,16 @@ async function main(): Promise<void> {
     scope: 'session',
   });
   ok('增量切片立即可检索', incrementalSearch.hits.length > 0);
+  chat.updateMessage('a-3', { content: '编辑后的内容需要重新回填。' });
+  ok('编辑后旧内容立即失效，其他片段保留', kb.debugChunkCount(sA.id) === beforeIncremental &&
+    searchMod.searchKnowledge({ query: '增量写入验证', sessionId: sA.id, scope: 'session' }).hits.length === 0);
 
   /* ═══════════ 9. 不索引 + 全量回填 + 重建幂等 ═══════════ */
   section('不索引与重建');
 
   const sOpt = makeSession({ id: 's-opt', cwd: 'E:/tmp/clab-kb-ws-a', projectId: projectA.id });
   msg('opt-1', sOpt.id, 'user', '绝密会话内容 ABCDEF。');
+  kb.indexSession(sOpt.id);
 
   const optBefore = searchMod.searchKnowledge({
     query: '绝密会话内容',
@@ -531,6 +539,7 @@ async function main(): Promise<void> {
   // 走 getLastChunk → JSON.parse 抛错 → 与线上写失败同一条 catch 路径。
   const sFail = makeSession({ id: 's-fail', cwd: 'E:/tmp/clab-kb-ws-a', projectId: projectA.id });
   msg('fail-1', sFail.id, 'user', '连续失败恢复词：索引失败达到阈值后要自动停。');
+  kb.indexSession(sFail.id);
   ok('失败用例的切片已建立', store.countChunks(sFail.id) > 0);
   store
     .getKbDb()
@@ -585,6 +594,7 @@ async function main(): Promise<void> {
   // 成功一次即清零：先制造 1 次失败，再强制重建成功
   const sReset = makeSession({ id: 's-reset', cwd: 'E:/tmp/clab-kb-ws-a', projectId: projectA.id });
   msg('reset-1', sReset.id, 'user', '成功清零词：一次失败后重建成功。');
+  kb.indexSession(sReset.id);
   store
     .getKbDb()
     .prepare('UPDATE kb_chunks SET message_ids = ? WHERE session_id = ?')

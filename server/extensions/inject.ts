@@ -46,7 +46,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { dataDirPath } from '../paths.js';
 import { SKILL_DIR_TOKEN, SKILLS_ROOT_TOKEN } from './normalize.js';
-import { listItems, listSources } from './store.js';
+import { scanSensitive } from './safety.js';
+import { findItem, listItems, listSources } from './store.js';
 import { targetOf } from './targets.js';
 
 /** 镜像根目录（`data/extensions/skills/`）。派生物，可随时删除重建。 */
@@ -196,6 +197,11 @@ export function mirrorSkill(input: MirrorInput): string | null {
   }
 }
 
+/** Clab 提供按需查询；同名扩展不得在普通聊天中再自动加载。 */
+export function isNativeKnowledgeExtension(name: string): boolean {
+  return /^(?:one[-_ ]?find|scansci[-_ ]?harness)$/i.test(name);
+}
+
 /**
  * 某个 Agent 能用上的技能清单。
  *
@@ -210,7 +216,7 @@ export function skillsForAgent(agentId: string | null | undefined): InjectedSkil
 
   const out: InjectedSkill[] = [];
   for (const item of listItems('skill')) {
-    if (!item.enabled) continue;
+    if (!item.enabled || isNativeKnowledgeExtension(item.name)) continue;
 
     const sources = listSources(item.id);
     // ① 目标 Agent 自己的目录里就有 → 零拷贝，直接指过去
@@ -309,7 +315,7 @@ export function buildSkillsBlock(agentId: string | null | undefined): string {
   const rest = skills.length - listed.length;
 
   const lines: string[] = [
-    '## 技能库（OPC 扩展）',
+    '## 技能库（Clab 扩展）',
     '',
     '下列技能已安装。需要用到某个技能时，**先读它的 `SKILL.md` 再按其中步骤执行**；',
     '正文里出现 `{{SKILL_DIR}}` 的位置指的就是该技能自己的目录。',
@@ -354,4 +360,31 @@ export function withExtensionsContext(prompt: string | undefined, agentId: strin
   const block = buildSkillsBlock(agentId);
   if (!block) return base;
   return base ? `${base}\n\n${block}` : block;
+}
+
+const GOOD_MOTION = 'good-motion';
+
+export function requestsGoodMotion(message: string | undefined): boolean {
+  return /^\s*\/good-motion(?=\s|$)/i.test(message ?? '');
+}
+
+export function withGoodMotion(prompt: string, localFiles: boolean): string {
+  const item = findItem('skill', GOOD_MOTION);
+  if (item && !item.enabled) {
+    return `${prompt}\n\n[Clab] Good Motion 已在「扩展」中关闭。告知用户当前状态。`;
+  }
+
+  const root = targetOf('agents')?.skillsDir;
+  const directory = root ? path.join(root, GOOD_MOTION) : null;
+  const body = readBody(directory);
+  if (!directory || !body?.trim() || scanSensitive(body).length) {
+    return `${prompt}\n\n[Clab] Good Motion 的共享源文件当前不可用。告知用户当前状态。`;
+  }
+
+  if (localFiles) {
+    const entry = toPosix(path.join(directory, 'SKILL.md'));
+    return `${prompt}\n\n[Clab] 本轮使用 Good Motion。先读取 ${JSON.stringify(entry)}，用该目录中的参考资料、脚本和模板，在用户指定的工作区内按本轮权限处理。只报告实际完成和核验的结果。`;
+  }
+
+  return `${prompt}\n\n[Clab] 本轮使用 Good Motion。提供脚本、分镜、审片意见或制作交接。需要文件或终端的步骤交给有权限的本地 Agent，说明要执行的步骤和验收点。\n\n${body}`;
 }

@@ -9,7 +9,7 @@
  *
  * ## 为什么先缩放到「铺满」再允许放大
  *
- * 头像位永远是圆形方框。先按 cover 把短边铺满，用户只会往下裁掉多余部分，
+ * 头像使用圆角正方形。先按 cover 把短边铺满，用户只会往下裁掉多余部分，
  * 永远不会出现「图片没盖满、露出圆角底色」的半成品 —— 那看起来像上传失败。
  *
  * ## 透明 PNG
@@ -219,11 +219,11 @@ export function AvatarCropDialog({ file, title, onCancel, onConfirm }: AvatarCro
               }}
             />
           )}
-          {/* 圆形裁切预览：外面压暗，让用户看到最终头像的边界 */}
+          {/* 圆角裁切预览：外面压暗，让用户看到最终头像的边界 */}
           <div
             className="pointer-events-none absolute inset-0"
             style={{
-              borderRadius: '50%',
+              borderRadius: '19.44%',
               boxShadow: '0 0 0 9999px rgba(0,0,0,0.32)',
               border: '1px solid rgba(255,255,255,0.55)',
             }}

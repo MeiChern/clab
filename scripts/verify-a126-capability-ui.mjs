@@ -100,7 +100,7 @@ async function openDetail(id) {
   await page.waitForTimeout(900);
   await page.locator('button[aria-label="通讯录"]').click();
   await page.waitForTimeout(700);
-  const row = page.locator(`[data-agent-row="${id}"]`);
+  const row = page.locator(`[data-agent-profile="${id}"]`);
   const found = (await row.count()) === 1;
   if (!found) throw new Error(`找不到 ${id} 的资料入口`);
   await row.click();

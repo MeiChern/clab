@@ -9,8 +9,10 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { BarChart3, BookOpen, Brain, Coins, RefreshCw } from 'lucide-react';
+import { Brain, ChevronLeft, Coins, Gauge, Handshake, LayoutDashboard, RefreshCw } from 'lucide-react';
 import { api } from '../../api';
+import type { RegisteredAgent } from '../../types';
+import { QuotaPanel } from './QuotaPanel';
 
 interface Overview {
   generatedAt: string;
@@ -45,11 +47,16 @@ interface Overview {
 }
 
 const CATEGORIES = [
-  { key: 'overview', label: '总览', desc: '任务成功率 / 升级率 / 重复解释率', icon: BarChart3 },
+  { key: 'overview', label: '总览', desc: '任务成功率 / 升级率 / 重复解释率', icon: LayoutDashboard },
+  { key: 'quota', label: '额度', desc: 'Agent 订阅额度与模型 API 余额', icon: Gauge },
   { key: 'memory', label: '记忆', desc: '分布 / 证据覆盖 / 审批 / 注入成本', icon: Brain },
-  { key: 'collaboration', label: '协作', desc: '信封意图分布 / 黑板 / 检查点', icon: BookOpen },
+  { key: 'collaboration', label: '协作', desc: '信封意图分布 / 黑板 / 检查点', icon: Handshake },
   { key: 'cost', label: '成本', desc: 'token 总量与每任务均值', icon: Coins },
 ] as const;
+
+export function validInsightsView(key: string | null) {
+  return CATEGORIES.find(category => category.key === key)?.key ?? null;
+}
 
 function pct(x: number): string {
   return `${(x * 100).toFixed(1)}%`;
@@ -117,13 +124,7 @@ export function InsightsListPanel({ selected, onSelect, compact = false }: Insig
       }}
       data-insights-panel
     >
-      <div className="flex items-center gap-2 px-3 pt-3">
-        <BarChart3 className="h-4 w-4" style={{ color: 'var(--td-text-color-secondary)' }} />
-        <span className="text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-          评估
-        </span>
-      </div>
-      <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-2">
         {CATEGORIES.map(({ key, label, desc, icon: Icon }) => (
           <button
             key={key}
@@ -154,12 +155,29 @@ export function InsightsListPanel({ selected, onSelect, compact = false }: Insig
 export interface InsightsDetailProps {
   category: string | null;
   onBack?: () => void;
+  agents: RegisteredAgent[];
 }
 
-export function InsightsDetail({ category, onBack }: InsightsDetailProps) {
-  const { data, loading, reload } = useOverview();
+export function InsightsDetail({ category, onBack, agents }: InsightsDetailProps) {
   const cat = category ?? 'overview';
+  if (cat === 'quota') {
+    return (
+      <InsightsFrame category={cat} onBack={onBack}>
+        <div className="min-h-0 flex-1 overflow-y-auto"><QuotaPanel agents={agents} /></div>
+      </InsightsFrame>
+    );
+  }
+  return <MetricsDetail category={cat} onBack={onBack} />;
+}
 
+function InsightsFrame({ category, onBack, subtitle, reload, loading, children }: {
+  category: string;
+  onBack?: () => void;
+  subtitle?: string;
+  reload?: () => void;
+  loading?: boolean;
+  children: React.ReactNode;
+}) {
   return (
     <div
       className="flex h-full min-h-0 flex-col overflow-hidden"
@@ -168,28 +186,36 @@ export function InsightsDetail({ category, onBack }: InsightsDetailProps) {
     >
       <div className="flex items-center gap-2 border-b px-4 py-3" style={{ borderColor: 'var(--tc-divider)' }}>
         {onBack && (
-          <button type="button" onClick={onBack} className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            ← 返回
+          <button type="button" onClick={onBack} aria-label="返回评估列表"
+            className="flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
+            <ChevronLeft size={16} aria-hidden="true" /> 返回
           </button>
         )}
         <div className="min-w-0 flex-1">
           <div className="text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-            {CATEGORIES.find(c => c.key === cat)?.label ?? '评估'}
+            {CATEGORIES.find(c => c.key === category)?.label ?? '评估'}
           </div>
-          <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            {data ? `数据生成于 ${new Date(data.generatedAt).toLocaleString()}` : '载入中…'}
-          </div>
+          {subtitle && <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>{subtitle}</div>}
         </div>
-        <button
+        {reload && <button
           type="button"
           onClick={() => void reload()}
           className="flex h-8 w-8 items-center justify-center rounded-lg hover:bg-[var(--tc-hover-chrome)]"
           title="刷新"
         >
           <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} style={{ color: 'var(--td-text-color-secondary)' }} />
-        </button>
+        </button>}
       </div>
+      {children}
+    </div>
+  );
+}
 
+function MetricsDetail({ category: cat, onBack }: { category: string; onBack?: () => void }) {
+  const { data, loading, reload } = useOverview();
+  return (
+    <InsightsFrame category={cat} onBack={onBack} reload={reload} loading={loading}
+      subtitle={data ? `数据生成于 ${new Date(data.generatedAt).toLocaleString()}` : '载入中…'}>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
         {!data ? (
           <div className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
@@ -260,7 +286,7 @@ export function InsightsDetail({ category, onBack }: InsightsDetailProps) {
           </div>
         )}
       </div>
-    </div>
+    </InsightsFrame>
   );
 }
 
@@ -270,7 +296,7 @@ function Card({ title, value, hint }: { title: string; value: string; hint?: str
       <div className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
         {title}
       </div>
-      <div className="mt-1 text-xl font-semibold" style={{ color: 'var(--td-text-color-primary)' }}>
+      <div className="mt-1 text-page font-semibold" style={{ color: 'var(--td-text-color-primary)' }}>
         {value}
       </div>
       {hint && (

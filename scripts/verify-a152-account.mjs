@@ -251,8 +251,8 @@ try {
     await page.goto(`${base}/`, { waitUntil: 'domcontentloaded' });
     const goContacts = page.getByRole('button', { name: '打开通讯录' });
     if (await goContacts.count()) await goContacts.click();
-    await page.waitForSelector(`[data-agent-row="${agentId}"]`, { timeout: 60000 });
-    await page.locator(`[data-agent-row="${agentId}"]`).click();
+    await page.waitForSelector(`[data-agent-profile="${agentId}"]`, { timeout: 60000 });
+    await page.locator(`[data-agent-profile="${agentId}"]`).click();
     await page.waitForSelector('[data-agent-detail-page]', { timeout: 20000 });
     await page.waitForSelector('[data-agent-account]', { timeout: 20000 });
     return { ctx, page, errors };

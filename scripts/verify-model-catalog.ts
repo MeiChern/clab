@@ -1048,10 +1048,9 @@ function honestEmptySummary(catalogSrc: string): boolean {
     'A62：档位表里没有的已存值显示成「默认」，不谎报一个其实不在表里的档位'
   );
 
-  const newChatSrc = read('src/components/NewChatView.tsx');
   ok(
-    /reasoningLevels && onSetReasoning && \(/.test(newChatSrc),
-    'A62：新对话页的档位区块同样只在有档位表 + 有回调时才渲染'
+    read('src/pages/ChatPage.tsx').includes('onReasoningEffortChange(currentSession.id, v)'),
+    'A62：新会话的推理档位沿用输入框控件和会话设置'
   );
 
   // 落库：列必须真实存在，否则前端存了也白存
@@ -1137,7 +1136,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
   const NO_ENUMERATION: Record<string, string> = {
     gemini: 'gemini 有 --list-models / models 子命令，但 2026-11-15 本机实测 45s 无输出（挂起）⇒ 暂不接，走手动填',
     claude: 'claude 无枚举命令；且本机 native binary 缺失，CLI 直接报错 ⇒ 走手动填',
-    antigravity: 'agy 有 models 子命令，但 2026-11-15 实测未登录且日志目录 Access denied，拿不到清单 ⇒ 走手动填',
+    antigravity: '模型由官方 ACP session/new 的 configOptions 发现，不走静态目录',
     kimicli: 'kimi 只有 -m，无枚举命令；默认模型从 ~/.kimi-code/config.toml 只读（2026-11-15 实测）',
     hermes: 'hermes 没有 cli 通道（走 ACP），无法传 --model',
     kimicode: 'kimicode 没有 cli 通道，无法传 --model',
@@ -1308,7 +1307,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
   ok(agentAcceptsModel('gemini'), 'A151：gemini 接受 --model（走手动填）');
   ok(agentAcceptsModel('claude'), 'A151：claude 接受 --model（走手动填）');
   ok(agentAcceptsModel('pi'), 'A151：pi 接受 --model（走手动填）');
-  ok(agentAcceptsModel('antigravity'), 'A151：antigravity 接受 --model（走手动填）');
+  ok(!agentAcceptsModel('antigravity'), 'A151：Antigravity 由 ACP 提供模型菜单，不使用 CLI 手填');
   ok(agentAcceptsModel('kimicli'), 'A151：kimicli 接受 --model（走手动填）');
   /* 反面对照 —— 少一条，手动输入框就会出现在「填了也传不下去」的 Agent 上，
      那是比不显示更糟的假控件。 */

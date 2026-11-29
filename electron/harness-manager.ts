@@ -29,6 +29,7 @@ import {
 } from '../shared/harness-protocol.js';
 import { generateToken, removeTokenFile, writeTokenFile } from '../harness/token.js';
 import { dataDirPath } from '../server/paths.js';
+import { recordStartup, startupErrorFields, type StartupLogFields } from './startup-log.js';
 
 const RESTART_DELAYS_MS = [100, 200, 300];
 const STABLE_UPTIME_MS = 60_000;
@@ -71,7 +72,7 @@ function resolveHarnessEntry(): { command: string; args: string[]; env: Record<s
   return { command: process.execPath, args: ['--import', 'tsx', source], env: {} };
 }
 
-class HarnessManager {
+export class HarnessManager {
   private child: ChildProcess | null = null;
   private state: HarnessState = 'stopped';
   private port: number | null = null;
@@ -86,10 +87,14 @@ class HarnessManager {
   private stopping = false;
   private quitRequested = false;
   private uiSink: ((ev: HarnessUiEvent) => void) | null = null;
-  /** 在途的 start：顶层拉起与 resolveAppUrl 等待会指向同一份，不重复 spawn */
-  private activeStart: Promise<number> | null = null;
-  /** 等握手的外部 resolve（startHarness 的 promise） */
-  private handshakeWaiters: Array<{ resolve: (port: number) => void; reject: (e: Error) => void }> = [];
+  /** 等待服务就绪，跨子进程重试共享同一个 Promise。 */
+  private startup: { promise: Promise<number>; resolve: (port: number) => void; reject: (err: Error) => void } | null = null;
+  private startupError: Error | null = null;
+
+  constructor(
+    private readonly resolveEntry = resolveHarnessEntry,
+    private readonly handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
+  ) {}
 
   onUiEvent(sink: ((ev: HarnessUiEvent) => void) | null): void {
     this.uiSink = sink;
@@ -112,52 +117,98 @@ class HarnessManager {
     if (process.env[CLAB_HARNESS_ENV] === '0') {
       return Promise.reject(new Error('CLAB_HARNESS=0 —— harness 进程壳已关闭'));
     }
-    // 三态去重（2026-11-20 实测修：resolveAppUrl 在首次握手**结算后**再调
-    // start，旧写法会再 spawn 一代——旧实例还活着占旧端口，新 token 写进
-    // 文件，按 buf 里第一行握手打到旧端口就是 401）：
-    //   · running → 直接返回已就绪端口，绝不重复 spawn；
-    //   · starting（在途）→ 返回同一份等待；
-    //   · restarting/stopped → 走真正的 spawn（重启路径）。
+    if (this.quitRequested) return Promise.reject(new Error('Clab 正在退出'));
+    if (this.startupError) return Promise.reject(this.startupError);
     if (this.state === 'running' && this.port != null) {
       return Promise.resolve(this.port);
     }
-    if (this.activeStart) return this.activeStart;
-    this.stopping = false;
+    if (this.startup) return this.startup.promise;
+    let resolveReady!: (port: number) => void;
+    let rejectReady!: (err: Error) => void;
+    const promise = new Promise<number>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    this.startup = { promise, resolve: resolveReady, reject: rejectReady };
+    if (this.state === 'stopped') this.spawnChild(opts);
+    return promise;
+  }
+
+  private spawnChild(opts: StartOpts): void {
     this.wasReady = false;
     this.state = this.restartAttempt > 0 ? 'restarting' : 'starting';
+    const attempt = this.restartAttempt + 1;
+    recordStartup('harness_attempt', { attempt, timeoutMs: this.handshakeTimeoutMs });
 
     // 每次拉起都换新 token：旧一代进程即使残留也拿不到新流量。
     // token 经 env 传给 harness；0600 文件是审计镜像（谁、何时、哪个 pid）。
     this.token = generateToken();
 
-    const launch = resolveHarnessEntry();
-    const child = spawn(launch.command, launch.args, {
-      // Electron 二进制以 Node 模式跑 harness.cjs（照 kb-mcp 先例）；
-      // 普通进程里该变量无副作用
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '1',
-        [CLAB_LOCAL_TOKEN_ENV]: this.token,
-        // 声明「stdin 是本进程握着的管道」→ harness 挂 stdin 关闭监听，
-        // 与 IPC disconnect 双保险（父死亡两条路都会触发收口）
-        [CLAB_STDIN_PIPE_ENV]: '1',
-        // token 只经 env 传递，绝不进 argv（§7.5：不进命令行/日志）
-        PORT: String(opts.port),
-        ...launch.env,
-        ...opts.extraEnv,
-      },
-      // stdio[3] = IPC 通道：父死亡 → 子端 'disconnect' → shutdown 收口
-      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-    });
+    let child: ChildProcess;
+    try {
+      const launch = this.resolveEntry();
+      child = spawn(launch.command, launch.args, {
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+          [CLAB_LOCAL_TOKEN_ENV]: this.token,
+          // stdin 和 IPC 都能通知子进程在父进程退出时清理资源。
+          [CLAB_STDIN_PIPE_ENV]: '1',
+          PORT: String(opts.port),
+          ...launch.env,
+          ...opts.extraEnv,
+        },
+        stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+      });
+    } catch (err) {
+      this.onChildExit(`无法启动后台服务：${(err as Error).message}`, opts, {
+        attempt, reason: 'spawn_failed', ...startupErrorFields(err),
+      });
+      return;
+    }
     this.child = child;
-    writeTokenFile(dataDirPath, {
-      token: this.token,
-      pid: child.pid ?? 0,
-      startedAt: new Date().toISOString(),
+    try {
+      writeTokenFile(dataDirPath, {
+        token: this.token,
+        pid: child.pid ?? 0,
+        startedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.warn('[Harness] 写入本机令牌记录失败:', (err as Error).message);
+    }
+
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      if (this.child !== child || this.wasReady) return;
+      timedOut = true;
+      recordStartup('harness_timeout', { attempt, childPid: child.pid, timeoutMs: this.handshakeTimeoutMs });
+      this.forceKill(child);
+    }, this.handshakeTimeoutMs);
+    timeout.unref?.();
+
+    const finish = (reason: string, fields: StartupLogFields) => {
+      if (this.child !== child) return;
+      clearTimeout(timeout);
+      this.onChildExit(reason, opts, { attempt, childPid: child.pid, ...fields });
+    };
+    child.once('exit', (code, signal) => {
+      const reason = timedOut ? 'handshake_timeout' : 'process_exit';
+      finish(timedOut
+        ? `后台服务握手超时（${this.handshakeTimeoutMs}ms）`
+        : `后台服务进程退出（code=${code} signal=${signal ?? '-'}）`, { reason, exitCode: code, signal });
+    });
+    child.on('error', err => {
+      if (!child.pid) {
+        finish(`无法启动后台服务：${err.message}`, { reason: 'spawn_failed', ...startupErrorFields(err) });
+      } else {
+        recordStartup('harness_process_error', { attempt, childPid: child.pid, ...startupErrorFields(err) });
+        console.error('[Harness] 进程错误:', err.message);
+      }
     });
 
     let stdoutBuf = '';
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (this.child !== child || timedOut) return;
       stdoutBuf += chunk.toString('utf8');
       let idx: number;
       while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
@@ -165,38 +216,12 @@ class HarnessManager {
         stdoutBuf = stdoutBuf.slice(idx + 1);
         this.onChildLine(line);
       }
+      if (this.wasReady) clearTimeout(timeout);
     });
     // stderr 只透传，不参与协议
     child.stderr?.on('data', (chunk: Buffer) => {
       process.stderr.write(`[Harness] ${chunk}`);
     });
-
-    child.once('exit', (code, signal) => this.onChildExit(code, signal, opts));
-
-    // 握手超时：走 exit 路径（杀掉重来）比干等更诚实
-    const timeout = setTimeout(() => {
-      if (this.child === child && this.state !== 'running') {
-        console.error('[Harness] 握手超时（30s），杀掉重启');
-        this.forceKill(child);
-      }
-    }, HANDSHAKE_TIMEOUT_MS);
-    timeout.unref?.();
-
-    const promise = new Promise<number>((resolve, reject) => {
-      this.handshakeWaiters.push({ resolve, reject });
-      setTimeout(() => {
-        const i = this.handshakeWaiters.findIndex(w => w.resolve === resolve);
-        if (i >= 0) {
-          this.handshakeWaiters.splice(i, 1);
-          reject(new Error(`harness 握手超时（${HANDSHAKE_TIMEOUT_MS}ms）`));
-        }
-      }, HANDSHAKE_TIMEOUT_MS).unref?.();
-    }).finally(() => {
-      // 成败都清掉在途标记：失败由 exit→看门狗接手，成功后同代不再 spawn
-      this.activeStart = null;
-    });
-    this.activeStart = promise;
-    return promise;
   }
 
   private onChildLine(line: string): void {
@@ -214,26 +239,29 @@ class HarnessManager {
         this.state = 'running';
         this.wasReady = true;
         this.runningSince = Date.now();
+        recordStartup('harness_ready', { retries: this.restartAttempt, childPid: payload.pid, port: payload.port });
         this.restartAttempt = 0;
         // 原始握手行要透传到 main 的 stdout：打包闸门（verify-package）等
         // 外部工具靠它识别「server 真实端口」，吞掉就只剩 CDP 口可抢。
         console.log(`[Harness] ${HANDSHAKE_PREFIX}${JSON.stringify(payload)}`);
         console.log(`[Harness] 就绪：127.0.0.1:${payload.port}（pid ${payload.pid}）`);
+        this.startup?.resolve(payload.port);
+        this.startup = null;
         if (resumed) this.uiSink?.({ type: 'recovered', port: payload.port });
-        for (const w of this.handshakeWaiters.splice(0)) w.resolve(payload.port);
       }
     } catch (err) {
       console.error('[Harness] 握手行解析失败:', (err as Error).message);
     }
   }
 
-  private onChildExit(code: number | null, signal: string | null, opts: StartOpts): void {
+  private onChildExit(reason: string, opts: StartOpts, fields: StartupLogFields): void {
     this.child = null;
+    recordStartup('harness_exit', { ...fields, expected: this.quitRequested });
     if (this.quitRequested || this.stopping) {
       this.state = 'stopped';
       return;
     }
-    console.error(`[Harness] 异常退出（code=${code} signal=${signal ?? '-'}），看门狗接手`);
+    console.error(`[Harness] ${reason}`);
     this.port = null;
 
     // 稳定跑了一段时间后的退出算新一轮故障，从头计数；
@@ -243,20 +271,23 @@ class HarnessManager {
     }
     if (this.restartAttempt >= RESTART_DELAYS_MS.length) {
       this.state = 'gave-up';
+      recordStartup('harness_retries_exhausted', { ...fields, retries: this.restartAttempt });
+      this.startupError = new Error(`后台服务重试 ${RESTART_DELAYS_MS.length} 次后仍未启动。${reason}`);
+      this.startup?.reject(this.startupError);
+      this.startup = null;
       this.uiSink?.({ type: 'gave-up' });
       return;
     }
     const delay = RESTART_DELAYS_MS[this.restartAttempt];
     this.restartAttempt += 1;
     this.state = 'restarting';
+    recordStartup('harness_retry', { retry: this.restartAttempt, delayMs: delay, reason: fields.reason });
     this.uiSink?.({ type: 'restarting' });
 
     setTimeout(() => {
       if (this.quitRequested || this.stopping) return;
       // 重启优先复用上一代端口：origin 不变，窗口不用 reload
-      this.start({ ...opts, port: opts.port || this.lastPort || opts.port }).catch(err => {
-        console.error('[Harness] 重启失败:', (err as Error).message);
-      });
+      this.spawnChild({ ...opts, port: opts.port || this.lastPort || 0 });
     }, delay).unref?.();
   }
 
@@ -278,6 +309,8 @@ class HarnessManager {
     if (this.quitRequested) return;
     this.quitRequested = true;
     this.stopping = true;
+    this.startup?.reject(new Error('Clab 正在退出'));
+    this.startup = null;
     const child = this.child;
     removeTokenFile(dataDirPath);
     if (!child) return;

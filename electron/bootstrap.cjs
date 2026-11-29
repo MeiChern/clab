@@ -56,11 +56,50 @@ if (process.argv.includes('--dev')) {
 // 设了它之后 CLAB_DATA_DIR 的默认值自动跟着走，所以只传这一个变量就够了。
 if (process.env.CLAB_USER_DATA_DIR) {
   app.setPath('userData', path.resolve(process.env.CLAB_USER_DATA_DIR));
+} else if (app.isPackaged) {
+  const fs = require('node:fs');
+  // Keep the installed profile independent of changes to the package or display name.
+  const appData = app.getPath('appData');
+  const stable = path.join(appData, 'Clab');
+  const legacy = path.join(appData, 'clab');
+  const profile = !fs.existsSync(stable) && fs.existsSync(legacy) ? legacy : stable;
+  fs.mkdirSync(profile, { recursive: true });
+  app.setPath('userData', profile);
+}
+
+if (process.env.CLAB_WORKBUDDY_QUOTA_SOCKET && process.argv.includes('--clab-workbuddy-quota-helper')) {
+  app.setPath('userData', path.join(app.getPath('userData'), 'workbuddy-quota-web'));
+  app.commandLine.removeSwitch('remote-debugging-port');
+  app.commandLine.removeSwitch('remote-debugging-pipe');
+  if (process.env.CLAB_SAFE_GRAPHICS === '1') {
+    app.commandLine.appendSwitch('disable-gpu');
+    app.commandLine.appendSwitch('disable-gpu-compositing');
+    app.commandLine.appendSwitch('disable-software-rasterizer');
+    app.commandLine.appendSwitch('disable-features', 'RendererCodeIntegrity');
+  }
+  require('./workbuddy-quota.cjs');
+  return;
 }
 
 // 打包后资源在只读 asar 里，数据库必须落到可写的用户数据目录。
 // 开发态允许外部预先指定（electron:dev 会指到仓库的 data/，与浏览器开发共用一份库）。
 process.env.CLAB_DATA_DIR = process.env.CLAB_DATA_DIR || app.getPath('userData');
+
+const { guardConsoleOutput, recordStartup, startupErrorFields } = require('./startup-log.cjs');
+guardConsoleOutput();
+let buildModifiedAt;
+if (app.isPackaged) {
+  try {
+    buildModifiedAt = require('node:fs').statSync(app.getAppPath()).mtime.toISOString();
+  } catch {
+    // Version and launch time still identify this startup when the archive metadata is unavailable.
+  }
+}
+recordStartup('app_start', { version: app.getVersion(), packaged: app.isPackaged, buildModifiedAt });
+process.on('uncaughtExceptionMonitor', (error, origin) => {
+  recordStartup('app_uncaught_error', { origin, ...startupErrorFields(error) });
+});
+process.on('exit', code => recordStartup('app_process_exit', { exitCode: code }));
 
 // 前端产物位置：打包后在 asar 内的 dist/；开发态该目录不存在，
 // server 会自动跳过静态托管，由 Vite 提供前端。

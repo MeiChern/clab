@@ -32,7 +32,7 @@ import { dataDirPath } from '../paths.js';
 import { listItems, listSources } from './store.js';
 import { scanAllMcp } from './import.js';
 import { targetOf } from './targets.js';
-import { mirrorSkill, safeDirName, MIRROR_ROOT } from './inject.js';
+import { isNativeKnowledgeExtension, mirrorSkill, safeDirName, MIRROR_ROOT } from './inject.js';
 
 export interface McpComputeResult {
   /** 真正写进文件的条目名（空数组 = 没有可分发内容） */
@@ -103,7 +103,7 @@ export function computeMcpConfig(agentId: string): McpComputeResult {
   const skipped: string[] = [];
 
   for (const item of listItems('mcp')) {
-    if (!item.enabled) continue;
+    if (!item.enabled || isNativeKnowledgeExtension(item.name)) continue;
     if (own.has(item.name)) continue;
     const cfg = rawByName.get(item.name);
     if (!cfg) {
@@ -246,7 +246,7 @@ function ensureSkillPlugin(agentId: string): { pluginRoot: string | null; count:
           {
             name: 'clab-skill-plugin',
             version: '0.0.1',
-            description: 'OPC managed shared skills plugin',
+            description: 'Shared skills managed by Clab',
           },
           null,
           2
@@ -265,7 +265,7 @@ function ensureSkillPlugin(agentId: string): { pluginRoot: string | null; count:
   const skillItems = listItems('skill');
 
   for (const item of skillItems) {
-    if (!item.enabled || item.blocked) continue;
+    if (!item.enabled || item.blocked || isNativeKnowledgeExtension(item.name)) continue;
 
     // 目标 Agent 自己的目录里就有这条 → 跳过（它自己会加载）
     const sources = listSources(item.id);

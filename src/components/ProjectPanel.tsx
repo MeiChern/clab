@@ -1,11 +1,36 @@
-import { useMemo, useState } from 'react';
-import { FolderKanban, Plus, RefreshCw, Search, FolderOpen, Check, X } from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { FolderKanban, Plus, RefreshCw, Search, FolderOpen, Check, ListFilter, X } from 'lucide-react';
 import { EmptyState } from './EmptyState';
 import type { Project } from '../types';
 import { hasNativeDialogs } from '../workspace';
+import { conversationAgentLabel } from '../../shared/conversation-agent';
+
+const PROJECT_SORTS = [
+  { value: 'recent', label: '最近活动' },
+  { value: 'sessions', label: '会话数量' },
+  { value: 'name', label: '项目名称' },
+] as const;
+const PROJECT_FILTERS = [
+  { value: 'all', label: '全部项目' },
+  { value: 'managed', label: '工作项目' },
+  { value: 'archive', label: '从本机历史发现' },
+  { value: 'memory', label: '有项目记忆' },
+] as const;
+
+export interface ProjectListView {
+  keyword: string;
+  sort: typeof PROJECT_SORTS[number]['value'];
+  filter: typeof PROJECT_FILTERS[number]['value'];
+  agent: string;
+}
+
+export const DEFAULT_PROJECT_LIST_VIEW: ProjectListView = { keyword: '', sort: 'recent', filter: 'all', agent: '' };
+const projectNameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 interface ProjectPanelProps {
   projects: Project[];
+  view: ProjectListView;
+  onViewChange: (view: ProjectListView) => void;
   loading: boolean;
   error: string | null;
   selectedId: string | null;
@@ -30,16 +55,12 @@ interface ProjectPanelProps {
  * 宽度、底色、圆角完全一致（`--tc-sidebar-width` / chrome / column-radius），
  * 切换时视觉不跳。
  *
- * ## 为什么栏头只有 60px（dense）
- *
- * 会话栏的栏头是 52px 的搜索行，通讯录是搜索胶囊 + Tab。这一栏内容更少
- * （标题 + 计数 + 两颗按钮），没必要背 88px 的「栏级标题」规格 ——
- * 那个高度是为了让并排两栏的标题落在同一条水平线上，而这里右侧是内容区、
- * 不是另一条栏。用 PanelHeader 的 dense 变体，与右侧详情页头部同高，
- * 两块的底边线能连成一条。
+ * 顶部工具栏放搜索、筛选、刷新和添加项目。
  */
 export function ProjectPanel({
   projects,
+  view,
+  onViewChange,
   loading,
   error,
   selectedId,
@@ -48,7 +69,9 @@ export function ProjectPanel({
   onRefresh,
   compact = false,
 }: ProjectPanelProps) {
-  const [keyword, setKeyword] = useState('');
+  const { keyword, sort, filter, agent } = view;
+  const filtered = filter !== 'all' || !!agent;
+  const list = useRef<HTMLDivElement>(null);
   /**
    * 手输路径的内联表单。
    *
@@ -74,13 +97,24 @@ export function ProjectPanel({
 
   const visible = useMemo(() => {
     const k = keyword.trim().toLowerCase();
-    if (!k) return projects;
-    return projects.filter(
-      p => p.name.toLowerCase().includes(k) || p.path.toLowerCase().includes(k)
-    );
-  }, [projects, keyword]);
+    const matching = projects.filter(project => {
+      if (agent && !project.agents.includes(agent)) return false;
+      if (filter === 'managed' && !project.managed) return false;
+      if (filter === 'archive' && project.managed) return false;
+      if (filter === 'memory' && !project.memory?.exists) return false;
+      return !k || project.name.toLowerCase().includes(k) || project.path.toLowerCase().includes(k);
+    });
+    if (sort === 'sessions') matching.sort((a, b) => b.sessionCount - a.sessionCount);
+    if (sort === 'name') matching.sort((a, b) => projectNameOrder.compare(a.name, b.name));
+    // 项目接口已经按最近活动排序，其他排序的同值项也沿用该顺序。
+    return matching;
+  }, [projects, keyword, sort, filter, agent]);
 
-  const totalSessions = projects.reduce((n, p) => n + p.sessionCount, 0);
+  useEffect(() => {
+    if (list.current) list.current.scrollTop = 0;
+  }, [keyword, sort, filter, agent]);
+
+  const visibleSessions = visible.reduce((n, p) => n + p.sessionCount, 0);
 
   return (
     <div
@@ -92,29 +126,27 @@ export function ProjectPanel({
       }}
       data-project-panel
     >
-      {/* 栏头：标题 + 计数 + 添加/刷新。高度与详情页头部一致（dense 60px） */}
-      <header
-        className="flex shrink-0 items-center gap-2 px-4"
-        style={{
-          minHeight: 'var(--panel-header-height-dense)',
-          borderBottom: '1px solid var(--tc-divider)',
-        }}
-      >
-        <div className="flex min-w-0 flex-1 items-baseline gap-2">
-          <h2 className="truncate font-semibold text-title-lg" style={{ color: 'var(--td-text-color-primary)' }}>
-            项目
-          </h2>
-          {/* 计数用次要色：它是「有多少」，不是「该点哪个」 */}
-          <span className="shrink-0 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            {projects.length}
-          </span>
-        </div>
+      <header className="relative flex shrink-0 items-center justify-end gap-1 px-3 py-2">
+        {projects.length > 0 && (
+          <div className="tc-sidebar-search flex h-9 min-w-0 flex-1 items-center gap-2 px-3">
+            <Search size={14} className="shrink-0 text-[var(--td-text-color-placeholder)]" aria-hidden="true" />
+            <input
+              value={keyword}
+              onChange={e => onViewChange({ ...view, keyword: e.target.value })}
+              placeholder="搜索项目或路径"
+              aria-label="搜索项目或路径"
+              className="min-w-0 flex-1 bg-transparent text-body text-[var(--td-text-color-primary)] outline-none"
+              data-project-search
+            />
+          </div>
+        )}
+        {projects.length > 0 && <ProjectListControls projects={projects} view={view} onChange={onViewChange} />}
         <button
           type="button"
           onClick={onRefresh}
           title="刷新项目列表"
           aria-label="刷新项目列表"
-          className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
           style={{ color: 'var(--td-text-color-secondary)' }}
           data-project-refresh
         >
@@ -125,7 +157,7 @@ export function ProjectPanel({
           onClick={startAdd}
           title="添加项目（选一个目录）"
           aria-label="添加项目"
-          className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
           style={{ color: 'var(--td-text-color-secondary)' }}
           data-project-add
         >
@@ -145,7 +177,7 @@ export function ProjectPanel({
                 if (e.key === 'Enter') submitAdd();
                 if (e.key === 'Escape') { setAdding(false); setDraftPath(''); }
               }}
-              placeholder="目录绝对路径"
+              placeholder={window.location.hostname.endsWith('.localhost') ? '远程目录或 Git 仓库地址' : '目录绝对路径'}
               className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-body outline-none"
               style={{
                 color: 'var(--td-text-color-primary)',
@@ -177,28 +209,7 @@ export function ProjectPanel({
         </div>
       )}
 
-      {/* 搜索：项目一多（十几个目录）就得靠它。没有项目时不渲染 ——
-          对着空列表摆一个搜索框是纯装饰。 */}
-      {projects.length > 0 && (
-        <div className="shrink-0 px-3 pb-2 pt-2">
-          <div
-            className="flex h-9 items-center gap-2 rounded-full px-3"
-            style={{ backgroundColor: 'var(--td-bg-color-component)' }}
-          >
-            <Search size={14} style={{ color: 'var(--td-text-color-placeholder)' }} />
-            <input
-              value={keyword}
-              onChange={e => setKeyword(e.target.value)}
-              placeholder="搜索项目或路径"
-              className="min-w-0 flex-1 bg-transparent text-body outline-none"
-              style={{ color: 'var(--td-text-color-primary)' }}
-              data-project-search
-            />
-          </div>
-        </div>
-      )}
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" data-project-list>
+      <div ref={list} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" data-project-list>
         {error ? (
           <p className="px-3 py-6 text-body" style={{ color: 'var(--td-error-color)' }}>{error}</p>
         ) : loading && projects.length === 0 ? (
@@ -214,27 +225,25 @@ export function ProjectPanel({
             <EmptyState
               icon={FolderKanban}
               title="还没有项目"
-              description="项目就是「干过活的目录」。选一个目录，它下面的会话会归到一起。"
+              description="本机会话导入后，工作目录会出现在这里。也可以选一个目录添加工作项目。"
               action="选择目录"
               actionIcon={FolderOpen}
               onAction={startAdd}
             />
           </div>
         ) : visible.length === 0 ? (
-          /* 搜出空态要给出口（A139）：原来只有一句「没有匹配」，用户得自己
-             回到上面的搜索框把字删掉 —— 空态里连搜索框在哪都不明显。 */
           <div className="px-3 py-6" data-project-search-empty>
             <p className="text-body" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              没有匹配「{keyword}」的项目
+              {keyword.trim() ? `没有匹配「${keyword.trim()}」的项目` : '没有符合筛选条件的项目'}
             </p>
             <button
               type="button"
-              onClick={() => setKeyword('')}
+              onClick={() => onViewChange({ ...DEFAULT_PROJECT_LIST_VIEW, sort })}
               className="mt-1.5 inline-flex text-caption underline"
               style={{ color: 'var(--td-brand-color)' }}
               data-project-clear-search
             >
-              清除搜索
+              {!filtered ? '清除搜索' : keyword.trim() ? '清除搜索与筛选' : '清除筛选'}
             </button>
           </div>
         ) : (
@@ -246,29 +255,15 @@ export function ProjectPanel({
                 type="button"
                 onClick={() => onSelect(p.id)}
                 aria-current={active ? 'page' : undefined}
-                className="mb-0.5 flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                /* A75 的同一条教训：未选中项不能写内联 transparent 底色，
-                   否则 hover 反馈被内联样式压死。只在选中时写。 */
-                style={active ? { backgroundColor: 'var(--tc-fill-selected)' } : undefined}
+                className={`tc-list-item mb-0.5 flex w-full items-center gap-2.5 px-2.5 py-2 text-left${active ? ' is-active' : ''}`}
                 data-project-row={p.id}
               >
-                <span
-                  className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-                  style={{
-                    backgroundColor: active ? 'var(--td-brand-color-light)' : 'var(--td-bg-color-component)',
-                    color: active ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
-                  }}
-                >
+                <span aria-hidden="true" className="tc-project-icon flex size-[34px] shrink-0 items-center justify-center rounded-lg">
                   <FolderKanban size={16} />
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5">
-                    <span
-                      className="truncate text-body"
-                      style={{
-                        color: active ? 'var(--td-brand-color)' : 'var(--td-text-color-primary)',
-                      }}
-                    >
+                    <span className="tc-sidebar-row-title truncate text-body font-medium">
                       {p.name}
                     </span>
                     {/* 有项目记忆才点这一颗 —— 它是「这个目录有自己的规矩」的
@@ -291,7 +286,7 @@ export function ProjectPanel({
                   </span>
                 </span>
                 <span
-                  className="mt-1 shrink-0 text-caption tabular-nums"
+                  className="shrink-0 self-start pt-0.5 text-caption tabular-nums"
                   style={{ color: 'var(--td-text-color-secondary)' }}
                   data-project-count
                 >
@@ -312,9 +307,124 @@ export function ProjectPanel({
             borderTop: '1px solid var(--tc-divider)',
           }}
         >
-          {projects.length} 个项目 · {totalSessions} 个会话
+          {visible.length < projects.length ? `${visible.length} / ${projects.length}` : projects.length} 个项目 · {visibleSessions} 个会话
         </div>
       )}
     </div>
+  );
+}
+
+function ProjectListControls({ projects, view, onChange }: {
+  projects: Project[];
+  view: ProjectListView;
+  onChange: (view: ProjectListView) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const customized = view.sort !== 'recent' || view.filter !== 'all' || !!view.agent;
+  const agentOptions = useMemo(() => {
+    const agents = new Set(projects.flatMap(project => project.agents));
+    if (view.agent) agents.add(view.agent);
+    return [...agents].map(value => ({ value, label: conversationAgentLabel(value) }))
+      .sort((a, b) => projectNameOrder.compare(a.label, b.label));
+  }, [projects, view.agent]);
+
+  useEffect(() => {
+    if (!open) return;
+    const dismissOutside = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && !trigger.current?.contains(target) && !panel.current?.contains(target)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', dismissOutside);
+    document.addEventListener('focusin', dismissOutside);
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside);
+      document.removeEventListener('focusin', dismissOutside);
+    };
+  }, [open]);
+
+  const close = () => {
+    setOpen(false);
+    trigger.current?.focus();
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        ref={trigger}
+        title="排序与筛选项目"
+        aria-label={customized ? '排序与筛选项目（已调整）' : '排序与筛选项目'}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        onClick={() => setOpen(!open)}
+        onKeyDown={event => {
+          if (open && event.key === 'Escape') {
+            event.stopPropagation();
+            close();
+          }
+        }}
+        className={`grid size-8 shrink-0 place-items-center rounded-lg hover:bg-[var(--tc-hover-chrome)] ${open || customized
+          ? 'bg-[var(--tc-fill-selected)] text-[var(--tc-sidebar-accent)]'
+          : 'text-[var(--td-text-color-secondary)]'}`}
+        data-project-list-controls
+      >
+        <ListFilter size={16} strokeWidth={1.6} aria-hidden="true" />
+      </button>
+      {open && (
+        <div
+          id={id}
+          ref={panel}
+          role="dialog"
+          aria-label="排序与筛选项目"
+          onKeyDown={event => {
+            if (event.key !== 'Escape') return;
+            event.stopPropagation();
+            close();
+          }}
+          className="absolute right-3 top-full z-40 mt-1 max-h-[min(26rem,65vh)] w-64 max-w-[calc(100%_-_1.5rem)] overflow-y-auto overscroll-contain rounded-xl border border-[var(--tc-edge)] bg-[var(--tc-surface-raised)] p-1.5 shadow-popup"
+        >
+          {([
+            { key: 'sort', label: '排序', options: PROJECT_SORTS },
+            { key: 'filter', label: '筛选', options: PROJECT_FILTERS },
+            { key: 'agent', label: 'Agent', options: agentOptions.length ? [{ value: '', label: '不限 Agent' }, ...agentOptions] : [] },
+          ] as const).map(group => (
+            group.options.length > 0 && <fieldset key={group.key} className="m-0 min-w-0 border-0 p-0 pb-2">
+              <legend className="px-2 py-1 text-caption text-[var(--td-text-color-secondary)]">{group.label}</legend>
+              <div className="flex flex-wrap gap-1 px-1">
+                {group.options.map(option => {
+                  const checked = option.value === view[group.key];
+                  return (
+                    <label key={option.value} title={option.label}
+                      className={`flex min-h-8 min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-body [&:has(:focus-visible)]:outline [&:has(:focus-visible)]:outline-1 [&:has(:focus-visible)]:outline-[var(--td-brand-color)] ${checked
+                        ? 'bg-[var(--tc-fill-selected)] text-[var(--tc-sidebar-accent)]'
+                        : 'text-[var(--td-text-color-primary)] hover:bg-[var(--tc-fill-hover)]'}`}>
+                      <input type="radio" name={`${id}-${group.key}`} className="sr-only"
+                        checked={checked} autoFocus={group.key === 'sort' && checked}
+                        onChange={() => onChange({ ...view, [group.key]: option.value })} />
+                      <span className="truncate">{option.label}</span>
+                      {checked && <Check size={14} aria-hidden="true" className="shrink-0" />}
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+          ))}
+          {customized && (
+            <button type="button" onClick={() => {
+              onChange({ ...DEFAULT_PROJECT_LIST_VIEW, keyword: view.keyword });
+              close();
+            }} className="mt-1 w-full rounded-md px-2 py-1.5 text-left text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-fill-hover)]">
+              恢复默认
+            </button>
+          )}
+        </div>
+      )}
+    </>
   );
 }

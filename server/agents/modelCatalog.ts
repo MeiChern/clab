@@ -36,7 +36,7 @@ import path from 'path';
 import { dataDirPath } from '../paths.js';
 import { modelTagKind } from '../../shared/model-tag.js';
 import { makeProvenance, type Provenance } from '../../shared/provenance.js';
-import { expandPath, findExecutable, resolveAnyLaunchTarget, runCapture } from './probe.js';
+import { expandPath, findExecutable, findOpenCodeCli, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 import { OPENCODE_CATALOG_SNAPSHOT } from './opencodeCatalogSnapshot.js';
 
 /**
@@ -63,6 +63,8 @@ export interface ModelOption {
    * 与官方菜单一致：倍率单独右对齐，不混进说明文字里。
    */
   multiplier?: string;
+  /** 该模型是否可以在 Clab 里使用。 */
+  enabled?: boolean;
   /** 原始 provider 键（`opencode` / `zai` / `github-copilot` …） */
   provider?: string;
   /** provider 的展示名 */
@@ -177,13 +179,11 @@ interface CatalogSource {
  * | cursor | `cursor-agent models` | `id - 显示名`（含 `(current, default)` 标记） |
  * | pi | `pi --list-models` | 六列表格（provider / model / context / max-out / thinking / images） |
  *
- * gemini / claude / agy(antigravity) / zcode / kimi 的 CLI **没有可用的枚举命令**
+ * gemini / claude / zcode / kimi 的 CLI **没有可用的枚举命令**
  * （2026-11-15 逐个实测复核）：
  *   - gemini 有 `--list-models` 与 `models` 子命令，但本机跑 45 秒仍无任何输出
  *     （挂起），接进目录只会让「刷新模型」跟着卡死 ⇒ 不接；
- *   - agy 有 `models` 子命令，但未登录时它会拉起语言服务器并往
- *     `~/.gemini/antigravity-cli/log` 写日志，本机实测 Access denied，
- *     拿不到清单 ⇒ 不接；
+ *   - Antigravity 模型由 ACP `session/new` 返回，见 AcpAdapter；
  *   - claude / zcode / kimi 确实没有枚举命令（kimi 只有 `-m`，默认值在
  *     config.toml；zcode 只有交互式 `/model`，模型在 config.json）。
  * 硬塞一份 models.dev 清单等于给用户一堆本机跑不通的选项 —— 那是把一个假控件
@@ -952,7 +952,8 @@ async function runCliEnumeration(spec: {
   args: string[];
   extraDirs?: string[];
 }): Promise<string | null> {
-  const binPath = findExecutable(spec.bin, (spec.extraDirs ?? []).map(expandPath));
+  const binPath = spec.bin === 'opencode' ? findOpenCodeCli() :
+    findExecutable(spec.bin, [...(spec.extraDirs ?? []).map(expandPath), ...userAgentBinDirs()]);
   if (!binPath) return null;
   const target = resolveAnyLaunchTarget(binPath);
   if (target.problem) {
@@ -1287,6 +1288,10 @@ export async function getDefaultModelForAgent(agentId: string): Promise<string |
   if (!CATALOG_SOURCES[agentId]) return undefined;
   const st = await loadCatalog();
   return st.defaults?.[agentId];
+}
+
+export function getCachedDefaultModelForAgent(agentId: string): string | undefined {
+  return state?.defaults?.[agentId] ?? readDiskCache({ allowStale: true })?.defaults?.[agentId];
 }
 
 /**

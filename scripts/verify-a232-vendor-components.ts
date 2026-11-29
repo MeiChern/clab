@@ -25,6 +25,7 @@ import {
   extractTarball,
   isSafeTarEntry,
   isVendorComponentId,
+  parseAntigravityManifest,
   resolveEntryFile,
   resolveVendorComponentBinary,
   systemTarPath,
@@ -52,16 +53,17 @@ function ok(cond: boolean, label: string, detail?: string) {
 
 // ── 1. 清单契约 ────────────────────────────────────────────────────
 {
-  eq(Object.keys(VENDOR_COMPONENTS).sort(), ['claude', 'codex'], '组件清单应只有 codex / claude');
+  eq(Object.keys(VENDOR_COMPONENTS).sort(), ['antigravity', 'claude', 'codex'], '组件清单登记三个受管理的运行时');
   for (const spec of Object.values(VENDOR_COMPONENTS)) {
+    ok(spec.approxBytes > 100 * 1024 * 1024, `${spec.id} 的预估体积应为百 MB 级`);
+    ok(spec.agentIds.includes(spec.id), `${spec.id} 应绑定同名 Agent`);
+    if (!('tarballUrls' in spec)) continue;
     ok(spec.tarballUrls.length >= 1, `${spec.id} 至少要有一个下载源`);
     ok(
       spec.tarballUrls.every(url => url.startsWith('https://')),
       `${spec.id} 的下载源必须全部是 HTTPS`
     );
     ok(/^sha512-[A-Za-z0-9+/=]+$/.test(spec.integrity), `${spec.id} 的 integrity 必须是 sha512 SRI`);
-    ok(spec.approxBytes > 100 * 1024 * 1024, `${spec.id} 的预估体积应为百 MB 级`);
-    ok(spec.agentIds.includes(spec.id), `${spec.id} 应绑定同名 Agent`);
   }
 }
 
@@ -71,6 +73,7 @@ function ok(cond: boolean, label: string, detail?: string) {
     packages?: Record<string, { version?: string; resolved?: string; integrity?: string }>;
   };
   for (const spec of Object.values(VENDOR_COMPONENTS)) {
+    if (!('tarballUrls' in spec)) continue;
     const entry = lock.packages?.[`node_modules/${spec.packageName}`];
     ok(Boolean(entry), `package-lock 必须记录 ${spec.packageName}`);
     if (!entry) continue;
@@ -84,8 +87,28 @@ function ok(cond: boolean, label: string, detail?: string) {
 {
   ok(isVendorComponentId('codex'), 'codex 应被识别');
   ok(isVendorComponentId('claude'), 'claude 应被识别');
+  ok(isVendorComponentId('antigravity'), 'antigravity 应被识别');
   for (const bad of ['', 'Codex', 'codex2', '../codex', 'codex/../claude', 'codex\\..\\x', '/codex', 'codex ']) {
     ok(!isVendorComponentId(bad), `非白名单 id 应拒绝：${JSON.stringify(bad)}`);
+  }
+}
+
+{
+  const manifest = {
+    version: '1.5.18',
+    url: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.18-6386224290725888/windows-x64/cli_windows_x64.exe',
+    sha512: 'A'.repeat(128),
+  };
+  eq(parseAntigravityManifest(manifest, 'amd64').digest, 'a'.repeat(128), 'Antigravity 官方清单解析 SHA-512');
+  for (const [label, patch, arch] of [
+    ['跨平台', {}, 'arm64'],
+    ['非官方地址', { url: manifest.url.replace('storage.googleapis.com', 'example.org') }, 'amd64'],
+    ['旧版本', { version: '1.4.1', url: manifest.url.replace('1.5.18-', '1.4.1-') }, 'amd64'],
+    ['缺校验值', { sha512: '' }, 'amd64'],
+  ] as const) {
+    let rejected = false;
+    try { parseAntigravityManifest({ ...manifest, ...patch }, arch); } catch { rejected = true; }
+    ok(rejected, `拒绝 ${label} 的 Antigravity 清单`);
   }
 }
 

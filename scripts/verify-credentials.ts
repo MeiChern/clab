@@ -23,7 +23,7 @@ import path from 'node:path';
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-cred-'));
 process.env.CLAB_DATA_DIR = tmp;
 // 保证初始状态干净（宿主机可能真的有这些变量）
-for (const n of ['ARK_API_KEY', 'DOUBAO_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL']) {
+for (const n of ['ARK_API_KEY', 'DOUBAO_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'ANTHROPIC_API_KEY']) {
   delete process.env[n];
 }
 
@@ -54,6 +54,10 @@ const {
 } = await import('../server/agents/credentialStatus.js');
 const { resolveCodexCredential } = await import('../server/agents/adapters/codex-sdk.js');
 const { resolveKimiCodeCredential } = await import('../server/agents/adapters/cli.js');
+const { prepareGeminiKeyEnvironment, supportsGeminiAuthOverride } = await import('../server/agents/geminiKeyEnvironment.js');
+const { ClaudeSdkAdapter } = await import('../server/agents/adapters/claude-sdk.js');
+const { claudeProfileEnv } = await import('../server/agents/claudeCredentials.js');
+const { readonlyEndpointOf } = await import('../server/credential-verify.js');
 const { recoveryHintFor } = await import('../server/agents/recovery.js');
 
 /* [8] 宿主注入的全局 TLS 开关必须在**模块加载时**就被剔除。
@@ -101,16 +105,89 @@ console.log('\n[1] 定义表：凭据声明与识别口径一致');
   );
 }
 
+console.log('\nClaude Code 使用 Console API Key');
+{
+  const def = findDef('claude')!;
+  // Exercise the bundled SDK branch without launching the user's standalone CLI.
+  const provider = new ClaudeSdkAdapter({ ...def, cli: undefined });
+  const envNames = ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'];
+  const original = new Map(envNames.map(n => [n, process.env[n]]));
+  for (const n of envNames) delete process.env[n];
+  const savedOAuth = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = 'fixture-oauth';
+  try {
+    const events = [];
+    for await (const ev of provider.send({ sessionId: 'claude-auth-test', prompt: 'test' })) {
+      events.push(ev);
+    }
+    const terminal = events.filter(ev => ev.type !== 'init');
+    ok(terminal.length === 1 && terminal[0].type === 'error' && terminal[0].message.includes('API Key'),
+      '仅有 OAuth 时，发送在启动 SDK 前被拦截并提示填写 Key');
+    saveCredential('claude', { key: 'fixture-console-key', baseUrl: 'https://fixture.invalid' });
+    eq(claudeProfileEnv({}).ANTHROPIC_API_KEY, 'fixture-console-key', 'Clab 保存的 Key 注入 Claude 子进程');
+    eq(process.env.ANTHROPIC_API_KEY, undefined, 'Claude 凭据不注入宿主环境');
+    const target = readonlyEndpointOf('claude');
+    eq(target?.url, 'https://fixture.invalid/v1/models', 'Key 校验使用已保存的接入地址');
+    eq(target?.headers['x-api-key'], 'fixture-console-key', 'Anthropic 校验使用 x-api-key');
+  } finally {
+    clearCredential('claude');
+    for (const [n, value] of original) {
+      if (value === undefined) delete process.env[n]; else process.env[n] = value;
+    }
+    if (savedOAuth === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    else process.env.CLAUDE_CODE_OAUTH_TOKEN = savedOAuth;
+  }
+}
+
 console.log('\n[2] 列表：只列声明过的，且初始为未配置');
 {
   const list = listCredentials();
-  // A178：workbuddy 也有 credential（CODEBUDDY_API_KEY），列表应包含 4 个
-  eq(list.map(c => c.agentId).sort(), ['doubao', 'gemini', 'kimicode', 'workbuddy'], '列表内容');
+  const legacyIds = ['claude', 'doubao', 'gemini', 'kimicode', 'workbuddy'];
+  eq(list.filter(c => legacyIds.includes(c.agentId)).map(c => c.agentId).sort(), legacyIds, '原有凭据条目仍可编辑');
+  for (const id of ['openai-api', 'anthropic-api', 'alibaba-model-studio', 'xiaomi-mimo', 'openrouter']) {
+    ok(list.some(c => c.agentId === id && c.configured === false), `${id} 有独立的凭据项，初始未配置`);
+  }
+  ok(!list.some(c => c.agentId === 'github-copilot' || c.agentId === 'qwen-code'), 'ACP 客户端走自己的登录方式');
   const doubao = list.find(c => c.agentId === 'doubao')!;
   eq(doubao.configured, false, '豆包初始未配置');
   eq(doubao.masked, '', '未配置时不返回掩码');
   eq(doubao.fromEnv, false, '初始也不来自环境变量');
   ok(!!doubao.hint, '带填写指引');
+}
+
+console.log('\nGemini CLI 与 Antigravity 授权分流');
+{
+  ok(!findDef('gemini')?.login && !findDef('gemini')?.authFiles, 'Gemini CLI 不提供个人账号登录，也不探测旧 OAuth');
+  eq(findDef('antigravity')?.login?.args, ['acp', '--login'], 'Google 账号走 Antigravity 官方命令');
+  const systemPath = path.join(tmp, 'gemini-system.json');
+  const systemSettings = '{ "security": { "disableYoloMode": true } /* policy */ }';
+  fs.writeFileSync(systemPath, systemSettings);
+  const home = path.join(tmp, 'gemini-home');
+  const userSettings = '{"security":{"auth":{"selectedType":"oauth-personal"}}}';
+  fs.mkdirSync(path.join(home, '.gemini'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.gemini', 'settings.json'), userSettings);
+  const env = { GEMINI_CLI_SYSTEM_SETTINGS_PATH: systemPath, GEMINI_CLI_HOME: home, GOOGLE_API_KEY: 'fixture-key' };
+  const child = prepareGeminiKeyEnvironment(env, tmp);
+  eq(child.env.GEMINI_CLI_AUTH_OVERRIDE, 'gemini-api-key', '子进程明确使用 Gemini API Key');
+  ok(child.needsAuthOverride && supportsGeminiAuthOverride('0.65.0') && !supportsGeminiAuthOverride('0.45.0'), '旧 OAuth 配置仅由支持覆盖的 CLI 版本切换');
+  eq(fs.readFileSync(systemPath, 'utf8'), systemSettings, '不修改 Gemini CLI 系统设置');
+  eq(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8'), userSettings, '不修改 Gemini CLI 用户设置');
+  ok(child.env.GEMINI_API_KEY === 'fixture-key', '兼容 Key 环境变量别名');
+  fs.mkdirSync(path.join(tmp, '.gemini'));
+  fs.writeFileSync(path.join(tmp, '.gemini', 'settings.json'), userSettings);
+  try {
+    prepareGeminiKeyEnvironment(env, tmp);
+    ok(false, '项目指定 OAuth 时阻止退回订阅');
+  } catch (error) {
+    ok(String(error).includes('该项目'), '项目指定 OAuth 时阻止退回订阅');
+  }
+  fs.writeFileSync(systemPath, '{ "security": { "auth": { "enforcedType": "vertex-ai" } } }');
+  try {
+    prepareGeminiKeyEnvironment(env, tmp);
+    ok(false, '遵循管理员强制认证方式');
+  } catch (error) {
+    ok(String(error).includes('管理员'), '遵循管理员强制认证方式');
+  }
 }
 
 console.log('\n[3] 保存：落盘 + 注入进程环境');

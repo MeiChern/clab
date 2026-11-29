@@ -6,7 +6,7 @@
  * 名册状态过去来自探测启发式（二进制在不在、凭据文件在不在、版本号能不能
  * 打出来），它与「真实可用」是两套真相：A222 的登录态失效、A155 的 initialize
  * 超时、antigravity 的钥匙串——全是「猜错」的实例。canary 把状态的定义改成
- * **最近一次真实最小调用**：发一条 `ping`，等首个内容事件即判 OK；失败按
+ * **最近一次真实最小调用**：发一条 `ping`，等实际正文；失败按
  * 诊断契约（shared/diagnostics）归类。
  *
  * ## 边界（写死）
@@ -15,13 +15,13 @@
  *   会话文件由厂商写（每次 canary 会多一个微小会话，TTL 30 分钟限制了量级）；
  * - **工具全拒**：ping 不需要工具，`allowedTools: []` 全部拒绝（SendContext
  *   的排他语义），杜绝「检测时顺手改了用户文件」；
- * - **首个内容事件即中止**：拿到「活着」的证据后立刻 abort，不再烧 token；
+ * - **首段正文即中止**：拿到可用性证据后立刻 abort；
  * - **frequency**：自动触发每 Agent 每 TTL 至多一次；手动「重新检测」不受限；
  * - **不假装实时**：两次 canary 之间名册显示的是上次结果，UI 会带时间。
  */
 
 import type { Diagnostic, DiagnosticClass } from '../../shared/diagnostics.js';
-import { classifyErrorMessage, authDiagnosticFor, isAcpSessionTimeout } from '../../shared/diagnostics.js';
+import { classifyErrorMessage, authDiagnosticFor, isAcpSessionTimeout, isMissingApiKey } from '../../shared/diagnostics.js';
 // H-04：SDK 预算与首字护栏对齐（shared/timing.ts 集中登记）
 import { FIRST_TOKEN_TIMEOUT_DEFAULT_MS } from '../../shared/timing.js';
 import { registry } from './registry.js';
@@ -30,7 +30,7 @@ import { loadPrefs } from '../preferences.js';
 /** 自动检测的缓存期。TTL 内不重复烧用户的额度 */
 export const CANARY_TTL_MS = 30 * 60 * 1000;
 /** 自动检测的并发上限（与探测的 2 并发同一纪律，避免冷启动风暴） */
-const AUTO_CONCURRENCY = 2;
+const CONCURRENCY = 2;
 
 /** 各通道的检测预算。SDK 冷启动慢（A214 首字护栏 120s），预算对齐防误报 */
 function budgetFor(kind: string): number {
@@ -60,21 +60,40 @@ export function shouldAutoCanary(
 /** 正在跑的 canary（agentId → promise）。防同 Agent 重入 */
 const inflight = new Map<string, Promise<Diagnostic>>();
 
-/** 上次自动触发时刻（频控）。手动触发不写这里 */
-const lastAutoAt = new Map<string, number>();
+const waiting: Array<() => void> = [];
+let active = 0;
+let refreshTimer: ReturnType<typeof setInterval> | undefined;
+
+async function acquireSlot() {
+  if (active < CONCURRENCY) {
+    active++;
+    return;
+  }
+  await new Promise<void>(resolve => waiting.push(resolve));
+}
+
+function releaseSlot() {
+  const next = waiting.shift();
+  if (next) next();
+  else active--;
+}
 
 /**
  * 跑一次真实检测。失败不抛——结论（含失败）就是返回值，调用方只管呈现。
  */
 export async function runCanary(
   agentId: string,
-  opts?: { budgetMs?: number }
+  opts?: { budgetMs?: number; afterCurrent?: boolean }
 ): Promise<Diagnostic> {
   const existing = inflight.get(agentId);
-  if (existing) return existing;
+  if (existing) {
+    if (!opts?.afterCurrent) return existing;
+    await existing.catch(() => {});
+    return runCanary(agentId, { budgetMs: opts.budgetMs });
+  }
 
-  const job = (async (): Promise<Diagnostic> => {
-    const info = registry.get(agentId);
+  const job = acquireSlot().then(async (): Promise<Diagnostic> => {
+    const info = registry.hasProbedResult(agentId) ? registry.get(agentId) : await registry.probeOne(agentId);
     if (!info) return failure('unknown', 'Agent 不存在');
 
     // 未安装 / 形态不支持：跑不了真实调用，结论直接沿用探测侧
@@ -87,7 +106,7 @@ export async function runCanary(
     }
 
     const kind = info.kind;
-    const wasReady = info.status.availability === 'ready';
+    const wasReady = info.status.availability === 'ready' || info.diagnostic?.class === 'auth_expired';
     registry.recordCanary(agentId, { state: 'checking', at: new Date().toISOString() });
 
     const sessionId = `canary:${agentId}:${Date.now()}`;
@@ -100,7 +119,7 @@ export async function runCanary(
     try {
       const stream = registry.stream(agentId, {
         sessionId,
-        prompt: 'ping',
+        prompt: 'Reply with only the word PONG.',
         permissionMode: 'default',
         // ping 不需要任何工具：[] = 全部拒绝（SendContext 的排他语义）
         allowedTools: [],
@@ -113,15 +132,15 @@ export async function runCanary(
       for await (const ev of stream) {
         if (ev.type === 'error') {
           const cls = classifyErrorMessage(ev.message);
-          const final = cls === 'auth_expired' ? authDiagnosticFor(wasReady) : cls;
+          const final = cls === 'auth_expired' ? authDiagnosticFor(wasReady, ev.message) : cls;
           // ACP 的会话创建超时：握手已通过，只是对方 gateway 不回包 ——
           // 记「部分受限」而不是「存在异常」，否则用户会被引去重装/重登。
           const diagClass = isAcpSessionTimeout(ev.message) ? 'degraded' : final;
           return finish(agentId, failure(diagClass, ev.message));
         }
-        // 首个内容事件 = 通道活着、凭据被接受、模型开始产出 → 结论 OK，
-        // 立刻中止省 token（ping 的答案没人看）
-        if (ev.type === 'text' || ev.type === 'thinking' || ev.type === 'tool') {
+        // 握手、思考和工具事件可能在模型拒绝请求之前到达。
+        if (ev.type === 'text' && ev.content.trim()) {
+          ac.abort();
           return finish(agentId, { class: 'ok', at: new Date().toISOString(), source: 'canary' });
         }
         // init / usage / raw 等继续等
@@ -129,7 +148,9 @@ export async function runCanary(
       // 流正常结束却没有任何内容事件：零产出（A217 的形态）——诚实记 unknown
       return finish(agentId, failure('unknown', `检测超时或零产出（预算 ${Math.round(budget / 1000)}s）`));
     } catch (err) {
-      return finish(agentId, failure('unknown', (err as Error)?.message || '检测异常'));
+      const message = (err as Error)?.message || '检测异常';
+      const cls = classifyErrorMessage(message);
+      return finish(agentId, failure(cls === 'auth_expired' ? authDiagnosticFor(wasReady, message) : cls, message));
     } finally {
       clearTimeout(timer);
       // 无论结论如何都要收尸：abort 该 canary 会话的子进程/连接
@@ -139,17 +160,18 @@ export async function runCanary(
         /* 已退出 */
       }
     }
-  })();
+  });
 
   inflight.set(agentId, job);
   try {
     return await job;
   } finally {
     inflight.delete(agentId);
+    releaseSlot();
   }
 
   function failure(cls: DiagnosticClass, detail: string): Diagnostic {
-    return { class: cls, at: new Date().toISOString(), source: 'canary', detail };
+    return { class: cls, at: new Date().toISOString(), source: 'canary', detail: detail.slice(0, 300) };
   }
   /** 结论落名册（checking 由入口先写）。落完返回 diagnostic 供调用方用 */
   function finish(agentId: string, diagnostic: Diagnostic): Diagnostic {
@@ -165,12 +187,12 @@ export async function runCanary(
 /**
  * 自动触发一批 canary（打开名册 / 登录完成后调用）。
  *
- * 规则：总开关（prefs.canaryEnabled，默认开）→ 每 Agent TTL 内不重复 →
+ * 规则：仅在显式启用 prefs.canaryEnabled 时运行 → 每 Agent TTL 内不重复 →
  * 同 Agent 在跑不重复 → 未安装/不支持的跳过（没有可检测的真实调用）。
  * fire-and-forget：调用方（GET /api/agents）不等它，前端靠既有轮询收回结果。
  */
 export function scheduleAutoCanaries(agentIds: string[]): void {
-  if (loadPrefs().canaryEnabled === false) return;
+  if (loadPrefs().canaryEnabled !== true) return;
   const now = Date.now();
   const runnable = agentIds.filter(id => {
     if (inflight.has(id)) return false;
@@ -184,25 +206,36 @@ export function scheduleAutoCanaries(agentIds: string[]): void {
     if (info.status.availability === 'not-installed' || info.status.availability === 'unsupported') {
       return false;
     }
-    if (info.status.lastCanary?.state === 'checking') return false;
+    if (info.diagnostic?.source === 'probe' && isMissingApiKey(info.diagnostic.detail ?? '')) return false;
+    if (info.diagnostic?.source === 'runtime' && info.diagnostic.class === 'ok' &&
+      !shouldAutoCanary(parseAt(info.diagnostic.at), now)) return false;
     return shouldAutoCanary(parseAt(info.status.lastCanary?.at), now);
   });
-  // 并发上限：串行分批，简单且足够
-  const queue = [...runnable];
-  const workers = Array.from({ length: Math.min(AUTO_CONCURRENCY, queue.length) }, async () => {
-    for (;;) {
-      const id = queue.shift();
-      if (!id) return;
-      if (!shouldAutoCanary(lastAutoAt.get(id), Date.now())) continue;
-      lastAutoAt.set(id, Date.now());
-      try {
-        await runCanary(id);
-      } catch {
-        /* runCanary 不抛；这里兜一层防御 */
-      }
-    }
-  });
-  void Promise.all(workers);
+  for (const id of runnable) void runCanary(id);
+}
+
+export function recheckUpdatedCredentials(agentId: string): void {
+  if (loadPrefs().canaryEnabled === true) {
+    void runCanary(agentId, { afterCurrent: true });
+  }
+}
+
+export function startAgentHealthChecks(): void {
+  if (refreshTimer) return;
+  const refresh = () => {
+    void registry.probeAll()
+      .then(agents => {
+        if (refreshTimer) scheduleAutoCanaries(agents.map(agent => agent.id));
+      })
+      .catch(err => console.error('[Registry] 后台探测失败:', (err as Error).message));
+  };
+  refreshTimer = setInterval(refresh, CANARY_TTL_MS).unref();
+  refresh();
+}
+
+export function stopAgentHealthChecks(): void {
+  clearInterval(refreshTimer);
+  refreshTimer = undefined;
 }
 
 function parseAt(iso?: string): number | undefined {
@@ -214,5 +247,4 @@ function parseAt(iso?: string): number | undefined {
 /** 仅供验证脚本复位频控状态 */
 export function resetCanaryForTest(): void {
   inflight.clear();
-  lastAutoAt.clear();
 }

@@ -46,6 +46,7 @@ export function claudeSdkEntryCandidates(opts: {
   cwd?: string;
   explicit?: string | null;
   globalRoot?: string | null;
+  windowsNpmRoot?: string;
 }): string[] {
   const out: string[] = [];
   const push = (p: string) => { if (p && !out.includes(p)) out.push(p); };
@@ -59,6 +60,9 @@ export function claudeSdkEntryCandidates(opts: {
   // 2. 全局 node_modules
   if (opts.globalRoot) {
     push(path.join(opts.globalRoot, CLAUDE_SDK_PACKAGE, SDK_ENTRY));
+  }
+  if (opts.windowsNpmRoot) {
+    push(path.join(opts.windowsNpmRoot, CLAUDE_SDK_PACKAGE, SDK_ENTRY));
   }
 
   // 3. 常见本地位置：cwd 与 home 下若干约定目录
@@ -103,7 +107,12 @@ export function locateClaudeSdk(): { entry: string; url: string } | null {
     home: process.env.USERPROFILE || process.env.HOME,
     cwd: process.cwd(),
     explicit: process.env.CLAB_CLAUDE_SDK_PATH,
-    globalRoot: detectGlobalRoot(),
+    globalRoot: process.platform === 'win32' && process.env.npm_config_prefix
+      ? path.join(process.env.npm_config_prefix, 'node_modules')
+      : detectGlobalRoot(),
+    windowsNpmRoot: process.platform === 'win32' && process.env.APPDATA
+      ? path.join(process.env.APPDATA, 'npm', 'node_modules')
+      : undefined,
   });
   for (const entry of candidates) {
     try {

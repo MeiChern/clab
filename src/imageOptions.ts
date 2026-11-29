@@ -44,3 +44,8 @@ export const IMAGE_MODELS: Array<{ id: string; name: string; note?: string }> = 
 ];
 
 export const DEFAULT_IMAGE_MODEL = 'cogview-3-flash';
+
+export function imagePromptFromMessage(text: string): string | undefined {
+  const match = /^\s*\/(?:生图|image)(?=\s|$)\s*/iu.exec(text);
+  return match ? text.slice(match[0].length).trim() : undefined;
+}

@@ -9,11 +9,15 @@
  * 全部只用 `index.css` 里已有的令牌（`--tc-layer-*` / `--tc-edge` /
  * `--text-*` / `--font-mono`），浅深两套主题同一份样式，不写彩色。
  */
-import { useState, type ReactNode } from 'react';
-import { ArrowUpRight, ChevronDown, FileText, Link2 } from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { ArrowUpRight, Check, ChevronDown, Copy, FileText, Link2, Maximize2, X } from 'lucide-react';
 import type { AnswerChartData, AnswerLinkItem, AnswerTableSegment, TableAlign } from '../answer/renderPlan';
-import { MAX_TABLE_ROWS, sanitizeHttpUrl } from '../answer/renderPlan';
+import { isCitationLabel, MAX_TABLE_ROWS, sanitizeHttpUrl } from '../answer/renderPlan';
 import { openAnswerLink } from '../answer/linkRouter';
+import { tableClipboardFormats } from '../answer/tableClipboard';
+import { copyText } from '../clipboard';
+import { useTranslation } from '../i18n';
+import { kbCellText, useKbAnswerReferences } from './kb/KbAnswerCitations';
 
 /** preload 桥（浏览器开发态是 undefined） */
 interface WindowBridge {
@@ -177,22 +181,31 @@ export function AnswerCodeCard({
 
 /* ── 表格卡 ──────────────────────────────────────────────────────────── */
 /*
- * 单元格里的行内语法只做三件事：链接 / 反引号 / 粗体。这不是「再造一个
+ * 单元格支持链接、行内代码、粗体和斜体。这不是「再造一个
  * markdown 解析器」—— 表格本来就只由这几种行内元素构成，其余字符一律按
  * 纯文本交给 React 转义，因此**不存在 HTML 注入面**（没有 innerHTML）。
  * 单元格里的链接与正文行内链接走同一个 `openAnswerLink`（含协议白名单）。
  */
 
-function renderCell(raw: string): ReactNode[] {
+function renderCellText(text: string): ReactNode {
+  const pieces = text.split(/(\b\d{4}-\d{2}-\d{2}\b[、，,]?|\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b)/g);
+  if (pieces.length === 1) return text;
+  return pieces.map((piece, index) => index % 2 === 0 ? piece : (
+    <span key={index} className="tc-answer-table-value">{piece}</span>
+  ));
+}
+
+function renderCell(raw: string, refs: ReturnType<typeof useKbAnswerReferences>): ReactNode[] {
+  const prose = (text: string) => kbCellText(text, refs, renderCellText);
   // 末尾的裸 URL 也要给可点面：表格里贴文档地址很常见，退化成纯文本等于
   // 比正文少一种能力。伪协议没有对应的分支，因此不会出现可点面。
-  const token = /\[([^\]]+)\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+["'][^"']*["'])?\s*\)|`([^`]+)`|\*\*([^*]+)\*\*|(https?:\/\/[^\s`|<>()]+)/g;
+  const token = /\[([^\]]+)\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+["'][^"']*["'])?\s*\)|`([^`]+)`|\*\*([^*]+)\*\*|(https?:\/\/[^\s`|<>()]+)|(?<!\\)\*([^*\r\n]+)\*|(?<![\w\\])_([^_\r\n]+)_(?!\w)/g;
   const nodes: ReactNode[] = [];
   let last = 0;
   let key = 0;
   let m: RegExpExecArray | null;
   while ((m = token.exec(raw))) {
-    if (m.index > last) nodes.push(raw.slice(last, m.index));
+    if (m.index > last) nodes.push(prose(raw.slice(last, m.index)));
     last = m.index + m[0].length;
     if (m[1] !== undefined) {
       // 只放行 http/https；伪协议退化成纯文本，不给可点面
@@ -206,26 +219,28 @@ function renderCell(raw: string): ReactNode[] {
             target="_blank"
             rel="noopener noreferrer"
             data-clab-url={url}
+            data-clab-citation={isCitationLabel(m[1]) ? '1' : undefined}
             onClick={ev => {
               ev.preventDefault();
               ev.stopPropagation();
               void openAnswerLink(url);
             }}
           >
-            {m[1]}
+            {renderCellText(m[1])}
           </a>
         ) : (
-          m[1]
+          renderCellText(m[1])
         ),
       );
     } else if (m[3] !== undefined) {
+      const singleValue = !/\s/.test(m[3]);
       nodes.push(
-        <code key={key++} className="tc-answer-table-code">
-          {m[3]}
+        <code key={key++} className={singleValue ? 'tc-answer-table-code tc-answer-table-value' : 'tc-answer-table-code'}>
+          {singleValue ? m[3] : renderCellText(m[3])}
         </code>,
       );
     } else if (m[4] !== undefined) {
-      nodes.push(<strong key={key++}>{m[4]}</strong>);
+      nodes.push(<strong key={key++}>{prose(m[4])}</strong>);
     } else if (m[5] !== undefined) {
       const trail = /[.,;:!?，。；：！？]+$/.exec(m[5])?.[0] ?? '';
       const visible = trail ? m[5].slice(0, -trail.length) : m[5];
@@ -252,11 +267,13 @@ function renderCell(raw: string): ReactNode[] {
       } else {
         nodes.push(m[5]);
       }
+    } else if (m[6] !== undefined || m[7] !== undefined) {
+      nodes.push(<em key={key++}>{prose(m[6] ?? m[7])}</em>);
     } else {
       nodes.push(m[0]);
     }
   }
-  if (last < raw.length) nodes.push(raw.slice(last));
+  if (last < raw.length) nodes.push(prose(raw.slice(last)));
   return nodes;
 }
 
@@ -264,11 +281,134 @@ function alignOf(align: TableAlign): TableAlign {
   return align === 'right' || align === 'center' ? align : 'left';
 }
 
+function AnswerTableGrid({ table, rows, noteId }: { table: AnswerTableSegment; rows: string[][]; noteId: string }) {
+  const refs = useKbAnswerReferences();
+  return (
+    <table aria-describedby={table.note ? noteId : undefined}>
+      <thead data-answer-table-head>
+        <tr>
+          {table.header.map((cell, ci) => (
+            <th key={ci} scope="col" data-align={alignOf(table.align[ci])} data-numeric={table.numeric[ci] ? '1' : '0'}>
+              {renderCell(cell, refs)}
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row, ri) => (
+          <tr key={ri}>
+            {row.map((cell, ci) => (
+              <td key={ci} data-align={alignOf(table.align[ci])} data-numeric={table.numeric[ci] ? '1' : '0'}
+                data-first-col={ci === 0 ? '1' : undefined}>
+                {renderCell(cell, refs)}
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function AnswerTableCopyButton({ table, withLabel = false }: { table: AnswerTableSegment; withLabel?: boolean }) {
+  const { t } = useTranslation();
+  const [feedback, setFeedback] = useState<'copied' | 'failed' | null>(null);
+  const label = t('chat.answer.tableCopy');
+  const status = feedback === 'copied' ? t('chat.answer.tableCopied') : feedback === 'failed' ? t('chat.copy.failedClipboard') : '';
+  useEffect(() => {
+    if (!feedback) return;
+    const reset = window.setTimeout(() => setFeedback(null), 2000);
+    return () => window.clearTimeout(reset);
+  }, [feedback]);
+
+  async function copyTable() {
+    const { text, html } = tableClipboardFormats(table);
+    try {
+      if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/plain': new Blob([text], { type: 'text/plain' }),
+          'text/html': new Blob([html], { type: 'text/html' }),
+        })]);
+        setFeedback('copied');
+        return;
+      }
+    } catch {
+      // Some browsers allow plain-text writes while blocking the rich clipboard.
+    }
+    setFeedback(await copyText(text) ? 'copied' : 'failed');
+  }
+
+  return <>
+    <button type="button" aria-label={label} title={status || label} data-copy-state={feedback ?? undefined}
+      className="tc-answer-table-copy" onClick={() => void copyTable()}>
+      {feedback === 'copied' ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
+      {withLabel && (status || label)}
+    </button>
+    <span className="sr-only" role="status">{status}</span>
+  </>;
+}
+
+function AnswerTableDialog({ table, onClose }: { table: AnswerTableSegment; onClose: () => void }) {
+  const { t } = useTranslation();
+  const refs = useKbAnswerReferences();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const noteId = useId();
+  useEffect(() => {
+    if (dialog.current && !dialog.current.open) dialog.current.showModal();
+  }, []);
+
+  return (
+    <dialog ref={dialog} className="tc-answer-table-dialog" aria-labelledby={titleId} onClose={onClose}>
+      <div className="tc-answer-table-dialog-head">
+        <h2 id={titleId}>{t('chat.answer.table')}</h2>
+        <div className="tc-answer-table-dialog-actions">
+          <AnswerTableCopyButton table={table} withLabel />
+          <button type="button" aria-label={t('chat.answer.tableClose')} onClick={() => dialog.current?.close()}>
+            <X size={19} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+      <div className="tc-answer-table-scroll" tabIndex={0} role="region" aria-label={t('chat.answer.table')}>
+        <AnswerTableGrid table={table} rows={table.rows} noteId={noteId} />
+      </div>
+      {table.note && <p className="tc-answer-table-note" id={noteId}>{renderCell(table.note, refs)}</p>}
+    </dialog>
+  );
+}
+
 export function AnswerTableCard({ table }: { table: AnswerTableSegment }) {
+  const { t } = useTranslation();
+  const refs = useKbAnswerReferences();
   const [expanded, setExpanded] = useState(false);
+  const [showDialog, setShowDialog] = useState(false);
+  const [overflow, setOverflow] = useState({ left: false, right: false });
+  const scroll = useRef<HTMLDivElement>(null);
+  const noteId = useId();
+  const hintId = useId();
   const foldable = table.rows.length > MAX_TABLE_ROWS;
   const folded = foldable && !expanded;
   const visible = folded ? table.rows.slice(0, MAX_TABLE_ROWS) : table.rows;
+  const canScroll = overflow.left || overflow.right;
+
+  const measureOverflow = useCallback(() => {
+    const element = scroll.current;
+    if (!element) return;
+    const left = element.scrollLeft > 1;
+    const right = element.scrollWidth - element.clientWidth - element.scrollLeft > 1;
+    setOverflow(previous => previous.left === left && previous.right === right ? previous : { left, right });
+  }, []);
+
+  useEffect(() => {
+    const element = scroll.current;
+    const grid = element?.querySelector('table');
+    if (!element || !grid) return;
+    const observer = new ResizeObserver(measureOverflow);
+    observer.observe(element);
+    observer.observe(grid);
+    measureOverflow();
+    return () => observer.disconnect();
+  }, [measureOverflow]);
 
   return (
     <div
@@ -277,36 +417,23 @@ export function AnswerTableCard({ table }: { table: AnswerTableSegment }) {
       data-table-rows={table.rows.length}
       data-table-visible={visible.length}
       data-table-folded={folded ? '1' : '0'}
+      data-table-long={foldable ? '1' : undefined}
     >
-      <div className="tc-answer-table-scroll" data-answer-table-scroll>
-        <table>
-          <thead data-answer-table-head>
-            <tr>
-              {table.header.map((cell, ci) => (
-                <th key={ci} data-align={alignOf(table.align[ci])} data-numeric={table.numeric[ci] ? '1' : '0'}>
-                  {renderCell(cell)}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((row, ri) => (
-              <tr key={ri}>
-                {row.map((cell, ci) => (
-                  <td
-                    key={ci}
-                    data-align={alignOf(table.align[ci])}
-                    data-numeric={table.numeric[ci] ? '1' : '0'}
-                    data-first-col={ci === 0 ? '1' : undefined}
-                  >
-                    {renderCell(cell)}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="tc-answer-table-viewport" data-scroll-left={overflow.left || undefined} data-scroll-right={overflow.right || undefined}>
+        {canScroll && <span className="sr-only" id={hintId}>{t('chat.answer.tableScroll')}</span>}
+        <div className="tc-answer-table-actions" data-answer-table-actions>
+          <AnswerTableCopyButton table={table} />
+          <button type="button" aria-haspopup="dialog" aria-label={t('chat.answer.tableOpen')} title={t('chat.answer.tableOpen')}
+            onClick={() => setShowDialog(true)}>
+            <Maximize2 size={16} aria-hidden="true" />
+          </button>
+        </div>
+        <div ref={scroll} onScroll={measureOverflow} className="tc-answer-table-scroll" data-answer-table-scroll
+          tabIndex={0} role="region" aria-label={t('chat.answer.table')} aria-describedby={canScroll ? hintId : undefined}>
+          <AnswerTableGrid table={table} rows={visible} noteId={noteId} />
+        </div>
       </div>
+      {table.note && <p className="tc-answer-table-note" id={noteId}>{renderCell(table.note, refs)}</p>}
       {foldable ? (
         <button
           type="button"
@@ -319,6 +446,7 @@ export function AnswerTableCard({ table }: { table: AnswerTableSegment }) {
           {expanded ? '收起' : `展开全部 ${table.rows.length} 行`}
         </button>
       ) : null}
+      {showDialog && <AnswerTableDialog table={table} onClose={() => setShowDialog(false)} />}
     </div>
   );
 }

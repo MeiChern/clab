@@ -1,34 +1,49 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Loading, MessagePlugin } from 'tdesign-react';
-import { Brain, Copy, GitBranch, PencilLine, Quote, RefreshCw, Share2, TextSelect, Image as ImageIcon } from 'lucide-react';
+import { Brain, ChevronRight, CircleAlert, Copy, FileText, Forward, GitBranch, LogIn, PencilLine, Quote, Repeat2, Share2, TextSelect, Image as ImageIcon } from 'lucide-react';
 import { Message, Model, RegisteredAgent, Block, ThinkingBlock, ToolBlock } from '../types';
-import { legacyToBlocks, runActivity, textOfBlocks, type KbCitationRef } from '../../shared/blocks';
+import { legacyToBlocks, runActivity, textOfBlocks } from '../../shared/blocks';
 import { AgentTrace } from './AgentTrace';
 import { ProcessFlow } from './ProcessFlow';
 import { canGroupProcess } from '../trace/rows';
 import { shouldFoldProcess } from '../trace/fold';
-import { BackgroundTasksPill } from './BackgroundTasksPill';
-import { useBackgroundTasks } from '../hooks/useBackgroundTasks';
-import { formatHandledDurationText, hasFileEdits, lingeringToolBlocks } from '../../shared/trace';
+import { formatHandledDurationText, hasFileEdits } from '../../shared/trace';
 import { RoundAudit } from './RoundAudit';
+import { TurnReviewButton } from './TurnReview';
+import { ReviewChatMessages } from './ReviewFollowUp';
+import { GroupTurnUsage, useGroupTurnUsage } from './GroupTurnUsage';
+import { ProviderReceipt } from './ProviderReceipt';
+import { hideFormulaEvidence } from '../../shared/formula-review';
 import { useVerifications } from '../hooks/useVerifications';
 import { installCherryCodeIconFix } from './cherryCodeIcon';
 import { installAnswerLinkDecor } from '../answer/linkDecor';
 import { AgentAvatar } from './AgentAvatar';
+import { ClabAvatar } from './ClabAvatar';
+import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
+import { AVATAR_SIZE } from '../avatarStyle';
 import { UserAvatar } from './UserAvatar';
 import { useUserProfile } from '../userProfile';
 import { ImageBubble } from './ImageBubble';
-import { AnswerMarkdown } from './AnswerMarkdown';
+import { UserMessageAttachments } from './UserMessageAttachments';
+import { splitChatAttachments } from '../../shared/pasted-image';
+import { AnswerFigure, AnswerMarkdown } from './AnswerMarkdown';
+import { ChatImageGallery } from './ChatImageGallery';
+import { readAnswerDocument } from '../answer/renderPlan';
+import { chatVideoFile } from '../../shared/chat-video';
+import { chatImageFile } from '../../shared/markdown-image';
+import { AnswerVideo } from './AnswerVideo';
 import { SMOOTH_SETTLE_MS } from '../hooks/useSmoothText';
 import { TypingText } from './TypingText';
 import { formatUsage } from '../utils/formatUsage';
 import { stripEmoji } from '../utils/plainText';
 import { useTranslation } from '../i18n';
+import { KbAnswerCitations } from './kb/KbAnswerCitations';
 import { useAgentLogin } from '../agentLogin';
-import { api } from '../api';
+import { LoginTerminalDialog } from './LoginTerminalDialog';
 import { PermissionDock } from './PermissionDock';
 import { ParticleStatusOrb } from './ParticleStatusOrb';
+import { chatFailureOf, hasContentOutsideFailure, withoutFailureEcho } from '../utils/chatFailure';
 
 /* ── 消息呈现（A33）─────────────────────────────────────────────────────
  *
@@ -55,6 +70,11 @@ function useElapsed(startedAt: number | undefined, active: boolean): number | nu
  * shared/trace.formatHandledDurationText（全站唯一出口，用量小字/状态行/
  * 头部同一份），本文件不再持有本地实现。
  */
+
+function hasInlineProcess(blocks: readonly Block[] = []) {
+  return blocks.some(block => block.type === 'tool' || block.type === 'thinking') &&
+    blocks.every(block => block.type === 'raw' || block.type === 'tool' || block.type === 'thinking' || block.type === 'text');
+}
 
 /**
  * 思考块。
@@ -311,12 +331,7 @@ function TurnStatusSlot({
   // 由 ProcessFlow 的整轮时钟接管（「处理中/已处理 X 秒」），粒子状态行退场——
   // 「已工作 X 秒 + 工作中 X 秒」两套计时器并存正是被推翻的旧形态。
   // 群聊叙述（note）/ 生图 / 含图消息不走流程，状态行照旧。
-  const procFlowTurn =
-    !imageMode &&
-    !!message.blocks &&
-    message.blocks.some(b => b.type === 'tool' || b.type === 'thinking') &&
-    message.blocks.every(b => b.type === 'raw' || b.type === 'tool' || b.type === 'thinking' || b.type === 'text');
-  if (procFlowTurn) return null;
+  if (!imageMode && hasInlineProcess(message.blocks)) return null;
   return (
     <StreamStatus
       startedAt={message.timestamp?.getTime()}
@@ -486,6 +501,7 @@ interface MessageActionsProps {
   shareText: string;
   onRegenerate?: () => void;
   onBranch?: () => void;
+  onForward?: () => void;
 }
 
 /**
@@ -506,6 +522,7 @@ function MessageActions({
   shareText,
   onRegenerate,
   onBranch,
+  onForward,
 }: MessageActionsProps) {
   const { t } = useTranslation();
   const copy = async (content: string, tip: string) => {
@@ -541,7 +558,7 @@ function MessageActions({
           aria-label={t('chat.action.regenerate')}
           onClick={onRegenerate}
         >
-          <RefreshCw size={15} />
+          <Repeat2 size={15} />
         </button>
       )}
       <button
@@ -566,6 +583,8 @@ function MessageActions({
           <GitBranch size={15} />
         </button>
       )}
+      {onForward && <button type="button" className="tc-act-btn" title={t('handoff.forward')}
+        aria-label={t('handoff.forward')} onClick={onForward}><Forward size={15} aria-hidden="true" /></button>}
     </div>
   );
 }
@@ -603,9 +622,11 @@ function MessageActions({
 function UserMessageActions({
   text,
   onEdit,
+  onForward,
 }: {
   text: string;
   onEdit?: () => void;
+  onForward?: () => void;
 }) {
   const { t } = useTranslation();
   const copy = async (content: string, tip: string) => {
@@ -664,6 +685,8 @@ function UserMessageActions({
       >
         <Share2 size={15} />
       </button>
+      {onForward && <button type="button" className="tc-act-btn" title={t('handoff.forward')}
+        aria-label={t('handoff.forward')} onClick={afterClick(onForward)}><Forward size={15} aria-hidden="true" /></button>}
     </div>
   );
 }
@@ -1236,85 +1259,49 @@ function renderNoteRow(message: Message): React.ReactNode {
  * 让几十条历史消息跟着重算。
  *
  * 两个按钮、两条硬边界：
- *   · 「去登录」**只在 authUrl 真的拿得到时渲染**（A141：不许给永远无效的
- *     控件）。authUrl 来自 /api/agents 的状态（探测以结构化字段下发），
- *     拿不到 = 这个 Agent 没有可用的登录入口，按钮画了也点不开 ——
- *     那就只给「重新探测」，让探测去拿最新状态。
- *   · 「重新探测」只在知道 agentId 时渲染；探测结果**原样**展示（可能是
- *     needs-auth，也可能是「本地登录态未校验」）—— 不替探测下结论，
- *     不谎报「已修复」。
+ *   · 支持浏览器授权的 SDK 可以按需启动登录流，探测返回的 authUrl 仅作兼容。
+ *   · 其余连接按已有入口打开登录配置，缺少入口时允许重新探测。
  *
  * 尺寸走 32 档 `.tc-btn-brand` / `.tc-btn-secondary`（A124 定档）而不是
  * 24 档：这一行是**卡片级的主恢复动作**（本修复的产品核心就是让用户
  * 一键脱困），与资料页「去登录」主按钮同一形态；A137 棘轮也明说新控件
  * 要走 `.tc-btn-*` 或默认尺寸，不开第三套 24 档。
  */
-function AuthErrorActions({ agentId, authUrl }: { agentId?: string; authUrl?: string }) {
+function AuthErrorActions({ agentId, agent, onOpenCredential, onAuthRecovered }: {
+  agentId?: string;
+  agent?: RegisteredAgent;
+  onOpenCredential?: (agentId: string) => void;
+  onAuthRecovered?: (agentId: string) => void;
+}) {
   const { t } = useTranslation();
-  const [probing, setProbing] = useState(false);
-  /** 探测后的反馈。null = 还没探过；字符串原样展示（成功与失败同一行） */
-  const [hint, setHint] = useState<string | null>(null);
-
-  const reprobe = async () => {
-    if (!agentId || probing) return;
-    setProbing(true);
-    setHint(null);
-    try {
-      // 与通讯录「重新探测」同一个端点（POST /api/agents/:id/probe），
-      // 但这里自己 fetch：结果只需要喂给这张卡，不动名册的协调器状态
-      const res = await api.post(`/api/agents/${encodeURIComponent(agentId)}/probe`, {
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      const data: any = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setHint(data?.error || `HTTP ${res.status}`);
-        return;
-      }
-      const msg = data?.status?.message;
-      setHint(
-        msg
-          ? t('chat.error.statusRefreshed', { message: String(msg) })
-          : t('chat.error.reprobed')
-      );
-    } catch (err) {
-      setHint((err as Error)?.message || String(err));
-    } finally {
-      setProbing(false);
-    }
-  };
-
-  // A222：登录成功后把名册状态拉回来（服务端 onSettled 已强制重探一次），
-  // 用户不必再点「重新探测」就能看到绿点。
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const terminalAgent = agent?.login && (agent.kind === 'cli' || agent.kind === 'acp') ? agent : undefined;
+  const authUrl = agent?.status.authUrl;
+  const canStartLogin = agent?.kind === 'sdk' && !agent.apiKeyOnly;
+  const hasLogin = !!(terminalAgent || canStartLogin || authUrl);
   const login = useAgentLogin(agentId, authUrl, ok => {
-    if (ok) void reprobe();
-  });
+    if (ok && agentId) onAuthRecovered?.(agentId);
+  }, canStartLogin);
+
+  if (!hasLogin && !onOpenCredential) return null;
 
   return (
-    <div className="mt-2.5 flex flex-col gap-1.5" data-auth-error-actions={agentId ?? ''}>
+    <div className="tc-chat-failure-actions" data-auth-error-actions={agentId ?? ''}>
       <div className="flex flex-wrap items-center gap-2">
-        {agentId && authUrl && (
+        {agentId && hasLogin && (
           <button
             type="button"
             className="tc-btn-brand"
             data-auth-login-btn
-            disabled={!login.canOpen}
-            onClick={login.openLogin}
+            disabled={!terminalAgent && !login.canOpen}
+            onClick={terminalAgent ? () => setTerminalOpen(true) : login.openLogin}
           >
-            {t('chat.error.goLogin')}
+            {t('chat.error.goLogin')}<ChevronRight size={14} aria-hidden="true" />
           </button>
         )}
-        {agentId && (
-          <button
-            type="button"
-            className="tc-btn-secondary"
-            data-auth-reprobe-btn
-            onClick={reprobe}
-            disabled={probing}
-            aria-busy={probing}
-          >
-            {probing ? <Loading size="small" /> : <RefreshCw size={14} style={{ flexShrink: 0 }} />}
-            {probing ? t('chat.error.reprobing') : t('chat.error.reprobe')}
+        {agentId && onOpenCredential && (!hasLogin || login.phase === 'failed' || login.phase === 'timed-out') && (
+          <button type="button" className={hasLogin ? 'tc-btn-secondary' : 'tc-btn-brand'} onClick={() => onOpenCredential(agentId)}>
+            {t('chat.error.openCredentials')}
           </button>
         )}
       </div>
@@ -1327,14 +1314,12 @@ function AuthErrorActions({ agentId, authUrl }: { agentId?: string; authUrl?: st
           {login.label}
         </div>
       )}
-      {hint && (
-        <div
-          className="whitespace-pre-wrap break-words text-caption"
-          data-auth-reprobe-hint
-          style={{ color: 'var(--td-text-color-secondary)' }}
-        >
-          {hint}
-        </div>
+      {terminalOpen && terminalAgent && (
+        <LoginTerminalDialog
+          agent={terminalAgent}
+          onClose={() => setTerminalOpen(false)}
+          onStatusChanged={() => onAuthRecovered?.(terminalAgent.id)}
+        />
       )}
     </div>
   );
@@ -1342,14 +1327,18 @@ function AuthErrorActions({ agentId, authUrl }: { agentId?: string; authUrl?: st
 
 interface MessageRowProps {
   message: Message;
+  researchReport?: boolean;
   /** 最新一条助手消息：只有它的思考块默认展开 */
   isLastAssistant: boolean;
   userProfile: ReturnType<typeof useUserProfile>;
   verifications: ReturnType<typeof useVerifications>['rows'];
+  hasReviewSnapshot: boolean;
   refreshVerifications: ReturnType<typeof useVerifications>['refresh'];
-  imageMode: boolean;
   currentSessionId?: string | null;
+  assistantName?: string;
   sessionCwd?: string | null;
+  reviewPending?: boolean;
+  onReviewAsk?: (text: string) => Promise<boolean>;
   resolveAgent: (id?: string) => RegisteredAgent | undefined;
   toBlocks: (message: Message) => Block[];
   messageToMarkdown: (message: Message) => string;
@@ -1359,11 +1348,13 @@ interface MessageRowProps {
    * （思考块默认展开）。如果只靠闭包读最新值，被 memo 跳过的旧行会一直
    * 保持「我是最后一条」的渲染结果。
    */
+  groupUsageCovered?: boolean;
   renderContent: (message: Message, isLastAssistant: boolean) => React.ReactNode;
   onShowAgentDetail?: (agentId: string) => void;
   onEditMessage?: (message: Message) => void;
   onRegenerate?: (message: Message) => void;
   onBranch?: (message: Message) => void;
+  onForward?: (message: Message) => void;
 }
 
 /**
@@ -1378,22 +1369,28 @@ interface MessageRowProps {
  */
 const MessageRow = memo(function MessageRow({
   message,
+  researchReport,
   isLastAssistant,
   userProfile,
   verifications,
+  hasReviewSnapshot,
   refreshVerifications,
-  imageMode,
   currentSessionId,
+  assistantName,
   sessionCwd,
+  reviewPending = false,
+  onReviewAsk,
   resolveAgent,
   toBlocks,
   messageToMarkdown,
   formatModelName,
   renderContent,
+  groupUsageCovered,
   onShowAgentDetail,
   onEditMessage,
   onRegenerate,
   onBranch,
+  onForward,
 }: MessageRowProps) {
   const { t, locale } = useTranslation();
   /**
@@ -1403,24 +1400,39 @@ const MessageRow = memo(function MessageRow({
    * hooks 必须在 note 早退之前调用（条件早退不能跳过 hook）。
    */
   const [statusSettling, setStatusSettling] = useState(false);
+  if (message.note && message.role === 'assistant' && !message.agentId && (
+    message.blocks?.some(block => block.type === 'note' && block.speaker === 'clab') ||
+    /^(?:research-greeting-|group-assignment-)/.test(message.id)
+  )) return <div id={`msg-${message.id}`} data-message-id={message.id} className="tc-msg-enter flex min-w-0 flex-col gap-2">
+    <div className="flex items-center gap-2" data-msg-header>
+      <ClabAvatar name="Clab" />
+      <span className="text-secondary font-medium text-[var(--td-text-color-secondary)]" data-msg-agent="clab">Clab</span>
+    </div>
+    <p className="whitespace-pre-wrap break-words text-body">{message.content}</p>
+  </div>;
   // 编排叙述行：不套气泡外壳，直接居中一行
   if (message.note) return <>{renderNoteRow(message)}</>;
 
   const msgAgent = resolveAgent(message.agentId);
+  const blocks = message.role === 'assistant' ? toBlocks(message) : [];
+  const failure = chatFailureOf(message, blocks);
+  const failureOnly = !!failure && !hasContentOutsideFailure(withoutFailureEcho(blocks, failure));
+  const imageMode = !!message.imageGeneration || !!message.images?.some(image => image.provider);
   // 这条消息是不是生图产物（新数据走 blocks，老数据走 contentBlocks / images）
   const msgIsImage = !!(
+    message.imageGeneration ||
     (message.images && message.images.length > 0) ||
     message.blocks?.some(b => b.type === 'image') ||
     message.contentBlocks?.some(b => b.type === 'image')
   );
-  // P6 成本统计：助手消息的用量小字。没有数据返回 null，整行省掉
-  //
-  // A36：耗时已经挪到头部（「已处理 47m42s」），这里只在**有费用或 token**
-  // 时才渲染 —— 否则同一轮会出现两个时长（头部 47m42s + 这里 2862.0s），
-  // 而且底下那个还带着一位小数，读起来像两条不同的数据。
+  // 有内联过程时，耗时已显示在活动行。用量只补充费用和 token。
   const usageText =
-    message.role === 'assistant' && (message.cost || message.tokens)
-      ? formatUsage(message)
+    message.role === 'assistant' && (message.cost || (!groupUsageCovered && message.tokens))
+      ? formatUsage({
+          cost: message.cost,
+          tokens: groupUsageCovered ? undefined : message.tokens,
+          durationMs: groupUsageCovered || (!msgIsImage && hasInlineProcess(blocks)) ? undefined : message.durationMs,
+        }, locale)
       : null;
 
   /**
@@ -1435,7 +1447,7 @@ const MessageRow = memo(function MessageRow({
    * 正需要显示。
    */
   if (message.role === 'assistant' && !message.isStreaming && !msgIsImage) {
-    const visible = !!message.error
+    const visible = !!message.error || message.kbRefs !== undefined
       // content 在库里是 NOT NULL，但夹具 / 内存中的消息可能只给 blocks。
       // 这里少一个兜底就是整页 ErrorBoundary（A206 引入后 think-view 曾整段假红）。
       || (message.content ?? '').trim().length > 0
@@ -1445,11 +1457,15 @@ const MessageRow = memo(function MessageRow({
     if (!visible) return null;
   }
 
+  const attachments = message.role === 'user' ? splitChatAttachments(message.content) : undefined;
+  const userText = attachments?.text ?? message.content;
+
   return (
     <div
       // 知识库来源卡的「回到原对话」只带 messageId，落地页靠这个锚点定位
       id={`msg-${message.id}`}
       data-message-id={message.id}
+      data-research-report={researchReport || undefined}
       // A35：助手侧整条改成纵向（头部一行 + 正文一行），用户侧保持
       // 「头像在右、气泡在左」的横向排布。
       className={
@@ -1458,6 +1474,7 @@ const MessageRow = memo(function MessageRow({
           : 'tc-msg-enter flex min-w-0 max-w-full flex-col gap-2'
       }
     >
+      {researchReport && <div className="research-report-label"><FileText size={15} aria-hidden="true" />{t('chat.research.reportLabel')}</div>}
       {message.role === 'user' ? (
         // 用户侧：品牌色圆 + 人像图标。用户没有「官方 logo」，
         // 与 Agent 侧的品牌 logo 形成清晰的左右对照。
@@ -1473,12 +1490,11 @@ const MessageRow = memo(function MessageRow({
         //
         // A115：用户在「我的资料」里换过头像/昵称后，这里跟着变 ——
         // 否则「换了头像」在聊天里看不到任何效果，用户会以为没保存。
-        // 没设资料时仍是原来那颗人像图标（零变化的兜底）。
+        // 没设置头像时使用默认螃蟹头像。
         <UserAvatar
           nickname={userProfile.nickname}
           avatar={userProfile.avatar}
           image={userProfile.avatarImage}
-          size={36}
           className="self-start"
         />
       ) : null}
@@ -1492,15 +1508,17 @@ const MessageRow = memo(function MessageRow({
           显示的是**模型名**，用户根本看不到「是谁在回答」。
           现在：头部 = 头像 + Agent 名 + （模型名，作为次要信息跟在后
           面），正文整宽从下一行开始。群聊与单聊用同一套头部，不再分叉。 */}
-      {message.role === 'assistant' && (
+      {message.role === 'assistant' && (!failureOnly || message.providerReceipt) && (
         <div className="flex min-w-0 items-center gap-2" data-msg-header>
           {msgIsImage ? (
             // 生图产物用**专属**头像：图是生图 provider 画的，不是会话绑定的
             // 那个 Agent 画的。套用它的头像会让人以为「Hermes 会画图」。
             // A26：同样按透明度插值到淡底（理由见上面用户头像）。
             <div
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
+              className="flex shrink-0 items-center justify-center rounded-[var(--tc-avatar-radius)]"
               style={{
+                width: AVATAR_SIZE,
+                height: AVATAR_SIZE,
                 backgroundColor:
                   'color-mix(in srgb, #D54941 calc((1 - var(--clab-t, 0)) * 100%), rgb(213 73 65 / 0.14))',
                 color: 'color-mix(in srgb, #fff calc((1 - var(--clab-t, 0)) * 100%), #D54941)',
@@ -1522,29 +1540,32 @@ const MessageRow = memo(function MessageRow({
               title={msgAgent ? t('chat.msg.agentDetailTitle', { name: msgAgent.name }) : undefined}
               aria-label={msgAgent ? t('chat.msg.agentDetailAria', { name: msgAgent.name }) : undefined}
               data-agent-avatar={message.agentId || msgAgent?.id || undefined}
-              className="shrink-0 rounded-full transition-transform hover:scale-105 disabled:cursor-default disabled:hover:scale-100"
+              className="shrink-0 rounded-[var(--tc-avatar-radius)] disabled:cursor-default"
             >
-              <AgentAvatar
-                id={message.agentId || msgAgent?.id || 'assistant'}
-                name={msgAgent?.name || 'Agent'}
-                icon={msgAgent?.icon}
-                src={msgAgent?.logoUrl}
-                color={msgAgent?.color}
-                size={26}
-                showStatus={false}
-              />
+              {assistantName ? (
+                <ClabAvatar name={assistantName} />
+              ) : (
+                <AgentAvatar
+                  id={message.agentId || msgAgent?.id || 'assistant'}
+                  name={msgAgent?.name || 'Agent'}
+                  icon={msgAgent?.icon}
+                  src={msgAgent?.logoUrl}
+                  color={msgAgent?.color}
+                  showStatus={false}
+                />
+              )}
             </button>
           )}
           <span
-            className="min-w-0 truncate text-caption font-medium"
+            className="min-w-0 truncate text-secondary font-medium"
             style={{ color: 'var(--td-text-color-secondary)' }}
             data-msg-agent={msgAgent?.id || undefined}
           >
-            {msgIsImage ? t('chat.msg.imageGeneration') : msgAgent?.name || 'Agent'}
+            {msgIsImage ? t('chat.msg.imageGeneration') : assistantName || msgAgent?.name || 'Agent'}
           </span>
-          {!msgIsImage && message.model && (
+          {!msgIsImage && message.model && !message.providerReceipt && (
             <span
-              className="shrink-0 text-caption"
+              className="shrink-0 text-secondary"
               style={{ color: 'var(--td-text-color-placeholder)' }}
             >
               · {formatModelName(message.model)}
@@ -1557,6 +1578,7 @@ const MessageRow = memo(function MessageRow({
         </div>
       )}
 
+      {message.role === 'assistant' && message.providerReceipt && <ProviderReceipt receipt={message.providerReceipt} />}
       <div
         className={`flex flex-col gap-1 ${message.role === 'user' ? 'items-end max-w-[80%] ml-auto tc-user-msg' : 'min-w-0 max-w-full'}`}
       >
@@ -1566,9 +1588,10 @@ const MessageRow = memo(function MessageRow({
             `.tc-bubble-user` 里定义（1.75，与助手正文同档）。留着一个
             Tailwind 行高类会和那条规则抢同一个属性，谁赢取决于打包后的
             样式顺序，改一次打包可能就变一次。 */}
-        {message.role === 'user' && (
-          <div className="tc-bubble-user px-4 py-3 break-words">
-            {message.content}
+        {attachments && <UserMessageAttachments files={attachments.files} />}
+        {message.role === 'user' && userText && (
+          <div className="tc-bubble-user whitespace-pre-wrap px-4 py-3 break-words">
+            {userText}
           </div>
         )}
 
@@ -1581,6 +1604,7 @@ const MessageRow = memo(function MessageRow({
           <UserMessageActions
             text={message.content}
             onEdit={onEditMessage ? () => onEditMessage(message) : undefined}
+            onForward={onForward ? () => onForward(message) : undefined}
           />
         )}
 
@@ -1591,12 +1615,19 @@ const MessageRow = memo(function MessageRow({
             阶段文案 + 秒数跳动；静默 >60s（看门狗）= 粒子转橙 + 已等待；
             回合结束（停止 / 完成）= 粒子散开 ~800ms 定格「已处理 X 秒」，
             随后把这一行交还给操作行（原「状态行 → 操作行」同槽位替换不变）。 */}
-        {message.role === 'assistant' && !message.error && (
+        {message.role === 'assistant' && !failure && (
           <TurnStatusSlot
             message={message}
             imageMode={imageMode}
             onSettleChange={setStatusSettling}
           />
+        )}
+
+        {message.role === 'assistant' && !failureOnly && !message.isStreaming && !statusSettling && currentSessionId && message.id && !imageMode &&
+          (hasReviewSnapshot || verifications.some(row => row.message_id === message.id)) && (
+          <TurnReviewButton key={`${currentSessionId}:${message.id}`} sessionId={currentSessionId} messageId={message.id}
+            pending={reviewPending} hasSnapshot={hasReviewSnapshot} rows={verifications.filter(v => v.message_id === message.id)}
+            onUpdated={refreshVerifications} onAsk={onReviewAsk} />
         )}
 
         {/* D1：核对行。只在这条回答**真的改过文件**时出现 ——
@@ -1633,7 +1664,7 @@ const MessageRow = memo(function MessageRow({
             故不预占，收尾帧净增 24.5px 保持现状（不是待修 bug）。 */}
         {message.role === 'assistant' && usageText && !statusSettling && (
           <span
-            className="text-caption"
+            className="text-secondary"
             style={{ color: 'var(--td-text-color-placeholder)' }}
             data-usage={usageText}
           >
@@ -1650,10 +1681,11 @@ const MessageRow = memo(function MessageRow({
                去了 emoji，这里不跟着去，用户复制回来会发现「屏幕上没有的
                表情又冒出来了」。分享文本（完整 Markdown）刻意不过滤：
                它是导出给别的工具的原料，改动越少越安全。 */
-            text={stripEmoji(textOfBlocks(toBlocks(message)))}
+            text={stripEmoji(readAnswerDocument(hideFormulaEvidence(textOfBlocks(toBlocks(message)))).text)}
             shareText={messageToMarkdown(message)}
             onRegenerate={onRegenerate ? () => onRegenerate(message) : undefined}
             onBranch={onBranch ? () => onBranch(message) : undefined}
+            onForward={onForward ? () => onForward(message) : undefined}
           />
         )}
       </div>
@@ -1677,12 +1709,9 @@ interface ChatMessagesProps {
   agent?: RegisteredAgent;
   /** 群聊模式：在气泡上方显示作者名，并渲染编排叙述行 */
   groupMode?: boolean;
-  /**
-   * 生图场景（P4-4）。开启后，assistant 的「等待中」提示改为「正在生成图像…」，
-   * 并给生图消息一个专属头像 —— 图不是会话绑定的那个 Agent 画的，
-   * 用它的头像会让人误以为「Hermes 会画图」。
-   */
-  imageMode?: boolean;
+  researchMode?: boolean;
+  researchReportId?: string;
+  renderResearchActivity?: (process?: React.ReactNode) => React.ReactNode;
   /**
    * 点 Agent 头像 → 弹该 Agent 的详情（P7）。
    *
@@ -1699,22 +1728,21 @@ interface ChatMessagesProps {
    * 不传时不显示「分支」按钮。
    */
   onBranch?: (message: Message) => void;
+  onForward?: (message: Message) => void;
   /**
    * 引用：把用户选中的一段文字塞进输入框（以 Markdown 引用块形式）。
    * 不传时选区工具条只显示「复制」。
    */
   onQuote?: (text: string) => void;
+  onReviewAsk?: (text: string) => Promise<boolean>;
+  reviewPending?: boolean;
+  onOpenCredential?: (agentId: string) => void;
+  onAuthRecovered?: (agentId: string) => void;
   /**
    * 编辑（A49）：把某条**用户消息**的内容填回输入框，让用户改完重发。
    * 不传时用户消息下方不出现「编辑」按钮。
    */
   onEditMessage?: (message: Message) => void;
-  /**
-   * 点「N 个后台任务运行中」跳到那个还在跑的会话（A36）。
-   * 不传时胶囊只显示数量、不可点。
-   */
-  onOpenSession?: (sessionId: string) => void;
-  /** 当前会话 id：后台任务轮询要把它排除掉（眼前这一轮不算「后台」） */
   currentSessionId?: string | null;
   /**
    * 当前会话显示名：审批卡卡头「{name} 请求」一行用它（2026-11-18 内嵌化，
@@ -1735,14 +1763,20 @@ export function ChatMessages({
   getAgent,
   agent,
   groupMode = false,
-  imageMode = false,
+  researchMode = false,
+  researchReportId,
+  renderResearchActivity,
   /** 点 Agent 头像 → 弹该 Agent 的详情（P7） */
   onShowAgentDetail,
   onRegenerate,
   onBranch,
+  onForward,
   onQuote,
+  onReviewAsk,
+  reviewPending,
+  onOpenCredential,
+  onAuthRecovered,
   onEditMessage,
-  onOpenSession,
   currentSessionId,
   sessionTitle,
   sessionCwd,
@@ -1753,7 +1787,7 @@ export function ChatMessages({
   /** A115：用户自己的资料（昵称 + 头像）—— 用户消息那颗头像用它渲染 */
   const userProfile = useUserProfile();
   /** A97：验证结果（按会话取一次，前端按 message_id 分组） */
-  const { rows: verifications, refresh: refreshVerifications } = useVerifications(currentSessionId);
+  const { rows: verifications, reviewIds, refresh: refreshVerifications } = useVerifications(currentSessionId, reviewPending);
   /**
    * A56：Cherry 代码块「复制」按钮的字体图标换成内联 SVG。
    * 按钮在 shadow DOM 里且 hover 时才创建，安装后由模块内部的
@@ -1774,8 +1808,6 @@ export function ChatMessages({
     if (!root) return;
     return installAnswerLinkDecor(root);
   }, []);
-  /** 后台任务（A36）：别的会话还在跑的轮次 */
-  const backgroundTasks = useBackgroundTasks(currentSessionId);
   /**
    * 兜底复制：正文在 Shadow DOM 里时，浏览器默认的 copy 偶尔拿不到选区。
    * 这里在消息区捕获 copy 事件，若剪贴板还没有 text/plain，就手动填入选区文本。
@@ -1893,7 +1925,8 @@ export function ChatMessages({
      * 写完了。改用「最后一段正文」判据：它后面就算挂上了轨迹，行盒也留着
      * （settle 态，字形不可见），下一段正文接管时才把行盒平移过去。
      */
-    tailText?: boolean
+    tailText?: boolean,
+    messageId?: string,
   ): React.ReactNode => {
     if (block.type === 'text') {
       /**
@@ -1904,7 +1937,8 @@ export function ChatMessages({
        * 光标），与首字占位同时在场 —— 屏幕上是两个光标，正文到达时还要
        * 少掉一个 flex gap 的高度。空块交给占位表达即可。
        */
-      if (block.text.trim().length === 0) return null;
+      const text = hideFormulaEvidence(block.text);
+      if (text.trim().length === 0) return null;
       return (
         <div
           key={block.id}
@@ -1912,10 +1946,12 @@ export function ChatMessages({
         >
           {/* 只有「正在增长的这一块」才做匀速揭示；历史正文直接出全文 */}
           <AnswerMarkdown
-            text={block.text}
+            text={text}
             streaming={!!isStreaming && !!isLast}
             cwd={sessionCwd}
             at={at}
+            sessionId={currentSessionId}
+            messageId={isStreaming ? undefined : messageId}
           />
           <StreamCursorLine
             phase={
@@ -1953,6 +1989,9 @@ export function ChatMessages({
     }
 
     if (block.type === 'artifact') {
+      if (!isStreaming && messageId && block.mediaType.startsWith('video/') && block.uri && chatVideoFile(block.uri)) {
+        return <AnswerVideo key={block.id} messageId={messageId} source={block.uri} label={block.name} />;
+      }
       const isFileChanges = block.mediaType === 'application/vnd.clab.file-changes+json';
       const changedFiles = isFileChanges && Array.isArray(block.data)
         ? block.data.filter((item): item is { path: string; kind: string } =>
@@ -2007,12 +2046,16 @@ export function ChatMessages({
             </a>
           )}
           {imageData && (
-            <img
-              className="mt-2 max-h-80 max-w-full rounded-md object-contain"
-              src={`data:${block.mediaType};base64,${imageData}`}
-              alt={block.description || block.name}
-              loading="lazy"
-            />
+            <ChatImageGallery standalone images={[{
+              src: `data:${block.mediaType};base64,${imageData}`,
+              alt: block.description || block.name,
+            }]} />
+          )}
+          {!imageData && block.mediaType.startsWith('image/') && block.uri &&
+           (safeArtifactHref && (/^https?:/i.test(safeArtifactHref) || /^\/api\/images\/[\w.-]+$/.test(safeArtifactHref)) ||
+            !isStreaming && messageId && chatImageFile(block.uri)) && (
+            <AnswerFigure figure={{ kind: 'figure', source: block.uri, alt: block.description || block.name }}
+              messageId={isStreaming ? undefined : messageId} />
           )}
           {isFileChanges && (
             <ul className="mt-2 space-y-1 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
@@ -2100,72 +2143,55 @@ export function ChatMessages({
    * 分隔线；旁白与答案同字号同档，过程块各自管自己的折叠。
    */
   const renderAssistantContent = (message: Message, defaultOpen = false) => {
+    const imageMode = !!message.imageGeneration || !!message.images?.some(image => image.provider);
     /** A174：证据块摘要里的时间（消息时间，取到分钟；没有就不显示） */
     const messageClock = (() => {
       const ts = message.timestamp;
       if (!(ts instanceof Date) || Number.isNaN(ts.getTime())) return undefined;
       return `${String(ts.getHours()).padStart(2, '0')}:${String(ts.getMinutes()).padStart(2, '0')}`;
     })();
-    // 失败原因。后端会把真实错误（未登录 / 网络不可达 / 退出码）带上来，
     const allBlocks = toBlocks(message);
-    /**
-     * A206：失败原因落库后以 error 块的形式回来。
-     *
-     * 实时那条同时挂在 `message.error` 上，所以这里必须**二选一**展示 ——
-     * 否则同一次失败会出现两个红块。块本身也不再进过程区/答案区，
-     * 它唯一的职责是让刷新后这条消息仍然有内容可看。
-     */
-    const persistedError = allBlocks.reduce<string>(
-      (acc, b) => (b.type === 'error' ? b.message : acc),
-      ''
-    );
-    /**
-     * 失败分类：实时路径挂在 message.errorKind（useChat / useGroupChat 从
-     * SSE error 事件取），刷新后随 error 块落库回来。两处取其一 ——
-     * 刷新前看消息字段，刷新后看块字段，按钮在两条路径下都不消失。
-     */
-    const persistedErrorKind = allBlocks.reduce<string | undefined>(
-      (acc, b) => (b.type === 'error' ? (b.errorKind ?? acc) : acc),
-      undefined
-    );
-    const errorMessage = message.error || persistedError;
-    const errorKind = message.errorKind ?? persistedErrorKind;
-    // 这里原样展示，不用「发生错误请重试」这种无信息量的文案盖掉它。
-    const errorBlock = errorMessage ? (
-      <div
-        className="mt-2 whitespace-pre-wrap break-words rounded-xl px-3.5 py-2.5 text-secondary leading-relaxed"
-        style={{
-          backgroundColor: 'var(--td-error-color-1)',
-          color: 'var(--td-error-color-6)',
-        }}
-      >
-        <div className="mb-1 font-medium">{t('chat.error.callFailed')}</div>
-        {errorMessage}
-        {/* auth 类错误给恢复动作行（WorkBuddy 401 这一类）：
-            按钮在 AuthErrorActions 内部按 authUrl / agentId 是否真的可得
-            决定渲不渲染 —— 拿不到就不画，不许出现点了没反应的控件。 */}
-        {errorKind === 'auth' && (
-          <AuthErrorActions agentId={message.agentId} authUrl={resolveAgent(message.agentId)?.status?.authUrl} />
-        )}
-      </div>
+    const failure = chatFailureOf(message, allBlocks);
+    const blocks = failure ? withoutFailureEcho(allBlocks, failure) : allBlocks;
+    const failedAgent = failure ? resolveAgent(message.agentId) : undefined;
+    const upstreamFailure = message.providerReceipt?.failure;
+    const auth = failure?.kind === 'auth' && (!upstreamFailure || upstreamFailure.kind === 'unknown') && !message.providerReceipt?.notCalled;
+    const usesKey = failedAgent?.kind === 'http' || failedAgent?.apiKeyOnly;
+    const networkHint = (failedAgent?.id ?? message.agentId) === 'antigravity'
+      ? 'agentDetail.environmentNetwork' : 'chat.error.networkHint';
+    const FailureIcon = auth ? LogIn : CircleAlert;
+    const errorBlock = failure ? (
+      <section className="tc-chat-failure" data-chat-failure={failure.kind}>
+        <span className="tc-chat-failure-icon"><FailureIcon size={17} aria-hidden="true" /></span>
+        <div className="tc-chat-failure-content">
+          <div className="tc-chat-failure-copy" role="status">
+            <strong>{auth ? t(usesKey ? 'chat.error.credentialTitle' : 'chat.error.loginTitle', { name: failedAgent?.name ?? 'Agent' })
+              : t('chat.error.replyUnavailable')}</strong>
+            {(!upstreamFailure || upstreamFailure.kind === 'unknown') && <p>{message.providerReceipt?.notCalled ? failure.reason
+              : auth ? t(usesKey ? 'chat.error.credentialHint' : 'chat.error.loginHint')
+              : t(failure.kind === 'quota' ? 'chat.error.quotaHint' : failure.kind === 'network' ? networkHint : 'chat.error.retryHint')}</p>}
+          </div>
+          {auth && <AuthErrorActions agentId={message.agentId ?? failedAgent?.id} agent={failedAgent}
+            onOpenCredential={onOpenCredential} onAuthRecovered={onAuthRecovered} />}
+          <details className="tc-chat-failure-details">
+            <summary><ChevronRight size={13} aria-hidden="true" />{t('chat.error.details')}</summary>
+            <pre>{failure.message}</pre>
+          </details>
+        </div>
+      </section>
     ) : null;
 
-    // 失败块已提到 errorBlock，渲染用的块序列里去掉它
-    const blocks = persistedError ? allBlocks.filter(b => b.type !== 'error') : allBlocks;
+    if (failure && !hasContentOutsideFailure(blocks)) return errorBlock;
 
     /**
-     * 2026-11-22 改版：单聊过程回合**整轮**交给 ProcessFlow（参考页：一轮 = 一条流）。
+     * 有工具或思考的回复用 ProcessFlow 按消息顺序呈现。
      * 旧的「答案锚点 + 尾部工具另起轨迹段」拆段路径就此退役——中途旁白留在流内，
      * 不再把每段旁白误判成答案、不再产生各自计时的碎片轨迹（那正是截图里
      * 「已工作 20 秒 / 已工作 4 秒 / 工作中 38 秒」三个时钟并存的根源）。
      * 含 image / artifact / note 的消息（生图 / 群聊叙述 / 证据块）不走流程，
      * 保留旧的逐段路径不动。
      */
-    const procFlowTurn =
-      !imageMode &&
-      blocks.some(b => b.type === 'tool' || b.type === 'thinking') &&
-      blocks.every(b => b.type === 'raw' || b.type === 'tool' || b.type === 'thinking' || b.type === 'text');
-    if (procFlowTurn) {
+    if (!imageMode && hasInlineProcess(blocks)) {
       return (
         <>
           <ProcessFlow
@@ -2174,8 +2200,9 @@ export function ChatMessages({
             durationMs={message.durationMs}
             cwd={sessionCwd}
             at={messageClock}
+            sessionId={currentSessionId}
+            messageId={message.id}
           />
-          {message.kbRefs ? renderKbRefs(message.kbRefs) : null}
           {errorBlock}
         </>
       );
@@ -2252,7 +2279,7 @@ export function ChatMessages({
      */
     const processEnd = hasAnswer ? answerStartIdx : blocks.length;
     const processBlocks = blocks.slice(0, processEnd);
-    const groupProcess = canGroupProcess(processBlocks);
+    const groupProcess = canGroupProcess(processBlocks) && !processBlocks.some(block => block.type === 'text' && block.text.trim());
     // 正文出现即收；本轮结束（!isStreaming）也收 —— 没产出正文的轮不能摊着
     const collapseProcess = shouldFoldProcess({
       hasAnswer,
@@ -2329,7 +2356,8 @@ export function ChatMessages({
             defaultOpen,
             hasAnswer,
             messageClock,
-            i === lastTextIdx
+            i === lastTextIdx,
+            message.id,
           )
         );
         i++;
@@ -2347,52 +2375,11 @@ export function ChatMessages({
           retire={!message.isStreaming && !hasAnswer && !message.error && !imageMode}
         />
         {answerNodes}
-        {message.kbRefs ? renderKbRefs(message.kbRefs) : null}
         {errorBlock}
       </>
     );
   };
 
-  /**
-   * A175：首轮知识库注入提示。
-   *
-   * 刻意做成一行可展开的弱化文字，而不是新卡片：
-   *   - 有引用 →「引用了 N 条历史会话」，点开看 citationId / 来源会话 / 片段；
-   *   - 零命中 →「本次未检索到相关历史会话」；
-   *   - 没注入（kbRefs === undefined）→ 整行不渲染。
-   */
-  const renderKbRefs = (refs: KbCitationRef[]) => (
-    <details
-      className="mt-3 rounded-lg px-3 py-2 text-caption"
-      data-kb-refs
-      data-kb-count={refs.length}
-      style={{
-        backgroundColor: 'var(--td-bg-color-container-hover)',
-        color: 'var(--td-text-color-secondary)',
-      }}
-    >
-      <summary className="cursor-pointer select-none">
-        {refs.length > 0 ? t('chat.kb.refs', { n: refs.length }) : t('chat.kb.none')}
-      </summary>
-      {refs.length > 0 ? (
-        <div className="mt-1.5 flex flex-col gap-1.5">
-          {refs.map(ref => (
-            <div key={ref.citationId} className="rounded-md px-2 py-1.5" data-kb-citation={ref.citationId}>
-              <div className="flex flex-wrap items-baseline gap-x-2">
-                <span className="font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-                  {ref.sessionTitle || t('chat.kb.untitled')}
-                </span>
-                <span>{ref.sourceType === 'group' ? t('chat.kb.group') : t('chat.kb.single')}</span>
-                <span>{String(ref.timeEnd ?? '').slice(0, 16).replace('T', ' ')}</span>
-                <span className="font-mono opacity-70">{ref.citationId.slice(0, 8)}</span>
-              </div>
-              {ref.snippet ? <div className="mt-0.5 leading-relaxed">{ref.snippet}</div> : null}
-            </div>
-          ))}
-        </div>
-      ) : null}
-    </details>
-  );
   /**
    * A3：把正文渲染函数变成**引用稳定**的回调。
    *
@@ -2405,37 +2392,114 @@ export function ChatMessages({
   const renderContentRef = useRef<(message: Message, isLastAssistant: boolean) => React.ReactNode>(
     () => null
   );
-  renderContentRef.current = (message, isLastAssistant) =>
-    renderAssistantContent(message, isLastAssistant);
+  renderContentRef.current = (message, isLastAssistant) => {
+    const content = renderAssistantContent(message, isLastAssistant);
+    return message.kbRefs ? (
+      <KbAnswerCitations message={message} sessionId={currentSessionId}>{content}</KbAnswerCitations>
+    ) : content;
+  };
   const renderContent = useCallback(
     (message: Message, isLastAssistant: boolean) =>
       renderContentRef.current(message, isLastAssistant),
     []
   );
 
-  /**
-   * 后台任务的第二个来源：本轮**已经结束**，但工具调用还停在 running 的那些。
-   * 只数已结束的消息 —— 正在流式的那一轮里，running 是正常状态，不是「遗留」。
-   */
-  const lingeringCount = messages.reduce((n, m) => {
-    if (m.role !== 'assistant' || m.isStreaming) return n;
-    return n + lingeringToolBlocks(toBlocks(m), true).length;
-  }, 0);
-
   // 最新一条助手消息的 id —— 只有它的思考块默认展开。
   // 反向找第一条，而不是比索引：中途插入的编排叙述行（note）不该让「最后一条」
   // 错位，且最后一条可能是用户消息，此时没有消息需要默认展开。
   const lastAssistantId = [...messages].reverse().find(m => m.role === 'assistant')?.id;
+  const roundUsage = useGroupTurnUsage(groupMode ? currentSessionId : undefined, messages.length, reviewPending);
+  const { usageAfter, coveredMessages } = useMemo(() => {
+    const positions = new Map(messages.map((message, index) => [message.id, index]));
+    const usageAfter = new Map<string, typeof roundUsage>();
+    const coveredMessages = new Set<string>();
+    for (const round of roundUsage) {
+      let anchor = round.promptId;
+      let last = positions.get(anchor ?? '') ?? -1;
+      for (const id of round.messageIds) {
+        coveredMessages.add(id);
+        const position = positions.get(id);
+        if (position !== undefined && position > last) {
+          anchor = id;
+          last = position;
+        }
+      }
+      if (anchor && last >= 0) {
+        const list = usageAfter.get(anchor) ?? [];
+        list.push(round);
+        usageAfter.set(anchor, list);
+      }
+    }
+    return { usageAfter, coveredMessages };
+  }, [messages, roundUsage]);
 
-  return (
+  const { rows, lastQuestionIndex } = useMemo(() => {
+    const grouped: (Message | Message[])[] = [];
+    let lastQuestionIndex = -1;
+    for (const message of messages) {
+      const process = researchMode && message.role === 'assistant' && (
+        message.groupPhase === 'note' || /^research-(?:plan|search|review)$/.test(message.groupPhase ?? '') ||
+        /^## (?:研究计划|检索记录|证据审阅)(?:\s|$)/.test(message.content) ||
+        message.error || message.blocks?.some(block => block.type === 'error')
+      );
+      if (!process) {
+        if (message.role === 'user') lastQuestionIndex = grouped.length;
+        grouped.push(message);
+      } else {
+        const previous = grouped.at(-1);
+        if (Array.isArray(previous) && !usageAfter.has(previous[previous.length - 1].id)) previous.push(message);
+        else grouped.push([message]);
+      }
+    }
+    return { rows: grouped, lastQuestionIndex };
+  }, [messages, researchMode, usageAfter]);
+
+  const renderRow = (message: Message) => (
+    <MessageRow
+      key={message.id}
+      message={message}
+      researchReport={message.id === researchReportId && message.role === 'assistant'}
+      isLastAssistant={message.id === lastAssistantId}
+      userProfile={userProfile}
+      verifications={verifications}
+      hasReviewSnapshot={reviewIds.has(message.id)}
+      refreshVerifications={refreshVerifications}
+      currentSessionId={currentSessionId}
+      assistantName={currentSessionId === ASSISTANT_SESSION_ID ? sessionTitle || ASSISTANT_SESSION_TITLE : undefined}
+      sessionCwd={sessionCwd}
+      reviewPending={reviewPending}
+      onReviewAsk={onReviewAsk}
+      resolveAgent={resolveAgent}
+      toBlocks={toBlocks}
+      messageToMarkdown={messageToMarkdown}
+      formatModelName={formatModelName}
+      groupUsageCovered={coveredMessages.has(message.id)}
+      renderContent={renderContent}
+      onShowAgentDetail={onShowAgentDetail}
+      onEditMessage={onEditMessage}
+      onRegenerate={onRegenerate}
+      onBranch={onBranch}
+      onForward={onForward}
+    />
+  );
+  const recentSteps = renderResearchActivity
+    ? rows.slice(lastQuestionIndex + 1).filter(Array.isArray).flat() : [];
+  const renderResearchProcess = (steps: Message[], inline = false) => {
+    const title = steps.some(message => message.error || message.blocks?.some(block => block.type === 'error'))
+      ? t('chat.research.processIncomplete') : t('chat.research.process');
+    const content = <div className="mt-1 flex min-w-0 flex-col gap-4">{steps.map(renderRow)}</div>;
+    return inline ? <div data-research-process role="group" aria-label={title}>{content}</div> : (
+      <details className="min-w-0" data-research-process>
+        <summary className="tc-research-summary"><ChevronRight size={14} aria-hidden="true" />{title}</summary>
+        <div className="pl-5">{content}</div>
+      </details>
+    );
+  };
+
+  return <ReviewChatMessages.Provider value={messages}>
     <div
       ref={rootRef}
-      /* A4：800 → 720。800px 在 14px 正文上约 55 个汉字一行，眼睛回扫时
-         要回头找下一行的起点；720 落在 45 字上下，长回答的「行首定位」
-         明显更稳。同时在窄窗里侧栏/工作区一挤就落到浮层抽屉（C2），
-         720 也是那一档下不用折行的宽度。
-         改宽必须同步更新 verify:a174 / a34 的断言语义。 */
-      className="flex min-w-0 max-w-[720px] mx-auto flex-col gap-6"
+      className="tc-chat-column flex min-w-0 flex-col gap-6"
       /* 消息行容器的稳定锚点。此前 `verify:groupchat` 是按
          `max-w-3xl` 这个**宽度类名**找它的，宽度一改成固定值
          整段断言就静默空转（rows=[]，于是「作者名标签」全红而看不出原因）。
@@ -2443,28 +2507,17 @@ export function ChatMessages({
       data-msg-list
       onCopy={handleCopy}
     >
-      {messages.map(message => (
-        <MessageRow
-          key={message.id}
-          message={message}
-          isLastAssistant={message.id === lastAssistantId}
-          userProfile={userProfile}
-          verifications={verifications}
-          refreshVerifications={refreshVerifications}
-          imageMode={imageMode}
-          currentSessionId={currentSessionId}
-          sessionCwd={sessionCwd}
-          resolveAgent={resolveAgent}
-          toBlocks={toBlocks}
-          messageToMarkdown={messageToMarkdown}
-          formatModelName={formatModelName}
-          renderContent={renderContent}
-          onShowAgentDetail={onShowAgentDetail}
-          onEditMessage={onEditMessage}
-          onRegenerate={onRegenerate}
-          onBranch={onBranch}
-        />
+      {rows.map((row, index) => (
+        <Fragment key={Array.isArray(row) ? row[0].id : row.id}>
+          {Array.isArray(row)
+            ? (!renderResearchActivity || index <= lastQuestionIndex) && renderResearchProcess(row)
+            : renderRow(row)}
+          {usageAfter.get(Array.isArray(row) ? row[row.length - 1].id : row.id)?.map(round => (
+            <GroupTurnUsage key={round.id} round={round} getAgent={getAgent} />
+          ))}
+        </Fragment>
       ))}
+      {renderResearchActivity?.(recentSteps.length ? renderResearchProcess(recentSteps, true) : undefined)}
       
       {/* 审批卡回到消息流（2026-11-18 内嵌化，ui-review P-1）：原右下角浮层
           盖住输入框、抢走视线，现在卡在消息列末尾、输入框上方，整列同宽。
@@ -2474,16 +2527,8 @@ export function ChatMessages({
       <PermissionDock currentSessionId={currentSessionId ?? null} sessionLabel={sessionTitle} />
 
       <div ref={messagesEndRef} />
-      {/* 后台任务胶囊（A36）：整条列表只挂一颗 —— 每条消息都挂的话，
-          同一个数字会在屏幕上重复十遍。放在消息末尾、输入框上方，
-          视线正好落在「刚看完的内容」和「准备输入的地方」之间。 */}
-      <BackgroundTasksPill
-        tasks={backgroundTasks}
-        lingering={lingeringCount}
-        onOpen={onOpenSession}
-      />
       {/* 选区工具条：复制 / 引用。portal 到 body，避免被滚动容器裁掉 */}
       <SelectionToolbar rootRef={rootRef} onQuote={onQuote} />
     </div>
-  );
+  </ReviewChatMessages.Provider>;
 }

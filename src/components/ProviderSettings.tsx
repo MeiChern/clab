@@ -1,5 +1,8 @@
+import { CompactButton } from './CompactButton';
+import { ModelAvatar } from './ModelAvatar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Checkbox, Input, MessagePlugin, Select, Tag } from 'tdesign-react';
+import { Button, Checkbox, Input, MessagePlugin, Tag } from 'tdesign-react';
+import { EnumSelect } from './EnumSelect';
 import { Check, Plus, RefreshCw, X, Zap } from 'lucide-react';
 import {
   chatUrlOf,
@@ -361,6 +364,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
               }}
               data-provider-row={item.id}
             >
+              <ModelAvatar id={item.id} name={item.name} size={26} />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span
@@ -383,19 +387,17 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                   {item.baseUrl}
                 </div>
               </div>
-              <Button
-                size="small"
+              <CompactButton
                 variant="text"
                 disabled={busy !== null}
                 onClick={() => openEdit(item)}
                 data-provider-edit={item.id}
               >
                 {t('settings.provider.edit')}
-              </Button>
+              </CompactButton>
               {confirmingDelete === item.id ? (
                 <>
-                  <Button
-                    size="small"
+                  <CompactButton
                     theme="danger"
                     variant="text"
                     loading={busy === item.id}
@@ -403,18 +405,16 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                     data-provider-delete-confirm={item.id}
                   >
                     {t('settings.provider.confirmDelete')}
-                  </Button>
-                  <Button
-                    size="small"
+                  </CompactButton>
+                  <CompactButton
                     variant="text"
                     onClick={() => setConfirmingDelete(null)}
                   >
                     {t('settings.common.cancel')}
-                  </Button>
+                  </CompactButton>
                 </>
               ) : (
-                <Button
-                  size="small"
+                <CompactButton
                   theme="danger"
                   variant="text"
                   disabled={busy !== null}
@@ -422,7 +422,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                   data-provider-delete={item.id}
                 >
                   {t('settings.provider.delete')}
-                </Button>
+                </CompactButton>
               )}
             </div>
           ))}
@@ -457,17 +457,16 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
             <span className="text-sm font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
               {draft.id ? t('settings.provider.editTitle') : t('settings.provider.addTitle')}
             </span>
-            <Button size="small" variant="text" onClick={closeEditor}>
+            <CompactButton variant="text" onClick={closeEditor}>
               {t('settings.provider.collapse')}
-            </Button>
+            </CompactButton>
           </div>
 
           {!draft.id && (
             <div className="flex flex-wrap gap-1.5">
               {PRESETS.map(p => (
-                <Button
+                <CompactButton
                   key={p.key}
-                  size="small"
                   variant="outline"
                   onClick={() => {
                     // 换预设时名称跟着换，但**只在它还是空或上一个预设名时** ——
@@ -485,8 +484,9 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                   }}
                   data-provider-preset={p.key}
                 >
+                  <ModelAvatar id={p.key} name={presetLabel(p)} size={15} />
                   {presetLabel(p)}
-                </Button>
+                </CompactButton>
               ))}
             </div>
           )}
@@ -517,18 +517,9 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
               >
                 {t('settings.provider.dialectLabel')}
               </label>
-              {/* TDesign 的 Select 不透传 data-*，标记挂外层容器 */}
               <div data-provider-field="dialect">
-                <Select
-                  value={draft.dialect}
-                  onChange={v => patch({ dialect: v as ProviderDialect })}
-                >
-                  {DIALECT_OPTIONS.map(o => (
-                    <Select.Option key={o.value} value={o.value}>
-                      {o.label}
-                    </Select.Option>
-                  ))}
-                </Select>
+                <EnumSelect label={t('settings.provider.dialectLabel')} size="field" value={draft.dialect}
+                  onChange={dialect => patch({ dialect })} options={DIALECT_OPTIONS} />
               </div>
             </div>
           </div>
@@ -585,8 +576,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                 {draft.models.length > 0 ? t('settings.provider.modelsSelected', { n: draft.models.length }) : ''}
               </label>
               <div className="flex items-center gap-1">
-                <Button
-                  size="small"
+                <CompactButton
                   variant="text"
                   loading={busy === 'fetch'}
                   disabled={!draft.baseUrl.trim() || busy === 'test' || busy === 'save'}
@@ -595,23 +585,21 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                 >
                   <RefreshCw size={12} className="mr-1" />
                   {t('settings.provider.fetchModels')}
-                </Button>
+                </CompactButton>
                 {availableModels.length > 0 && (
                   <>
-                    <Button
-                      size="small"
+                    <CompactButton
                       variant="text"
                       onClick={() => setDraft({ ...draft, models: availableModels })}
                     >
                       {t('settings.provider.selectAll')}
-                    </Button>
-                    <Button
-                      size="small"
+                    </CompactButton>
+                    <CompactButton
                       variant="text"
                       onClick={() => setDraft({ ...draft, models: [] })}
                     >
                       {t('settings.provider.clearModels')}
-                    </Button>
+                    </CompactButton>
                   </>
                 )}
               </div>
@@ -629,7 +617,8 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                     onChange={(checked: boolean) => toggleModel(m, checked)}
                     data-provider-model={m}
                   >
-                    <span className="text-xs" style={{ color: 'var(--td-text-color-primary)' }}>
+                    <span className="inline-flex items-center gap-1.5 text-xs" style={{ color: 'var(--td-text-color-primary)' }}>
+                      <ModelAvatar id={m} provider={draft.name} size={16} />
                       {m}
                     </span>
                   </Checkbox>
@@ -663,14 +652,13 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
 
             <div className="mt-1.5 flex items-center gap-1.5">
               <Input
-                size="small"
                 value={draft.manualModel}
                 onChange={v => patch({ manualModel: v as string })}
                 onEnter={addManualModel}
                 placeholder={t('settings.provider.manualModelPlaceholder')}
                 data-provider-field="model"
               />
-              <Button size="small" variant="outline" onClick={addManualModel}>
+              <Button variant="outline" onClick={addManualModel}>
                 {t('settings.provider.addModel')}
               </Button>
             </div>

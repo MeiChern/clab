@@ -137,6 +137,10 @@ try {
     ok(ii >= 0 && bidi[ii + 1] === 'stream-json', '双向模式发 --input-format stream-json');
     ok(!bidi.includes('--allowedTools'), '双向模式不再预授权 --allowedTools（否则绕过权限门禁）');
     ok(bidi.includes('--output-format') && bidi.includes('--verbose'), '输出侧参数保持');
+    ok(!bidi.includes('P') && bidi[bidi.indexOf('--permission-prompt-tool') + 1] === 'stdio',
+      'Clab 通过 stdin 发送一次用户消息并接管权限审批');
+    ok(bidi[bidi.indexOf('--setting-sources') + 1] === '' && bidi.includes('--strict-mcp-config'),
+      '本机配置的预授权和项目 MCP 不会绕过 Clab 的审批');
   }
 
   // ── L1-3 argv：opencode 续接 ───────────────────────────────────────────

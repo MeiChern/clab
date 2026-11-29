@@ -1,23 +1,41 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  FolderKanban, FolderOpen, Pencil, Trash2, MessageSquarePlus, Brain,
+  FolderKanban, FolderMinus, FolderOpen, Pencil, Trash2, MessageSquarePlus, Lightbulb,
   Check, X, ChevronDown, ChevronLeft, Copy,
-  Circle, CircleDot, CheckCircle2, Plus, ListTodo, UserPlus,
+  Circle, CircleDot, CheckCircle2, Plus, ListTodo, UserMinus, UserPlus, Pin,
 } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
+import { useLocation } from 'react-router-dom';
 import type { Project, ProjectTask, ProjectTaskStatus, Session, RegisteredAgent } from '../types';
+import { AgentAvatar } from './AgentAvatar';
 import { ConfirmDialog } from './ConfirmDialog';
+import { GroupAvatar, groupAvatarMembersOf } from './UserAvatar';
 import { revealInFolder, hasNativeDialogs } from '../workspace';
 import { copyText } from '../clipboard';
 import { api } from '../api';
+import { useSessionFlags } from '../sessionFlags';
+import { conversationAgent, conversationAgentLabel } from '../../shared/conversation-agent';
+import type { ConversationMenuTrigger, LocalConversation, LocalConversationPatch } from './ConversationActions';
+import { ConversationRowActions } from './ConversationRowActions';
+import { ProjectTaskExecution } from './ProjectTaskExecution';
 
 interface ProjectDetailProps {
   project: Project;
   /** 归属该项目的会话（已由调用方按 projectId 过滤） */
   sessions: Session[];
   agents: RegisteredAgent[];
+  getAgent: (id: string | undefined) => RegisteredAgent | undefined;
   /** 打开某个会话（切到聊天视图） */
   onOpenSession: (sessionId: string) => void;
+  onOpenTaskSession: (sessionId: string) => void;
+  onConversationMenu: ConversationMenuTrigger;
+  onPinConversation: (id: string, pinned: boolean) => Promise<unknown>;
+  onArchiveConversation: (id: string, archived: boolean) => Promise<unknown>;
+  onUpdateLocal: (key: string, patch: LocalConversationPatch) => Promise<unknown>;
+  runningIds: string[];
+  libraryRevision: number;
+  onOpenHistory: (project: Project, key?: string) => void;
+  onRegister: (path: string) => void;
   /** 用指定 Agent 在该项目下开新会话（cwd = project.path） */
   onNewSession: (project: Project, agentId: string) => void;
   onRename: (project: Project, name: string) => void;
@@ -29,6 +47,8 @@ interface ProjectDetailProps {
   onBack?: () => void;
   compact?: boolean;
 }
+
+const PROJECT_HISTORY_LIMIT = 30;
 
 /** IM 风格时间：今天显示时分，更早显示月/日。 */
 function shortTime(d: Date): string {
@@ -62,13 +82,24 @@ export function ProjectDetail({
   project,
   sessions,
   agents,
+  getAgent,
   onOpenSession,
+  onOpenTaskSession,
+  onConversationMenu,
+  onPinConversation,
+  onArchiveConversation,
+  onUpdateLocal,
+  runningIds,
+  libraryRevision,
+  onOpenHistory,
+  onRegister,
   onNewSession,
   onRename,
   onDelete,
   onBack,
   compact = false,
 }: ProjectDetailProps) {
+  const sessionFlags = useSessionFlags();
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(project.name);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -94,9 +125,34 @@ export function ProjectDetail({
    * 一次请求几百字节，缓存带来的失效判断比请求本身更贵。
    */
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
+  const taskFromLink = new URLSearchParams(useLocation().search).get('task');
+  const linkedTaskReady = tasks.some(task => task.id === taskFromLink);
+  useEffect(() => {
+    if (!taskFromLink || !linkedTaskReady) return;
+    const target = document.getElementById(`project-task-${taskFromLink}`);
+    target?.scrollIntoView({ block: 'center' });
+    target?.focus({ preventScroll: true });
+  }, [taskFromLink, linkedTaskReady, project.id]);
   const [tasksLoading, setTasksLoading] = useState(false);
   const [tasksError, setTasksError] = useState<string | null>(null);
   const [draftTask, setDraftTask] = useState('');
+  const [history, setHistory] = useState<{ rows: LocalConversation[]; error?: string } | null>(null);
+  const [historyRetry, setHistoryRetry] = useState(0);
+
+  useEffect(() => {
+    if (!project.archiveCount) return;
+    const controller = new AbortController();
+    setHistory(null);
+    const params = new URLSearchParams({ project: project.path, archive: '1', limit: String(PROJECT_HISTORY_LIMIT) });
+    void api.get(`/api/library/conversations?${params}`, { signal: controller.signal }).then(async response => {
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || '读取项目会话失败');
+      if (!controller.signal.aborted) setHistory({ rows: data.conversations ?? [] });
+    }).catch(error => {
+      if (!controller.signal.aborted) setHistory({ rows: [], error: error instanceof Error ? error.message : '读取项目会话失败' });
+    });
+    return () => controller.abort();
+  }, [project.path, project.archiveCount, historyRetry, libraryRevision]);
 
   /**
    * 复制项目路径（A139）。
@@ -141,10 +197,12 @@ export function ProjectDetail({
    */
   const tasksReqId = useRef(0);
 
-  const fetchTasks = useCallback(async () => {
+  const fetchTasks = useCallback(async (quiet = false) => {
     const reqId = ++tasksReqId.current;
-    setTasksLoading(true);
-    setTasksError(null);
+    if (!quiet) {
+      setTasksLoading(true);
+      setTasksError(null);
+    }
     try {
       const r = await api.get(`/api/projects/${project.id}/tasks`);
       const j = await r.json();
@@ -157,13 +215,15 @@ export function ProjectDetail({
           projectId: t.project_id,
           title: t.title,
           status: t.status,
+          assigneeAgentId: t.assignee_agent_id,
+          runs: t.runs ?? [],
           createdAt: t.created_at,
           updatedAt: t.updated_at,
         }))
       );
     } catch (e: any) {
       if (reqId !== tasksReqId.current) return;
-      setTasksError(e?.message || '读取任务失败');
+      if (!quiet) setTasksError(e?.message || '读取任务失败');
     } finally {
       // loading 同理：只有最新那次说了算，否则旧请求先结束会把转圈提前关掉，
       // 而屏幕上还是空列表 —— 看起来像「加载完了但没有任务」。
@@ -172,8 +232,15 @@ export function ProjectDetail({
   }, [project.id]);
 
   useEffect(() => {
-    void fetchTasks();
-  }, [fetchTasks]);
+    if (project.managed) void fetchTasks();
+  }, [fetchTasks, project.managed]);
+
+  const tasksRunning = tasks.some(task => task.runs[0]?.status === 'running');
+  useEffect(() => {
+    if (!project.managed || !tasksRunning) return;
+    const timer = window.setInterval(() => { void fetchTasks(true); }, 1200);
+    return () => window.clearInterval(timer);
+  }, [fetchTasks, project.managed, tasksRunning]);
 
   /** 写操作统一走这里：失败只把错误显示在面板里，不清空已有列表 */
   const mutateTask = useCallback(
@@ -198,6 +265,7 @@ export function ProjectDetail({
         return true;
       } catch (e: any) {
         setTasksError(e?.message || fallback);
+        if (path.includes('/run')) MessagePlugin.error(e?.message || fallback);
         return false;
       }
     },
@@ -306,6 +374,44 @@ export function ProjectDetail({
   const mem = project.memory;
   const memPct = mem && mem.coreBudget > 0 ? Math.min(100, Math.round((mem.coreTokens / mem.coreBudget) * 100)) : 0;
   const doneCount = tasks.filter(t => t.status === 'done').length;
+  const sessionCount = sessions.length + project.archiveCount;
+  const sessionRows = [
+    ...sessions.map(session => {
+      const agentId = conversationAgent(session.agentId);
+      const agent = getAgent(session.agentId) ?? getAgent(agentId);
+      const group = session.kind === 'group' ? session : null;
+      return {
+        key: session.id,
+        archive: false,
+        pinned: !!session.pinned,
+        local: undefined,
+        title: session.title || '新对话',
+        agentId,
+        agent,
+        agentName: group ? '群聊' : agent?.name ?? conversationAgentLabel(agentId),
+        group,
+        detail: session.model,
+        timestamp: session.createdAt.getTime(),
+      };
+    }),
+    ...(project.archiveCount ? history?.rows ?? [] : []).map(row => {
+      const agentId = conversationAgent(row.agent, row.source);
+      const agent = getAgent(row.agent ?? undefined) ?? getAgent(agentId);
+      return {
+        key: row.conv_key,
+        archive: true,
+        pinned: !!row.pinned && !row.archived,
+        local: row,
+        title: row.title || '无标题会话',
+        agentId,
+        agent,
+        agentName: agent?.name ?? conversationAgentLabel(agentId),
+        group: null,
+        detail: '本机历史',
+        timestamp: row.updated_at ?? row.created_at ?? 0,
+      };
+    }),
+  ].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.timestamp - a.timestamp);
 
   return (
     <div
@@ -404,6 +510,7 @@ export function ProjectDetail({
 
         {/* 操作区。新建会话是唯一的主操作，其余是图标按钮。 */}
         <div className="flex shrink-0 items-center gap-1.5">
+          {project.managed ? (
           <div className="relative" ref={pickerRef}>
             <button
               type="button"
@@ -447,12 +554,7 @@ export function ProjectDetail({
                       className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
                       data-project-pick-agent={a.id}
                     >
-                      <span
-                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-caption font-medium"
-                        style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-secondary)' }}
-                      >
-                        {a.name.slice(0, 1)}
-                      </span>
+                      <AgentAvatar id={a.id} name={a.name} icon={a.icon} src={a.logoUrl} color={a.color} tileSize={24} />
                       <span className="min-w-0 flex-1 truncate text-body" style={{ color: 'var(--td-text-color-primary)' }}>
                         {a.name}
                       </span>
@@ -467,6 +569,14 @@ export function ProjectDetail({
               </div>
             )}
           </div>
+          ) : (
+            <button type="button" onClick={() => onRegister(project.path)}
+              className="flex h-8 items-center gap-1.5 rounded-lg border border-[var(--tc-edge-strong)] px-2.5 text-caption hover:bg-[var(--tc-hover-chrome)]"
+              title="添加为工作项目后可新建会话和管理任务">
+              <Plus size={15} aria-hidden="true" />
+              添加为工作项目
+            </button>
+          )}
 
           {/* 复制路径（A139）：路径本身是截断的 11px 小字，靠悬停 title 看全，
               却没法直接拿走用。与「在资源管理器打开」同一档（工具级图标按钮）。 */}
@@ -498,6 +608,8 @@ export function ProjectDetail({
               <FolderOpen size={15} />
             </button>
           )}
+          {project.managed && (
+            <>
           <button
             type="button"
             onClick={() => { setDraftName(project.name); setRenaming(true); }}
@@ -518,15 +630,17 @@ export function ProjectDetail({
             style={{ color: 'var(--td-text-color-secondary)' }}
             data-project-delete
           >
-            <Trash2 size={15} />
+            <FolderMinus size={15} />
           </button>
+            </>
+          )}
         </div>
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
         {/* 概览：三块数据 + 项目记忆占用条 */}
-        <div className="mb-4 grid grid-cols-3 gap-2.5" data-project-overview>
-          <Stat label="会话" value={String(sessions.length)} />
+        {project.managed && <div className="mb-4 grid grid-cols-3 gap-2.5" data-project-overview>
+          <Stat label="会话" value={String(sessionCount)} />
           {/* 预算只在「真的有记忆」时显示 —— 一个从没写过记忆的项目挂一句
               「预算 800」会让人以为已经有 800 字的额度被占着。 */}
           <Stat
@@ -535,7 +649,7 @@ export function ProjectDetail({
             hint={mem?.exists ? `预算 ${mem.coreBudget}` : undefined}
           />
           <Stat label="技能" value={mem ? String(mem.skillCount) : '—'} hint={mem && mem.skillCount > 0 ? '本项目' : undefined} />
-        </div>
+        </div>}
 
         {/* 记忆占用条。有记忆才画 —— 空条子只会让人以为「坏了」。
             进度条本身不做成可点的：改记忆要进设置页的记忆分区，那里有
@@ -546,7 +660,7 @@ export function ProjectDetail({
             style={{ backgroundColor: 'var(--td-bg-color-component)' }}
             data-project-memory-bar
           >
-            <Brain size={15} style={{ color: 'var(--td-text-color-secondary)' }} />
+            <Lightbulb size={15} style={{ color: 'var(--td-text-color-secondary)' }} />
             <div className="min-w-0 flex-1">
               <div className="mb-1 flex items-baseline justify-between gap-2">
                 <span className="text-caption" style={{ color: 'var(--td-text-color-primary)' }}>
@@ -573,7 +687,7 @@ export function ProjectDetail({
             放在记忆条与会话列表之间：任务是「接下来要做什么」，比「翻旧会话」
             更需要被看见。列表栏里看不出任务状态，所以这块不做折叠 ——
             折叠等于默认藏起来，而它本来就是这一页的主内容之一。 */}
-        <div className="mb-5" data-project-tasks>
+        {project.managed && <div className="mb-5" data-project-tasks>
           <div className="mb-2 flex items-baseline justify-between gap-2">
             <h2 className="flex items-center gap-1.5 text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
               <ListTodo size={15} style={{ color: 'var(--td-text-color-secondary)' }} />
@@ -650,16 +764,20 @@ export function ProjectDetail({
                 return (
                   <li
                     key={t.id}
-                    className="group mb-1 flex items-center gap-2.5 rounded-xl px-3 py-2 transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                    id={`project-task-${t.id}`}
+                    tabIndex={taskFromLink === t.id ? -1 : undefined}
+                    className={`group mb-2 grid gap-2 rounded-xl px-3 py-2 ring-1 ${taskFromLink === t.id ? 'ring-[var(--td-brand-color)]' : 'ring-[var(--tc-edge)]'}`}
                     data-project-task-row={t.id}
                     data-task-status={t.status}
                   >
+                    <div className="flex min-w-0 items-center gap-2.5">
                     {/* 状态按钮：点一下推进一档。title 写清「点它会变成什么」，
                         否则用户看不出这是可点的（一个空心圆太像装饰）。 */}
                     <button
                       type="button"
                       onClick={() => cycleTask(t)}
-                      title={`${label} · 点击改为「${done ? '待办' : doing ? '已完成' : '进行中'}」`}
+                      disabled={t.runs.length > 0}
+                      title={t.runs.length ? label : `${label} · 点击改为「${done ? '待办' : doing ? '已完成' : '进行中'}」`}
                       aria-label={`任务状态：${label}`}
                       data-project-task-toggle
                       className="shrink-0"
@@ -674,7 +792,7 @@ export function ProjectDetail({
                       <Icon size={17} />
                     </button>
                     <span
-                      className="min-w-0 flex-1 truncate text-body"
+                      className="min-w-0 flex-1 break-words text-body"
                       style={{
                         color: done ? 'var(--td-text-color-secondary)' : 'var(--td-text-color-primary)',
                         textDecoration: done ? 'line-through' : 'none',
@@ -689,6 +807,7 @@ export function ProjectDetail({
                       <button
                         type="button"
                         onClick={() => setAssignFor(v => (v === t.id ? null : t.id))}
+                        disabled={t.runs[0]?.status === 'running'}
                         title={assigneeOf(t) ? `指派给 ${assigneeNameOf(t)}（点击改派）` : '指派给成员'}
                         aria-label={assigneeOf(t) ? `改派任务` : '指派任务'}
                         data-project-task-assign={t.id}
@@ -746,7 +865,7 @@ export function ProjectDetail({
                               className="mx-1 flex w-[calc(100%_-_8px)] items-center gap-2 rounded-lg px-2 py-1.5 text-left text-body transition-colors hover:bg-[var(--tc-hover-chrome)]"
                               style={{ color: 'var(--td-error-color)' }}
                             >
-                              <X size={13} />
+                              <UserMinus size={13} />
                               取消指派
                             </button>
                           )}
@@ -756,20 +875,23 @@ export function ProjectDetail({
                     <button
                       type="button"
                       onClick={() => removeTask(t)}
+                      disabled={t.runs[0]?.status === 'running'}
                       title="删除任务"
                       aria-label="删除任务"
                       data-project-task-delete
                       className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
                       style={{ color: 'var(--td-text-color-placeholder)' }}
                     >
-                      <X size={14} />
+                      <Trash2 size={14} />
                     </button>
+                    </div>
+                    <ProjectTaskExecution task={t} agents={agents} onOpenSession={onOpenTaskSession} onMutate={mutateTask} />
                   </li>
                 );
               })}
             </ul>
           )}
-        </div>
+        </div>}
 
         {/* 会话列表 */}
         <div className="mb-2 flex items-baseline justify-between">
@@ -777,11 +899,20 @@ export function ProjectDetail({
             会话
           </h2>
           <span className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            {sessions.length} 个
+            {sessionCount} 个
           </span>
         </div>
 
-        {sessions.length === 0 ? (
+        {project.archiveCount > 0 && history === null && (
+          <p role="status" className="mb-2 text-caption text-[var(--td-text-color-secondary)]">正在读取本机历史…</p>
+        )}
+        {history?.error && project.archiveCount > 0 && (
+          <div role="alert" className="mb-2 flex items-center gap-2 text-caption text-[var(--td-error-color)]">
+            {history.error}
+            <button type="button" onClick={() => setHistoryRetry(n => n + 1)} className="underline">重试</button>
+          </div>
+        )}
+        {sessionCount === 0 && (
           <div
             className="rounded-xl px-4 py-8 text-center"
             style={{ border: '1px dashed var(--tc-edge)' }}
@@ -794,47 +925,71 @@ export function ProjectDetail({
               点右上角「新建会话」，工作目录会自动设成 {project.path}
             </p>
           </div>
-        ) : (
+        )}
+        {sessionRows.length > 0 && (
           <div data-project-sessions>
-            {sessions.map(s => {
-              const agent = agents.find(a => a.id === s.agentId);
-              return (
+            {sessionRows.map(row => (
+              <div key={`${row.archive ? 'archive' : 'app'}:${row.key}`} className="tc-list-item tc-conversation-row mb-1 rounded-xl"
+                data-project-session-row={row.key} data-project-archive-row={row.archive ? row.key : undefined}
+                onContextMenu={event => onConversationMenu(row.key, event, row.local)}>
                 <button
-                  key={s.id}
                   type="button"
-                  onClick={() => onOpenSession(s.id)}
-                  className="mb-1 flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                  data-project-session-row={s.id}
+                  onClick={() => row.archive ? onOpenHistory(project, row.key) : onOpenSession(row.key)}
+                  aria-haspopup="menu"
+                  onKeyDown={event => {
+                    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) onConversationMenu(row.key, event, row.local);
+                  }}
+                  className="tc-task-row flex w-full items-center gap-3 rounded-[inherit] px-3 py-2 text-left"
                 >
-                  <span
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-caption font-medium"
-                    style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-secondary)' }}
-                  >
-                    {(agent?.name ?? s.title ?? '?').slice(0, 1)}
-                  </span>
+                  {row.group ? (
+                    <GroupAvatar
+                      avatar={sessionFlags[row.key]?.avatar}
+                      image={sessionFlags[row.key]?.avatarImage}
+                      members={groupAvatarMembersOf(row.group.agentIds, getAgent)}
+                    />
+                  ) : (
+                    <AgentAvatar
+                      id={row.agent?.id ?? row.agentId}
+                      name={row.agentName}
+                      icon={row.agent?.icon ?? row.agentId}
+                      src={row.agent?.logoUrl}
+                      color={row.agent?.color}
+                    />
+                  )}
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-                      {s.title || '新对话'}
+                    <span className="tc-conversation-row-heading flex items-center gap-2 text-body" style={{ color: 'var(--td-text-color-primary)' }}>
+                      <span className="truncate">{row.title}</span>
+                      {row.pinned && <Pin size={11} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />}
                     </span>
                     <span className="block truncate text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                      {s.kind === 'group' ? '群聊' : (agent?.name ?? '未知 Agent')}
-                      {s.model ? ` · ${s.model}` : ''}
+                      {row.agentName}
+                      {row.detail ? ` · ${row.detail}` : ''}
                     </span>
                   </span>
-                  <span className="shrink-0 text-caption tabular-nums" style={{ color: 'var(--td-text-color-secondary)' }}>
-                    {shortTime(s.createdAt)}
+                  <span className="tc-conversation-row-time shrink-0 text-caption tabular-nums" style={{ color: 'var(--td-text-color-secondary)' }}>
+                    {row.timestamp ? shortTime(new Date(row.timestamp)) : ''}
                   </span>
                 </button>
-              );
-            })}
+                <ConversationRowActions pinned={row.pinned} archived={!!row.local?.archived} running={!row.local && runningIds.includes(row.key)}
+                  onPin={pinned => row.local ? onUpdateLocal(row.key, { pinned }) : onPinConversation(row.key, pinned)}
+                  onArchive={archived => row.local ? onUpdateLocal(row.key, { archived }) : onArchiveConversation(row.key, archived)} />
+              </div>
+            ))}
           </div>
+        )}
+        {project.archiveCount > PROJECT_HISTORY_LIMIT && (
+          <button type="button" onClick={() => onOpenHistory(project)}
+            className="mt-2 rounded-md px-3 py-1.5 text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
+            查看全部会话
+          </button>
         )}
 
         {/* 脚注：说清「移除项目」到底删了什么，省得用户以为是删目录 */}
-        <p className="mt-6 text-caption leading-5" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          移除项目只解除分组，<strong>不会删目录，也不会删记忆文件</strong>；
-          会话会退回「未归属项目」。
-        </p>
+        {project.managed && (
+          <p className="mt-6 text-caption leading-5" style={{ color: 'var(--td-text-color-placeholder)' }}>
+            移除工作项目后，Clab 会话会退回「未归属项目」。目录和项目记忆仍可保留。
+          </p>
+        )}
       </div>
 
       <ConfirmDialog
@@ -847,6 +1002,7 @@ export function ProjectDetail({
       >
         <p>「{project.name}」下的 {sessions.length} 个会话会退回「未归属项目」，仍可在聊天列表里找到。</p>
         <p>目录本身和它的项目记忆都不会被删除。</p>
+        {project.archiveCount > 0 && <p>本机历史仍可按这个目录查看。</p>}
       </ConfirmDialog>
     </div>
   );

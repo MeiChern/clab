@@ -14,11 +14,11 @@
  */
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = resolve(process.env.CLAB_TEST_DIST ?? 'dist');
 const OUT = join(ROOT, '.render-check', 'a132');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -144,6 +144,7 @@ async function newPage(frames, opts = {}) {
     if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
     if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: AGENTS });
     if (/\/api\/models/.test(url)) return json({ models: MODELS });
+    if (/\/api\/sessions\/[^/]+\/forwards(\?|$)/.test(url)) return json({ forwards: [] });
     if (/\/api\/sessions\/[^/]+$/.test(url)) {
       const id = url.split('/api/sessions/')[1].split('?')[0];
       return json({
@@ -352,8 +353,8 @@ console.log('\n[3] 两条待授权并存，后来的不顶掉前面的');
   await ctx.close();
 }
 
-// ============= [4] 键盘：Esc 零请求，Enter 才答复 =============
-console.log('\n[4] 快捷键：Esc 不发答复，Enter 才是「仅本次允许」');
+// ============= [4] 键盘：只有聚焦审批按钮才答复 =============
+console.log('\n[4] 键盘：按键只激活聚焦的控件');
 {
   const { ctx, page, posts } = await newPage([
     {
@@ -379,12 +380,23 @@ console.log('\n[4] 快捷键：Esc 不发答复，Enter 才是「仅本次允许
   await page.waitForTimeout(300);
   eq(posts.length, before, '[验收 4b] 焦点在输入框时 Enter 不答复（打字打一半不会把命令批了）');
 
-  // 焦点在卡上（非按钮）时 Enter = 队首的第一档 allow
+  const settings = page.getByRole('button', { name: '设置', exact: true });
+  await settings.focus();
+  await page.keyboard.press('Delete');
+  await page.keyboard.press('Enter');
+  await page.locator('[data-settings-modal]').waitFor();
+  eq(posts.length, before, '打开设置和 Delete 均没有发送审批');
+  await page.locator('[data-settings-close]').click();
+
   await page.locator('[data-permission-card="q1"]').click({ position: { x: 8, y: 8 } });
   await page.keyboard.press('Enter');
+  eq(posts.length, before, '审批卡正文上的 Enter 不发送审批');
+
+  await page.locator('[data-permission-card="q1"] [data-permission-option="allow_once"]').focus();
+  await page.keyboard.press('Enter');
   await page.waitForTimeout(300);
-  eq(posts.length, before + 1, '[验收 11] Enter 发出了一次答复');
-  eq(posts[posts.length - 1]?.optionId, 'allow_once', '[验收 11] ↵ 命中第一个 allow_* 档，不是 allow_always');
+  eq(posts.length, before + 1, '[验收 11] 聚焦审批按钮后 Enter 发出一次答复');
+  eq(posts[posts.length - 1]?.optionId, 'allow_once', '[验收 11] 答复范围与聚焦按钮一致');
 
   await ctx.close();
 }
@@ -406,11 +418,14 @@ console.log('\n[5] 点消息区不会「关掉」审批卡（没有「点外面�
   // 用真实鼠标坐标，并用 elementFromPoint 自证「这一下确实点在卡片外面」——
   // 否则「点外面没关闭」可能只是因为压根没点在外面。
   const probe = await page.evaluate(() => {
-    const el = document.elementFromPoint(300, 300);
-    return { inDock: !!el?.closest('[data-permission-dock]'), tag: el?.tagName ?? '' };
+    const area = document.querySelector('[data-chat-scroll]').getBoundingClientRect();
+    const x = area.left + 12;
+    const y = area.top + 12;
+    const el = document.elementFromPoint(x, y);
+    return { x, y, inChat: !!el?.closest('[data-chat-scroll]'), inDock: !!el?.closest('[data-permission-dock]') };
   });
-  ok(!probe.inDock, '自证：坐标 (300,300) 落在卡片之外', `命中 ${probe.tag}`);
-  await page.mouse.click(300, 300);
+  ok(probe.inChat && !probe.inDock, '自证：坐标落在会话正文内、审批卡外');
+  await page.mouse.click(probe.x, probe.y);
   await page.waitForTimeout(200);
   ok(await page.locator('[data-permission-card]').isVisible(), '[验收 5] 点正文后审批卡仍在');
   eq(await page.locator('[data-permission-dock]').count(), 1, '[验收 10] 卡片宿主哨兵仍在');

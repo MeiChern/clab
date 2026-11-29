@@ -29,10 +29,6 @@
 import { findSenderTextarea } from './senderEdit';
 
 const MARK = 'data-clab-sender-type';
-/** 与正文段落一致（index.css 的 md_p） */
-const FONT_SIZE = 15;
-/** 正文是 1.72 行高，输入框按 22px 固定：与改动前的盒子高度一致，不跳 */
-const LINE_HEIGHT = 22;
 
 function findTextarea(): HTMLTextAreaElement | null {
   return findSenderTextarea();
@@ -56,8 +52,11 @@ export function applySenderTypography(): () => void {
     if (root.querySelector(`style[${MARK}]`)) return;
     styleEl = document.createElement('style');
     styleEl.setAttribute(MARK, '');
-    styleEl.textContent =
-      `textarea{font-size:${FONT_SIZE}px !important;line-height:${LINE_HEIGHT}px !important}`;
+    styleEl.textContent = `textarea {
+      font-family: var(--font-ui) !important;
+      font-size: var(--tc-type-reading-size) !important;
+      line-height: var(--tc-type-composer-line) !important;
+    }`;
     root.appendChild(styleEl);
   };
 

@@ -232,7 +232,7 @@ const SCAN_OPAQUE = () => {
  * 方向相反：它们不是「允许实心」，而是「必须实心」，见下面的说明。
  */
 const WHITELIST = [
-  { test: e => e.cls.includes('tc-bubble-user'), reason: '用户气泡：白字需深底，下限 0.65（A25 已论证）' },
+  { test: e => e.cls.includes('tc-bubble-user'), reason: '用户气泡：保留可读的灰底，下限 0.65' },
   { test: e => e.cls.includes('tc-btn-brand'), reason: '主按钮：反色文字需深底，下限 0.72' },
   // A28：设置页的开关。开启态是「白钮压品牌色」—— 反色内容没有底色可退让，
   // 已由 index.css 的 `.t-switch.t-is-checked` 规则改走 --tc-solid（1.0 → 0.72），

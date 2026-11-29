@@ -27,6 +27,7 @@
 
 import type { CapabilityProfile } from './capabilities';
 import type { PermissionOption } from './permissions';
+import type { TurnProviderReceipt } from './turn-provider-receipt';
 
 // ============= 块 =============
 
@@ -200,6 +201,7 @@ export interface NoteBlock {
   type: 'note';
   text: string;
   level: 'info' | 'warn';
+  speaker?: 'clab';
 }
 
 /**
@@ -290,7 +292,7 @@ interface Seq {
 }
 
 /**
- * 首轮知识库注入的引用条目（只读展示用）。
+ * 本轮按用户要求加载的知识库片段，供回复展示出处。
  *
  * 只在「本轮确实注入了上下文」时下发。`citations` 为空数组表示注入了
  * 「未检索到」状态行，不是「没注入」—— 没注入时压根不会有 kb_refs 事件。
@@ -299,7 +301,14 @@ export interface KbCitationRef {
   citationId: string;
   sessionId: string;
   sessionTitle?: string;
-  sourceType: 'direct' | 'group';
+  sourceType: 'direct' | 'group' | 'native';
+  nativeSource?: 'materials' | 'papers' | 'onefind' | 'scansci';
+  sourceLabel?: string;
+  /** Binding that supplied this excerpt. Older answers have only its label. */
+  sourceId?: string;
+  /** Detects changes to the indexed evidence behind a saved excerpt. */
+  sourceContentHash?: string;
+  locator?: string;
   role: string;
   agentId?: string | null;
   timeEnd: string;
@@ -342,6 +351,9 @@ export type RunEvent = Seq &
     | {
         type: 'run_end';
         status: RunStatus;
+        providerReceipt?: TurnProviderReceipt;
+        /** Present when this run saves or clears a paused task. */
+        pausedMessageId?: string | null;
         durationMs?: number;
         cost?: number;
         tokens?: number;
@@ -395,7 +407,7 @@ export type RunEvent = Seq &
      */
     | { type: 'snapshot'; blocks: Block[] }
     /**
-     * 首轮知识库注入的引用清单。
+     * 本轮显式检索取得的引用清单。
      *
      * 不参与块状态（不进 snapshot、不改变折叠），只供回答区展示
      * 「引用了 N 条历史会话」；断线重连时客户端保留已有值。

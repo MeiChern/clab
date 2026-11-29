@@ -1,46 +1,44 @@
-# Clab
+<p align="center">
+  <img src="build/icon-512.png" width="112" height="112" alt="Clab logo">
+</p>
+<h1 align="center">Clab</h1>
+<p align="center">Chat with your Agents individually, or bring them together to divide the work.</p>
+<p align="center"><a href="https://clab.work/">Website</a> · <a href="https://github.com/Rimagination/clab/releases/latest">Download for Windows</a> · <a href="./README.md">简体中文</a></p>
+<p align="center"><a href="#what-it-is">What it is</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#quick-start">Quick start</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a></p>
 
-[![CI](https://github.com/Rimagination/clab/actions/workflows/ci.yml/badge.svg)](https://github.com/Rimagination/clab/actions/workflows/ci.yml)
+![Codex, Claude Code, Gemini CLI, and WorkBuddy chats in the Clab conversation list](website/assets/product-inbox.webp)
 
-> **Language / 语言**：[简体中文](./README.md) | English
->
-> **Naming note**: `Clab` is the current product name.
+## What it is
 
-A local multi-Agent teamwork desktop app — it treats the AI Agents installed on your machine as contacts in an address book: chat with them one-on-one, or pull several into a group and split up the work.
+Clab is a local desktop workspace for working with multiple Agents. Open Codex, Claude Code, Gemini CLI, and others from one conversation list, or add them to a group and @mention each Agent with a separate assignment. Their replies appear in the same chat.
 
-![Single chat](docs/screenshots/02-chat.png)
+## What you can do
 
-*The execution trace collapses into a line above the answer; the body is segmented into conclusions / suggestions, with the round's processing time in the top-right corner.*
+| Task | How it works |
+| --- | --- |
+| Switch between Agents | Open each conversation from one list and pick up where you left off. |
+| Divide a task | Add Agents to a group, @mention them with assignments, and read their individual replies. |
+| Investigate a research question | Use Deep Research to split up source checks and review the evidence in the report. |
+| Hand off context | Forward a message or conversation to another Agent and add the next instruction. |
+| Act on GitHub PR feedback | Review failed checks and comments, then send them back to the original task. |
+| Continue on a phone | Pair a browser with the host computer to view progress and send a follow-up. |
 
-## What problem it solves
+## Quick start
 
-Developers often have several Agent CLIs installed locally (Claude Code, Codex, Gemini, Cursor...), each with its own sessions and context. Getting them to relay or divide a task meant manually copy-pasting results between terminals.
+1. Download the Clab 0.1.0 Windows x64 installer from [GitHub Releases](https://github.com/Rimagination/clab/releases/latest) and launch Clab.
+2. Open Contacts and choose an Agent that is already signed in. Use Get Agents to see installation or sign-in options.
+3. Create a group and give each Agent one assignment. For example, have Codex draft a registration form, Claude Code check the flow, and Gemini CLI write an announcement.
 
-Clab puts them into one IM-style interface: every Agent is a contact in the address book — pick one on the left, work with it on the right. For collaboration, pull a few into a group and dispatch tasks per member. Each Agent's reads, executions and searches collapse into a single summary line; click to expand the full detail.
+Each provider manages its Agent's sign-in, usage, and charges. Available tools depend on the Agent's configuration. The paired host needs to be online for remote chat.
 
-## Features
+## Further reading
 
-- **Multi-Agent orchestration** — single chat and group dispatch on a unified event protocol and block model
-- **Faster first reply** — opening a session pre-warms that Agent's CLI in the background, so the first instruction doesn't wait on a cold start
-- **Cross-Agent knowledge base** — search past sessions by scope (this session / workspace / project / all), with source cards linking back to the original conversation; per-Agent proactive search can be toggled individually
-- **Paper citation chain** — in-text citations link back to the reference list, mark local full text vs. metadata-only, and travel with search results; the paper library stays revisioned
-- **Execution trace** — every tool call inspectable, file changes expandable to line-level diffs; the process collapses into one conclusive summary, short steps auto-collapsed
-- **Verification loop** — when the Agent claims "done", the app actually re-runs it and reports back
-- **Permission gate** — a global approval center; out-of-bounds operations require human approval, notifications only remind
-- **Run resume** — reconnects resume by `seq`, nothing already produced is lost
-- **Workspace panel** — file tree, browser preview and terminal side-by-side with the chat; HTML previews render inside a strict-CSP sandbox (zero network requests), opening as an overlay drawer on narrow windows
-- **Answer rendering** — body text, links and speculation are rendered in graded tiers; external links open in the system browser or in-app
-- **In-app updates** — check, download, verify, then swap on quit; full package offered on runtime version mismatch
-- **Thinking process** — toggled per Agent capability, with a three-state visual
-- **Project view** — task board and per-project archiving
-- **Four-layer memory** — session / user / project / global, each with its own scope
-- **Account & entitlements** — read-only view of each Agent's own login state, current account and plan; no proxy login, no credential upload
-- **Avatars & appearance** — user avatar and Agent logos are customizable; images stored by content hash with server-side sniffing
-- **UI details** — the settings page is re-arranged per reference mockups (copy rules, section titles, filled controls); dropdowns are custom panels with keyboard and screen-reader support; light/dark share one surface framework; typography collapses to four semantic tokens; focus is a unified 2px neutral ring; the nav rail is 56px with 20px icons and `non-scaling-stroke` for crisp edges
+- [Build and verify from source](./DEVELOPMENT.md)
+- [Group collaboration](./docs/group-collaboration.md) and [research experiments](./docs/research-experiments.md)
+- [Changelog](./CHANGELOG.md) and [GitHub Issues](https://github.com/Rimagination/clab/issues)
 
-![Group chat](docs/screenshots/03-group.png)
-
-*Pull several Agents into one group; tasks dispatch per member, each replying with its own model and timing.*
+<details>
+<summary>Agent integrations and developer notes</summary>
 
 ## Built-in Agents
 
@@ -53,39 +51,18 @@ Clab puts them into one IM-style interface: every Agent is a contact in the addr
 | Qoder CN | Doubao | ZCode | Kimi |
 | Pi | Antigravity CLI | Kimi Code CLI | Trae (retired) |
 
-Two integration paths, driven by a **fixed allowlist** — no free-form discovery:
+**Antigravity CLI** uses Google's ACP transport. On Windows, download and verify the managed runtime from Get Agents or the Antigravity details pane. Clab also supports an existing `agy` installation (1.5.0 or later). Open the sign-in terminal in the details pane to authorize with Google. [Google ACP docs](https://antigravity.google/docs/cli/acp)
 
-- **CLI probing (13)**: only the command names hardcoded in the definitions, searched in `PATH` and per-Agent known directories. CLIs outside the list are deliberately not auto-discovered, to avoid mistaking IDE graphical launchers for CLIs.
-- **Official SDK direct (3: WorkBuddy / Claude Code / Codex)**: vendor SDKs ship their own platform binaries independent of `PATH`, so they work out of the box; the cost is installer size (see [THIRD-PARTY.md](./THIRD-PARTY.md) for licensing).
+Built-in integrations detect predefined commands and installation paths.
+
+- **CLI and ACP**: Clab looks for known agent commands in `PATH` and per-agent installation directories. ACP agents exchange messages and permission requests over the standard protocol.
+- **Official SDK integrations.** WorkBuddy components come with Clab, Codex runtime components download on demand, and the Claude Code details page shows how to install its SDK separately. See [THIRD-PARTY.md](./THIRD-PARTY.md) for licensing.
 
 > Trae is currently retired: it only recognizes `traecli` (enterprise edition); the IDE-bundled `trae-cn` is a VS Code shim that would be treated as an executable path and open a graphical window. The definition is kept — restoring it only requires removing the id from `RETIRED_AGENT_IDS`.
 
 ![Contacts](docs/screenshots/01-contacts.png)
 
 *The address book is a flat list with online Agents first; avatar badges and row-end status words are real probing results, not settings.*
-
-## Quick start
-
-Two prerequisites:
-
-1. **Node.js 22+** — the database uses `node:sqlite`; older versions lack this built-in module.
-2. **At least one Agent CLI installed locally**. This app contains no models itself — it brings the Agents you already installed into one interface. With no CLI installed, you'll see an empty address book.
-
-> **This repository provides source only — no prebuilt installers are published.** A package you build yourself with `npm run electron:build` is only usable on your machine;
-> public distribution involves bundled third-party components (the Claude Agent SDK is proprietary, all rights reserved) — see [THIRD-PARTY.md](./THIRD-PARTY.md) for terms and two possible routes.
-
-```bash
-git clone https://github.com/Rimagination/clab.git
-cd clab
-npm install
-npm run dev            # Dev mode: frontend 5173 + backend 3000
-```
-
-Build an installer:
-
-```bash
-npm run electron:build # Artifacts in release/
-```
 
 ## Tech stack
 
@@ -140,6 +117,8 @@ Currently **192** `verify:*` scripts (excluding `verify:ui` itself), with 139 se
 `verify:gate-registry` (new scripts must not skip registration). Coverage: concurrency, themes, density, deep links,
 the stop chain and other regression-prone spots. Counts drift with versions — read `package.json` for current values.
 
+</details>
+
 ## Data & privacy
 
 Runtime data lives entirely in `data/`, **never committed** (blocked by `.gitignore`):
@@ -180,7 +159,3 @@ the staging area for potential secrets. Rules and acceptance criteria: `scripts/
 
 External PRs are not accepted for now. Open issues for problems and suggestions; security vulnerabilities go through the private channel above.
 Details in [CONTRIBUTING.md](./CONTRIBUTING.md).
-
-## Status
-
-Version `1.0.22` (`v1.0.22` released; changes since then are recorded under "Unreleased" in `CHANGELOG.md`).

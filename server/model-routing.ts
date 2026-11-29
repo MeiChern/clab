@@ -88,6 +88,8 @@ export function setCatalogModelLookup(fn: CatalogModelLookup | null): void {
 export type ConfiguredModelLookup = (agentId: string, modelId: string) => boolean;
 
 let configuredLookup: ConfiguredModelLookup | null = null;
+let boundModel: ((agentId: string) => string | undefined) | undefined;
+export function setBoundModelLookup(fn: typeof boundModel) { boundModel = fn; }
 
 /** 注册/清除本机配置模型查表（传 null 可复位，供测试使用） */
 export function setConfiguredModelLookup(fn: ConfiguredModelLookup | null): void {
@@ -105,6 +107,8 @@ export function resolveModelForAgent(
   agentId: string,
   requested?: string | null
 ): string | undefined {
+  const pinned = boundModel?.(agentId);
+  if (pinned) return pinned;
   const def = findDef(agentId);
   if (!def) return requested || undefined;
 
@@ -119,6 +123,8 @@ export function resolveModelForAgent(
     // 不再回落到已下线的 `claude-sonnet-4`。
     return requested || SDK_DEFAULT_MODEL;
   }
+
+  if (requested === SDK_DEFAULT_MODEL) requested = undefined;
 
   const allowed = def.models;
   if (allowed && allowed.length > 0) {

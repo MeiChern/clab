@@ -1,16 +1,5 @@
 /**
- * 应用 Logo（同人卦）落地的验证脚本。
- *
- * 覆盖三层，与项目既有的「验证三层制」对齐：
- *   [1] 资产层（纯 Node，不碰 IO 之外的东西）：SVG 母版、ICO 多尺寸容器、
- *       PNG 尺寸、以及**三处几何契约**（make-icons.mjs ↔ AppLogo.tsx ↔
- *       界面/favicon 引用）。这一层不依赖构建产物，随时可跑。
- *   [2] 界面层（Playwright + dist/）：标题栏徽章在明暗两态下的实际渲染
- *       （计算样式 + 元素截图像素采样）、favicon 可访问、dist 里关于页
- *       图标资产在位、控制台零错误。
- *   [3] 目视层：截图落 .render-check/，16px 小尺寸的清晰度只能人眼看，
- *       脚本如实说明它验不了这个。
- *
+ * 验证品牌图标资产、标题栏和关于页里的应用图标。
  * 运行：node scripts/verify-logo.mjs（界面层需先 npm run build）
  */
 import { createServer } from 'node:http';
@@ -19,7 +8,7 @@ import { existsSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import process from 'node:process';
 import { chromium } from 'playwright-core';
-import { pngSize, icoSizes, SRC, SMALL_MAX } from './make-icons.mjs';
+import { pngSize, icoSizes, SRC } from './make-icons.mjs';
 
 const ROOT = process.cwd();
 const DIST = join(ROOT, 'dist');
@@ -39,7 +28,7 @@ function ok(cond, label, detail) {
 
 /* ── [1] 资产层 ─────────────────────────────────────────────────── */
 
-console.log('\n[1] 资产层：SVG 母版 / ICO 容器 / PNG 尺寸 / 几何契约');
+console.log('\n[1] 资产层：设计源 / ICO 容器 / PNG 尺寸 / 应用引用');
 
 async function read(p) {
   return readFile(join(ROOT, p));
@@ -111,45 +100,10 @@ async function read(p) {
   // 要么让 make-icons 继续把 site/ 重建出来（等于没删），要么删断言。选了后者。
 }
 
-// 1e. AppLogo 必须引用位图（防回退到旧几何实现）
-//
-// 2026-10-29：旧断言是「三处几何逐字段一致」—— AppLogo.tsx 的 STD/WIDE/LINES
-// 必须与 make-icons.mjs 的 GEOM/LINES 完全对上，这是黑白几何方案防漂移的核心。
-// 换成位图后几何常量整体消失，那条契约失去对象，改成「实现形态」断言：
-// 必须是 <img> + import 那张 png，且不能残留 STD / lineRects 这类旧实现
-// （否则说明有人只换了资产、没换组件，界面会继续画旧标记）。
+// 1e. 接线：关于页、favicon、托盘和打包配置
 {
-  const tsx = await read('src/components/AppLogo.tsx').then(b => b.toString('utf8'));
-  ok(/import\s+logoUrl\s+from\s+'\.\.\/assets\/app-logo\.png'/.test(tsx),
-    'AppLogo 引用 src/assets/app-logo.png');
-  ok(/<img/.test(tsx), 'AppLogo 渲染 <img>（不再是 <svg>）');
-  ok(!/const STD\s*=/.test(tsx) && !/lineRects/.test(tsx),
-    'AppLogo 里没有残留的几何实现（STD / lineRects）');
-}
-
-// 1f. 接线：标题栏、favicon、托盘、打包配置一个都不能少
-{
-  const titlebar = await read('src/components/TitleBar.tsx').then(b => b.toString('utf8'));
-  ok(titlebar.includes("import { AppLogo } from './AppLogo'"), 'TitleBar 引用 AppLogo');
-  ok(titlebar.includes('data-app-logo'), '标题栏标记带 data-app-logo 测试钩子');
-
-  /* 2026-10-29：旧方案要求标题栏用 --tc-logo-tile / --tc-logo-mark 铺黑白底色
-     并随主题反转（浅色黑底白爻 ↔ 深色白底黑爻）。换成彩色位图后：
-       · 底色会把图压住，所以 TitleBar 不再引用这两个令牌；
-       · 位图自带深蓝描边，轮廓不依赖背景，也就不需要「反转」。
-     两条断言因此反转成「不再引用」。但令牌**定义本身保留**（不删资产），
-     并用肯定式确认它还在 —— 否则「把令牌一起删掉」也会判绿。
-
-     ⚠️ 必须先剥注释再判：TitleBar 的注释里就写着「不再铺 --tc-logo-tile」，
-     直接对整块源码跑正则会命中这句注释，把「已经改对了」判成红。
-     （这条不是假设 —— 第一次跑就是这么红的。） */
-  const stripComments = s =>
-    s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
-  ok(!/--tc-logo-tile|--tc-logo-mark/.test(stripComments(titlebar)), '标题栏不再铺黑白 logo 底色（位图自带描边）');
-  const css = await read('src/index.css').then(b => b.toString('utf8'));
-  ok(css.includes('--tc-logo-tile') && css.includes('--tc-logo-mark'), '两个旧令牌定义仍保留（只停用，不删）');
-  ok(/:root\.dark \[data-app-logo\] img/.test(css), '暗色主题对 Logo 有单独微调（明暗区分）');
-
+  const about = await read('src/components/AboutPanel.tsx').then(b => b.toString('utf8'));
+  ok(about.includes("import appIcon from '../assets/app-icon.png'"), '关于页引用应用图标');
   const html = await read('index.html').then(b => b.toString('utf8'));
   ok(html.includes('href="/favicon.png"'), 'index.html 引用 /favicon.png（32px）');
   ok(html.includes('href="/favicon-16.png"'), 'index.html 另给 16px 一份（标签页不缩大图）');
@@ -166,7 +120,7 @@ async function read(p) {
 
 /* ── [2] 界面层 ─────────────────────────────────────────────────── */
 
-console.log('\n[2] 界面层：标题栏徽章明暗两态（需 dist/）');
+console.log('\n[2] 界面层：产品名与关于页图标（需 dist/）');
 
 if (!existsSync(join(DIST, 'index.html'))) {
   console.log('  ⚠ 找不到 dist/index.html，跳过界面层（先 npm run build）');
@@ -203,7 +157,7 @@ if (!existsSync(join(DIST, 'index.html'))) {
 
   const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 
-  /** 标题栏徽章的完整断言，明暗两态各跑一遍 */
+  /** 深浅主题分别检查标题栏与关于页。 */
   async function checkLogo(scheme) {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: scheme });
     /**
@@ -233,100 +187,45 @@ if (!existsSync(join(DIST, 'index.html'))) {
     });
     page.on('pageerror', e => errors.push(String(e)));
     await page.goto(base + '/', { waitUntil: 'networkidle' });
-    await page.waitForSelector('[data-titlebar] [data-app-logo] img', { timeout: 5000 });
-
-    const tile = page.locator('[data-titlebar] [data-app-logo]');
-
-    /**
-     * ⚠️ 截图前必须等标记**位置稳定** —— 这个坑与 Logo 内容无关，仍然有效。
-     *
-     * 应用有入场动画：标记挂载后还会位移一小段时间。boundingBox() 与
-     * page.screenshot() 是两次独立读取，元素只要在两次之间动了，clip 区域
-     * 与 rect 坐标就来自不同帧，截图整体偏移约 2px（旧实现里表现为
-     * 「三行全扫不到纸色，看起来像 logo 没画出来」）。
-     * 连读位置直到两次相同（兜底 1s）才是「真的落定了」。
-     */
-    let box = await tile.boundingBox();
-    for (let i = 0; i < 10; i++) {
-      await page.waitForTimeout(100);
-      const b = await tile.boundingBox();
-      if (b && box && Math.abs(b.x - box.x) < 0.05 && Math.abs(b.y - box.y) < 0.05) break;
-      box = b;
-    }
-
-    /**
-     * 2026-10-29：Logo 换成位图后，原来那套「量 7 根 rect + 逐行扫像素证明
-     * 离卦中爻是断的」整体失去对象 —— 位图没有 rect，也没有「断爻」可验。
-     * 改成验**位图这个形态本身**能不能成立，三条判据都是旧实现验不到的：
-     *   · `<img>` 真的挂载（不是还在画旧的内联 SVG）；
-     *   · **已解码**（naturalWidth > 0）—— 只验元素存在会漏掉「路径错了、
-     *     图裂了但元素还在」这种最常见的失败，界面上是一块空白；
-     *   · 按 16px 渲染（TitleBar 传的就是 16，改大改小都要有人知道）。
-     * 与导航图标同轴那条与 Logo 内容无关，原样保留。
-     */
-    const styles = await tile.evaluate(el => {
-      const r = el.getBoundingClientRect();
-      const img = el.querySelector('img');
-      const bar = document.querySelector('[data-titlebar]');
-      const navBtn = document.querySelector('nav button');
-      const navCx = navBtn
-        ? (b => { const q = b.getBoundingClientRect(); return q.left + q.width / 2; })(navBtn)
-        : null;
-      // 2026-11-09：logo 格「合二为一」—— 整格就是开关，格子内只许有
-      // 一个图形（[data-app-logo]），不许再挂第二枚图标（旧版的右下角箭头）。
-      const cell = el.parentElement;
-      const cellRect = cell ? cell.getBoundingClientRect() : null;
+    const product = page.locator('[data-titlebar-product]');
+    const styles = await product.evaluate(async el => {
+      const logo = el.querySelector('img');
+      await logo?.decode().catch(() => {});
+      const logoRect = logo?.getBoundingClientRect();
+      const nameRect = el.querySelector('span')?.getBoundingClientRect();
+      const bar = el.closest('[data-titlebar]');
+      const type = getComputedStyle(el);
       return {
-        barBg: bar ? getComputedStyle(bar).backgroundColor : '',
-        w: r.width,
-        h: r.height,
-        cx: r.left + r.width / 2,
-        navCx,
-        hasImg: !!img,
-        natural: img ? img.naturalWidth : 0,
-        imgW: img ? img.getBoundingClientRect().width : 0,
-        src: img ? img.getAttribute('src') : '',
-        // 旧内联 SVG 的残留：还在画几何就说明组件没换干净
-        hasSvg: !!el.querySelector('svg'),
-        cellChildren: cell ? cell.children.length : -1,
-        cellSvg: cell ? cell.querySelectorAll('svg').length : -1,
-        cellW: cellRect ? Math.round(cellRect.width) : 0,
-        cellH: cellRect ? Math.round(cellRect.height) : 0,
-        cellRole: cell ? cell.getAttribute('role') : null,
-        cellTab: cell ? cell.getAttribute('tabindex') : null,
-        cellLabel: cell ? cell.getAttribute('aria-label') : null,
-        cellExpanded: cell ? cell.getAttribute('aria-expanded') : null,
+        name: el.textContent.trim(),
+        logoLeft: logoRect ? Math.round(logoRect.left - bar.getBoundingClientRect().left) : null,
+        logoSize: logoRect ? `${logoRect.width}×${logoRect.height}` : null,
+        logoDecoded: logo?.naturalWidth === 256,
+        nameGap: logoRect && nameRect ? Math.round(nameRect.left - logoRect.right) : null,
+        barBg: getComputedStyle(bar).backgroundColor,
+        typography: [type.fontSize, type.lineHeight, type.fontWeight].join(' / '),
+        role: el.getAttribute('role'),
+        tab: el.getAttribute('tabindex'),
+        label: el.getAttribute('aria-label'),
+        expanded: el.getAttribute('aria-expanded'),
       };
     });
+    ok(styles.name === 'Clab', scheme + ' · 标题栏显示产品名 Clab', styles.name);
+    ok(styles.logoDecoded && styles.logoSize === '22×22', scheme + ' · 标志成功显示为 22×22', styles.logoSize);
+    ok(styles.logoLeft >= 12 && styles.logoLeft <= 24 && styles.nameGap === 8,
+      scheme + ' · 标志靠左并位于产品名左侧', `边距 ${styles.logoLeft}px，间隔 ${styles.nameGap}px`);
+    ok(styles.typography === '14px / 20px / 700', scheme + ' · 产品名的字号、行高与字重', styles.typography);
+    ok(styles.role === 'button' && styles.tab === '0' && !!styles.label && styles.expanded !== null,
+      scheme + ' · 宽屏名称保留可键盘聚焦的二级栏开关');
+    await page.locator('[data-titlebar]').screenshot({ path: join(OUT, 'logo-titlebar-' + scheme + '.png') });
 
-    ok(styles.hasImg, `[${scheme}] 标题栏标记是 <img>（不再是内联 SVG）`);
-    ok(!styles.hasSvg, `[${scheme}] 标记里没有残留的内联 SVG`);
-    ok(styles.natural > 0, `[${scheme}] 位图已成功解码（naturalWidth>0）`,
-      `natural=${styles.natural} src=${styles.src}`);
-    ok(Math.round(styles.w) === 18 && Math.round(styles.h) === 18,
-      `[${scheme}] 标记格 18×18`, `${styles.w}x${styles.h}`);
-    ok(Math.round(styles.imgW) === 16, `[${scheme}] 图按 16px 渲染`, `${styles.imgW}px`);
-    ok(styles.navCx !== null && Math.abs(styles.cx - styles.navCx) <= 1,
-      `[${scheme}] 标记中心与导航图标同轴`,
-      `cx=${styles.cx.toFixed(1)} nav=${styles.navCx === null ? '未找到' : styles.navCx.toFixed(1)}`);
-
-    /* 2026-11-09「合二为一」契约：logo 格整格是开关，格子内**只有一个图形**。
-       旧实现里 logo 与右下角箭头是两枚独立图形，用户反馈「各占位」；
-       这里把「元素数量」钉死，防止有人再挂第二枚图标回来。 */
-    ok(styles.cellChildren === 1,
-      `[${scheme}] logo 格内恰有 1 个图形（logo 即开关）`, `children=${styles.cellChildren}`);
-    ok(styles.cellSvg === 0, `[${scheme}] logo 格里没有第二枚图标（0 个 svg）`, `svg=${styles.cellSvg}`);
-    ok(styles.cellRole === 'button' && styles.cellTab === '0',
-      `[${scheme}] logo 格是 role=button 且可键盘聚焦`,
-      `role=${styles.cellRole} tabindex=${styles.cellTab}`);
-    ok(!!styles.cellLabel && (styles.cellExpanded === 'true' || styles.cellExpanded === 'false'),
-      `[${scheme}] 开关有无障碍名称与展开状态`,
-      `label=${styles.cellLabel} expanded=${styles.cellExpanded}`);
-    ok(styles.cellW === 56 && styles.cellH === 39,
-      `[${scheme}] logo 格尺寸仍是 56×39`, `${styles.cellW}x${styles.cellH}`);
-
-    await page.waitForTimeout(600); // 等主题/首帧涂料落定再截图，否则证据图可能是中间态
-    await page.locator('[data-titlebar]').screenshot({ path: join(OUT, `logo-titlebar-${scheme}.png`) });
+    await page.goto(base + '/settings?section=about', { waitUntil: 'networkidle' });
+    const aboutImage = page.locator('.tc-about-tile img');
+    await aboutImage.waitFor();
+    const decoded = await aboutImage.evaluate(async img => {
+      await img.decode().catch(() => {});
+      return img.naturalWidth;
+    });
+    ok(decoded === 512, scheme + ' · 关于页应用图标成功解码', decoded + 'px');
     await page.close();
     await ctx.close();
     return { errors, barBg: styles.barBg };
@@ -339,14 +238,7 @@ if (!existsSync(join(DIST, 'index.html'))) {
   ok(light.barBg !== dark.barBg, '明暗两态的标题条底色确实不同（上下文真的切了主题）',
     `${light.barBg} vs ${dark.barBg}`);
 
-  /* favicon 可访问。
-   *
-   * 2026-10-29：原来这里验的是「favicon.svg 带 prefers-color-scheme 媒体查询」
-   * —— 那套靠 CSS 在 SVG 内部换色。换成位图后 PNG 没有「媒体查询」这回事
-   * （位图不随主题变色），所以改验：两张 PNG 都在、Content-Type 正确、
-   * 且**体积不是空壳**（0 字节的 200 比 404 更难发现）。
-   * 「明暗区分」现在落在 index.css 的 `:root.dark [data-app-logo] img` 上，
-   * 已在 1f 断言过。 */
+  // 两种 favicon 均可访问，且响应是有效 PNG。
   for (const [file, wantType] of [['/favicon.png', 'png'], ['/favicon-16.png', 'png']]) {
     const ctx = await browser.newContext();
     const r = await ctx.request.get(base + file);

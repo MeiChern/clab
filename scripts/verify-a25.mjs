@@ -454,8 +454,8 @@ console.log('\n[3] 透明度：全局表面 + 拉到底彻底透明，文字仍�
   ok(b.bubbleAlpha === 0, '100%：消息气泡彻底透明', String(b.bubbleAlpha));
   ok(b.bubbleColorAlpha === 1, '100%：气泡里的文字仍是不透明实色（读得清的前提）', b.bubbleColor);
   ok(b.tdContainerAlpha === 0, '100%：TDesign 容器（弹窗）也归零', `${b.tdContainer} → ${b.tdContainerAlpha}`);
-  // 用户气泡是唯一有下限的表面：品牌色实心 + 白字，归零就没法读了
-  ok(b.userBubbleAlpha === 0.65, '100%：用户气泡停在下限 0.65（白字必须读得清）', String(b.userBubbleAlpha));
+  // 用户气泡保留最低不透明度，让文字在玻璃桌面背景上可读。
+  ok(b.userBubbleAlpha === 0.65, '100%：用户气泡停在下限 0.65', String(b.userBubbleAlpha));
   ok(a.userBubbleAlpha !== null && a.userBubbleAlpha > 0.8, '默认 28%：用户气泡仍是较实的 0.878', String(a.userBubbleAlpha));
   await shot(pageB, 'a25-glass-100');
 

@@ -1,0 +1,111 @@
+import DOMPurify from 'dompurify';
+import { marked } from 'marked';
+import { AGENT_LOGOS } from '../src/basicAgentLogos.js';
+
+const iconPaths: Record<string, string> = {
+  plus: 'M12 5v14M5 12h14',
+  search: 'M16 16l4 4M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0',
+  back: 'm14 6-6 6 6 6M8 12h12',
+  down: 'M12 4v15m-5-5 5 5 5-5',
+  close: 'm6 6 12 12M18 6 6 18',
+  filter: 'M4 7h16M7 12h10m-7 5h4',
+  folder: 'M3 19V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z',
+  calendar: 'M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm2-2v4m10-4v4M3 10h18',
+  activity: 'M3 12h4l3-7 4 14 3-7h4',
+  chat: 'M20 11a8 8 0 0 1-8 8H4l1.3-4A8 8 0 1 1 20 11Z',
+  group: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.9A4 4 0 0 0 17 7M13 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z',
+  send: 'M12 19V5m-6 6 6-6 6 6',
+  copy: 'M8 6V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-2M5 9h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1Z',
+  check: 'm5 12 4 4L19 6',
+  chevron: 'm6 9 6 6 6-6',
+  monitor: 'M4 4h16a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm4 16h8m-4-3v3',
+};
+
+export function icon(name: string) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', iconPaths[name] ?? '');
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.65');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.append(path);
+  return svg;
+}
+
+function image(src: string) {
+  const img = new Image();
+  img.alt = '';
+  img.src = src;
+  return img;
+}
+
+const agentNames: Record<string, string> = {
+  codex: 'Codex', qoder: 'Qoder', gemini: 'Gemini', workbuddy: 'WorkBuddy',
+  zcode: 'ZCode', claude: 'Claude Code', 'claude-code': 'Claude Code',
+  'deepseek-harness': 'DeepSeek', opencode: 'OpenCode', antigravity: 'Antigravity',
+  hermes: 'Hermes', trae: 'TRAE', pi: 'Pi', cursor: 'Cursor',
+};
+
+export function agentName(id?: string | null) {
+  return id ? (Object.hasOwn(agentNames, id) ? agentNames[id] : id) : 'Agent';
+}
+
+function agentMark(id: string) {
+  const logo = Object.hasOwn(AGENT_LOGOS, id) ? AGENT_LOGOS[id] : undefined;
+  if (!logo) {
+    const initial = document.createElement('span');
+    initial.textContent = agentName(id).slice(0, 1).toUpperCase();
+    return initial;
+  }
+  const img = image(logo.src);
+  img.className = logo.fit === 'cover' ? 'cover' : logo.inset && logo.inset > 0.15 ? 'inset' : '';
+  return img;
+}
+
+export function avatar(id?: string | null, members: string[] = [], group = false) {
+  const node = document.createElement('span');
+  node.className = 'avatar';
+  node.setAttribute('aria-hidden', 'true');
+  if (members.length > 1) {
+    node.classList.add('mosaic');
+    if (members.length > 4) node.classList.add('dense');
+    node.append(...members.slice(0, 9).map(agentMark));
+  } else if (id || members[0]) {
+    node.append(agentMark(id || members[0]));
+  } else {
+    node.append(group ? icon('group') : image('/clab-logo.svg'));
+  }
+  return node;
+}
+
+export function markdown(source: string) {
+  const fragment = DOMPurify.sanitize(marked.parse(source, { async: false, gfm: true }), {
+    ALLOWED_TAGS: ['p', 'strong', 'em', 'b', 'i', 's', 'del', 'a', 'code', 'pre', 'br', 'hr', 'ul', 'ol', 'li',
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'table', 'thead', 'tbody', 'tr', 'td', 'th'],
+    ALLOWED_ATTR: ['href', 'title', 'start'],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+    ALLOWED_URI_REGEXP: /^https?:\/\//i,
+    RETURN_DOM_FRAGMENT: true,
+  });
+  for (const link of fragment.querySelectorAll('a[href]')) {
+    link.setAttribute('target', '_blank');
+    link.setAttribute('rel', 'noopener noreferrer');
+  }
+  for (const table of fragment.querySelectorAll('table')) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'table-scroll';
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute('role', 'region');
+    wrapper.setAttribute('aria-label', '可横向滚动的表格');
+    table.replaceWith(wrapper);
+    wrapper.append(table);
+  }
+  return fragment;
+}

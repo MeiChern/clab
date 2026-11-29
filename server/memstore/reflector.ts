@@ -12,6 +12,8 @@
  */
 
 import { listConversations, getConversation } from '../library/store.js';
+import { ASSISTANT_MEMORY_SOURCE } from '../../shared/assistant-session.js';
+import { redactForStorage } from '../kb/redact.js';
 import {
   createMemory,
   createConflict,
@@ -207,6 +209,7 @@ function persist(draft: CandidateDraft): { created: boolean; conflicted: boolean
 }
 
 function reflectOne(convKey: string): { scanned: number; candidates: number; conflicts: number; skipped: number } {
+  if (convKey === ASSISTANT_MEMORY_SOURCE) return { scanned: 0, candidates: 0, conflicts: 0, skipped: 0 };
   const { conv, messages } = getConversation(convKey);
   if (!conv || !messages.length) return { scanned: 0, candidates: 0, conflicts: 0, skipped: 0 };
   let candidates = 0;
@@ -216,7 +219,7 @@ function reflectOne(convKey: string): { scanned: number; candidates: number; con
   for (const m of messages) {
     if (m.role !== 'user') continue;
     scanned += 1;
-    const drafts = extractFromText(m.content, conv, m.seq);
+    const drafts = extractFromText(redactForStorage(m.content).text, conv, m.seq);
     for (const d of drafts) {
       const r = persist(d);
       if (r.created) {
@@ -234,21 +237,34 @@ function reflectOne(convKey: string): { scanned: number; candidates: number; con
  * 扫描增量会话（自上次 cursor 之后更新的），提炼候选。
  * 传 convKey 可只反思单个会话。
  */
-export function reflect(opts?: { convKey?: string; limit?: number }): ReflectSummary {
+export function reflect(opts?: { convKey?: string; project?: string; limit?: number }): ReflectSummary {
   const t0 = Date.now();
-  const sinceRaw = getMeta('reflectCursor');
-  const since = sinceRaw ? Number(sinceRaw) : 0;
-
-  let convs = listConversations({ limit: opts?.limit ?? 100 });
-  if (opts?.convKey) convs = convs.filter(c => c.conv_key === opts.convKey);
-  else convs = convs.filter(c => (c.updated_at ?? 0) > since);
+  const since = getMeta('lastReflect');
+  const revision = (row: { updated_at: number | null; message_count: number; project_dir: string | null }) =>
+    JSON.stringify([row.updated_at, row.message_count, row.project_dir]);
+  const marker = (key: string) => `reflect:conversation:${key}`;
+  const limit = Math.min(Math.max(opts?.limit ?? 100, 1), 200);
+  const convs = [];
+  if (opts?.convKey) {
+    const { conv } = getConversation(opts.convKey);
+    if (conv) convs.push(conv);
+  } else {
+    for (let offset = 0; convs.length < limit; offset += 100) {
+      const page = listConversations({ project: opts?.project, limit: 100, offset });
+      for (const row of page) {
+        if (getMeta(marker(row.conv_key)) === revision(row)) continue;
+        convs.push(row);
+        if (convs.length >= limit) break;
+      }
+      if (page.length < 100) break;
+    }
+  }
 
   let scannedConversations = 0;
   let scannedMessages = 0;
   let candidates = 0;
   let conflicts = 0;
   let skipped = 0;
-  let maxUpdated = since;
 
   for (const c of convs) {
     scannedConversations += 1;
@@ -257,12 +273,9 @@ export function reflect(opts?: { convKey?: string; limit?: number }): ReflectSum
     candidates += r.candidates;
     conflicts += r.conflicts;
     skipped += r.skipped;
-    if (c.updated_at && c.updated_at > maxUpdated) maxUpdated = c.updated_at;
+    setMeta(marker(c.conv_key), revision(c));
   }
 
-  if (!opts?.convKey && maxUpdated > since) {
-    setMeta('reflectCursor', String(maxUpdated));
-  }
   const nowIso = new Date().toISOString();
   setMeta('lastReflect', nowIso);
 
@@ -273,6 +286,6 @@ export function reflect(opts?: { convKey?: string; limit?: number }): ReflectSum
     conflicts,
     skipped,
     elapsedMs: Date.now() - t0,
-    since: sinceRaw ? new Date(Number(sinceRaw)).toISOString() : null,
+    since,
   };
 }

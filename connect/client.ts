@@ -1,0 +1,1044 @@
+import { agentName, avatar, icon, markdown } from './presentation.js';
+import { v4 as uuidv4 } from 'uuid';
+import type { AssignmentDecision, ResearchAssignmentProposal } from '../shared/research-assignment-proposal.js';
+import type { ResearchAttentionItem } from '../shared/research-queue.js';
+import type { PermissionOption } from '../shared/permissions.js';
+import type { ConnectProjectTask } from '../shared/project-task.js';
+import {
+  connectContext, connectId, connectKey, connectRandom, connectSecret, connectSessionKey, openConnect, sealConnect,
+  type ConnectDeviceKey, type ConnectFrame,
+} from '../shared/connect-wire.js';
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const url = new URL(location.href);
+const taskFromLink = url.searchParams.get('task');
+const host = url.searchParams.get('host') ?? localStorage.getItem('clab-connect-host') ?? '';
+const fragment = new URLSearchParams(url.hash.slice(1));
+const pairId = fragment.get('pair') ?? '';
+const pairSecret = fragment.get('key') ?? '';
+let invitation = connectId.test(pairId) && connectSecret.test(pairSecret) ? { id: pairId, secret: pairSecret } : undefined;
+const storageKey = 'clab-connect-device-' + host;
+if (url.hash) {
+  url.hash = '';
+  history.replaceState(null, '', url);
+}
+
+function savedDevice() {
+  try {
+    const device = JSON.parse(localStorage.getItem(storageKey) ?? 'null') as ConnectDeviceKey | null;
+    if (device && connectId.test(device.id) && connectSecret.test(device.secret)) return device;
+  } catch { /* A new scan is needed. */ }
+}
+
+class ConnectTimeout extends Error {}
+
+class Channel {
+  readonly socket: WebSocket;
+  private readonly context: string;
+  private key?: CryptoKey;
+  private sequence = 0;
+  private pending = Promise.resolve<unknown>(null);
+
+  constructor(private readonly device: ConnectDeviceKey) {
+    const peer = connectRandom();
+    const socketUrl = new URL('/socket/' + host + '/' + peer, location.origin);
+    socketUrl.protocol = socketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+    this.context = connectContext(host, peer, device.id);
+    this.socket = new WebSocket(socketUrl);
+  }
+
+  private nextFrame() {
+    return new Promise<ConnectFrame>((resolve, reject) => {
+      const controller = new AbortController();
+      const options = { signal: controller.signal, once: true };
+      const clean = () => { controller.abort(); clearTimeout(timeout); };
+      const fail = () => { clean(); reject(new Error('原主机暂时不可达，请确认电脑上的 Clab 仍在运行。')); };
+      const timeout = setTimeout(() => {
+        clean();
+        reject(new ConnectTimeout('等待原主机回复超时。'));
+      }, 12_000);
+      this.socket.addEventListener('close', fail, options);
+      this.socket.addEventListener('message', event => {
+        clean();
+        try { resolve(JSON.parse(event.data)); } catch { reject(new Error('连接已中断，请重试。')); }
+      }, options);
+    });
+  }
+
+  async open() {
+    await new Promise<void>((resolve, reject) => {
+      const controller = new AbortController();
+      const options = { signal: controller.signal, once: true };
+      const clean = () => { clearTimeout(timeout); controller.abort(); };
+      const fail = () => { clean(); reject(new Error('原主机暂时不可达，请确认电脑上的 Clab 仍在运行。')); };
+      const timeout = setTimeout(() => {
+        clean();
+        reject(new ConnectTimeout('连接原主机超时。'));
+      }, 10_000);
+      this.socket.addEventListener('open', () => { clean(); resolve(); }, options);
+      this.socket.addEventListener('close', fail, options);
+      this.socket.addEventListener('error', fail, options);
+    });
+    const key = await connectKey(this.device.secret);
+    const nonce = connectRandom();
+    const box = await sealConnect(key, this.context + ':hello', { nonce });
+    const next = this.nextFrame();
+    this.socket.send(JSON.stringify({ type: 'hello', identity: this.device.id, box }));
+    const frame = await next;
+    if (frame.type !== 'challenge') throw new Error('连接握手失败。');
+    const challenge = await openConnect(key, this.context + ':challenge', frame.box) as { nonce: string; challenge: string };
+    if (challenge.nonce !== nonce || !connectId.test(challenge.challenge)) throw new Error('连接握手失败。');
+    this.key = await connectSessionKey(this.device.secret, nonce, challenge.challenge);
+  }
+
+  call<T>(input: object): Promise<T> {
+    const result = this.pending.then(async () => {
+      if (!this.key || this.socket.readyState !== WebSocket.OPEN) throw new Error('连接已断开，请重试。');
+      const sequence = ++this.sequence;
+      const box = await sealConnect(this.key, this.context + ':call:' + sequence, input);
+      const next = this.nextFrame();
+      this.socket.send(JSON.stringify({ type: 'call', sequence, box }));
+      const frame = await next;
+      if (frame.type !== 'result' || frame.sequence !== sequence) throw new Error('会话已断开，请重试。');
+      const response = await openConnect(this.key, this.context + ':result:' + sequence, frame.box) as T & { error?: string };
+      if (response.error) throw new Error(response.error);
+      return response;
+    });
+    this.pending = result.catch(() => null);
+    return result;
+  }
+}
+
+
+type Session = {
+  id: string; title: string; running?: boolean; research: boolean; kind?: string;
+  project?: { id: string; name: string }; agentId?: string | null; members?: string[]; updatedAt?: string;
+};
+type Message = {
+  id: string; role: string; content: string; agent?: string; at?: string; truncated: boolean;
+  durationMs?: number | null; tokens?: number | null;
+};
+type Thread = {
+  session: Session & { cwd?: string | null }; messages: Message[]; hasEarlier: boolean;
+  attentionCount?: number;
+  research?: { goal?: string; active: boolean; steering: boolean; status?: string; pending: number;
+    automaticSend?: boolean; paused?: boolean; waitingForDecision?: boolean; proposal?: ResearchAssignmentProposal | null };
+};
+type Attention = {
+  count: number;
+  notificationsEnabled?: boolean;
+  research: ResearchAttentionItem[];
+  permissions: Array<{ sessionId: string; sessionTitle: string; requestId: string; agentId: string;
+    toolName: string; inputSummary?: string; options: PermissionOption[] }>;
+  projectTasks?: Array<{ id: string; title: string; projectName: string; status: ConnectProjectTask['run']['status'] }>;
+};
+type Grouping = 'project' | 'date' | 'status';
+type NewChatDraft = { sessionId: string; agentId: string; text: string };
+
+const scroller = $('scroll');
+const composer = $<HTMLFormElement>('composer');
+const text = $<HTMLTextAreaElement>('text');
+const send = $<HTMLButtonElement>('send');
+const search = $<HTMLInputElement>('search');
+const sheet = $<HTMLDialogElement>('sheet');
+const groupNames = { project: '按项目', date: '按日期', status: '按状态' };
+const groupSetting = localStorage.getItem('clab-connect-grouping');
+let grouping: Grouping = groupSetting === 'date' || groupSetting === 'status' ? groupSetting : 'project';
+let channel: Channel | undefined;
+let selected: Session | undefined;
+let current: Thread | undefined;
+let sessions: Session[] = [];
+let messages: Message[] = [];
+let messageStamp = '';
+let displayedProposal: string | undefined;
+let listStamp = '';
+let hasEarlier = false;
+let loadingEarlier = false;
+let loadedEarlier = false;
+let listScroll = 0;
+let previousScroll = 0;
+let activeOnly = false;
+let connected = false;
+let reconnecting = false;
+let refreshing = false;
+let submitting = false;
+let newChatDraft: NewChatDraft | undefined;
+let retry: ReturnType<typeof setTimeout> | undefined;
+let backoff = 1500;
+let openAttentionOnConnect = url.searchParams.get('attention') === '1';
+let openTaskFromLink = !!taskFromLink;
+let taskRequest = 0;
+const expandedGroups = new Set<string>();
+
+document.querySelectorAll<HTMLElement>('[data-icon]').forEach(node => node.append(icon(node.dataset.icon ?? '')));
+
+const errorText = (error: unknown) => error instanceof Error ? error.message : '暂时无法连接，请重试。';
+function el(tag: string, value: string, className?: string) {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  if (className) element.className = className;
+  return element;
+}
+
+function connectionState(online: boolean, detail = '') {
+  connected = online;
+  $<HTMLButtonElement>('new-chat').disabled = !online;
+  $('host-dot').classList.toggle('offline', !online);
+  $('host-text').textContent = online ? '原主机在线' : '正在连接原主机';
+  $('connection-banner').hidden = online || !detail || $('home').hidden && $('thread').hidden;
+  $('connection-banner').textContent = detail;
+  updateComposer();
+}
+
+function date(value?: string) {
+  const parsed = value ? new Date(value) : undefined;
+  return parsed && Number.isFinite(parsed.valueOf()) ? parsed : undefined;
+}
+
+function shortDate(value?: string) {
+  const parsed = date(value);
+  if (!parsed) return '';
+  if (parsed.toDateString() === new Date().toDateString()) {
+    return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(parsed);
+  }
+  return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(parsed);
+}
+
+function dayLabel(value?: string) {
+  const parsed = date(value);
+  if (!parsed) return '较早';
+  const now = new Date();
+  if (parsed.toDateString() === now.toDateString()) return '今天';
+  now.setDate(now.getDate() - 1);
+  return parsed.toDateString() === now.toDateString() ? '昨天' :
+    new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(parsed);
+}
+
+function sessionRow(session: Session) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'row';
+  const main = el('span', '', 'row-main');
+  main.append(el('span', session.title || '未命名会话', 'row-title'));
+  const names = session.research ? '研究群' : session.kind === 'group' ? '群聊' : agentName(session.agentId);
+  const context = session.project?.name ? [names, session.project.name].join(' · ') : names;
+  main.append(el('span', context, 'row-context'));
+  const right = el('span', '', 'row-side');
+  if (session.running) right.append(el('span', '运行中', 'running'));
+  else if (session.updatedAt) right.append(el('time', shortDate(session.updatedAt)));
+  button.append(avatar(session.agentId, session.members, session.kind === 'group'), main, right);
+  button.addEventListener('click', () => openThread(session));
+  return button;
+}
+
+function renderList() {
+  const query = search.value.trim().toLowerCase();
+  const running = sessions.filter(item => item.running).length;
+  $('active-count').textContent = String(running);
+  $('active-count').hidden = !running;
+  $('active-sessions').setAttribute('aria-pressed', String(activeOnly));
+  $('all-sessions').setAttribute('aria-pressed', String(!activeOnly));
+  $('filter-label').textContent = groupNames[grouping];
+  const stamp = JSON.stringify([sessions, query, grouping, activeOnly, [...expandedGroups]]);
+  if (stamp === listStamp) return;
+  listStamp = stamp;
+  const group = new Map<string, { label: string; icon: string; sessions: Session[] }>();
+  for (const session of sessions) {
+    if (activeOnly && !session.running) continue;
+    if (query && ![session.title, session.project?.name, agentName(session.agentId)].join(' ').toLowerCase().includes(query)) continue;
+    let key: string;
+    let label: string;
+    let graphic: string;
+    if (session.running) {
+      [key, label, graphic] = ['running', '正在执行', 'activity'];
+    } else if (grouping === 'date') {
+      label = dayLabel(session.updatedAt);
+      [key, graphic] = ['date:' + label, 'calendar'];
+    } else if (grouping === 'status') {
+      [key, label, graphic] = ['idle', '未运行', 'chat'];
+    } else {
+      [key, label, graphic] = ['project:' + (session.project?.id ?? ''), session.project?.name || '未归入项目', 'folder'];
+    }
+    const bucket = group.get(key) ?? { label, icon: graphic, sessions: [] };
+    bucket.sessions.push(session);
+    group.set(key, bucket);
+  }
+  const list = $('list');
+  const groups = [...group].sort(([a], [b]) => Number(b === 'running') - Number(a === 'running'));
+  list.replaceChildren(...groups.map(([key, item]) => {
+    const section = el('section', '', 'session-group' + (key === 'running' ? ' active' : ''));
+    const heading = el('h2', '', 'project-heading');
+    heading.append(icon(item.icon), el('span', item.label));
+    const rows = el('div', '', 'group-rows');
+    const visible = query || expandedGroups.has(key) ? item.sessions : item.sessions.slice(0, 7);
+    rows.append(...visible.map(sessionRow));
+    section.append(heading, rows);
+    if (visible.length < item.sessions.length) {
+      const more = el('button', '查看更多（' + (item.sessions.length - visible.length) + '）', 'more-rows');
+      more.addEventListener('click', () => { expandedGroups.add(key); renderList(); });
+      section.append(more);
+    }
+    return section;
+  }));
+  if (!groups.length) list.append(el('p', query ? '没有找到匹配的会话。' :
+    activeOnly ? '当前没有正在执行的任务。' : '原主机上暂无会话。', 'empty'));
+}
+
+function showView(view: 'home' | 'thread' | 'welcome') {
+  $('home-bar').hidden = view === 'thread';
+  $('home-actions').hidden = view !== 'home';
+  $('thread-bar').hidden = view !== 'thread';
+  $('composer-dock').hidden = view !== 'thread';
+  $('home').hidden = view !== 'home';
+  $('thread').hidden = view !== 'thread';
+  $('welcome').hidden = view !== 'welcome';
+  document.querySelector('.app')?.classList.toggle('in-thread', view === 'thread');
+}
+
+function openThread(session: Session) {
+  listScroll = scroller.scrollTop;
+  selected = session;
+  current = undefined;
+  messages = [];
+  hasEarlier = loadedEarlier = false;
+  messageStamp = '';
+  text.value = '';
+  resizeInput();
+  setFeedback('');
+  $('title').textContent = session.title || '未命名会话';
+  $('context').textContent = session.project?.name || (session.research ? '研究群' : '原主机');
+  ($('thread-location') as HTMLButtonElement).disabled = true;
+  $('messages').replaceChildren(el('p', '正在打开会话…', 'empty'));
+  $('earlier').hidden = $('run-state').hidden = $('latest').hidden = true;
+  showView('thread');
+  scroller.scrollTop = 0;
+  updateComposer();
+  void refresh();
+}
+
+function backToList() {
+  selected = current = undefined;
+  showView('home');
+  renderList();
+  scroller.scrollTop = listScroll;
+  void refresh();
+}
+
+function setFeedback(value: string) {
+  $('feedback').textContent = value;
+  $('feedback').hidden = !value;
+}
+
+function chatMessage(message: Message) {
+  const user = message.role === 'user';
+  const article = el('article', '', 'message' + (user ? ' user' : ''));
+  article.dataset.messageId = message.id;
+  if (user) {
+    article.setAttribute('aria-label', '我的消息');
+    article.textContent = message.content;
+    return article;
+  }
+  const heading = el('div', '', 'message-head');
+  heading.append(avatar(message.agent), el('span', agentName(message.agent)));
+  const rich = el('div', '', 'message-body');
+  rich.append(markdown(message.content));
+  if (!rich.textContent?.trim() && message.content) rich.textContent = message.content;
+  const footer = el('div', '', 'message-footer');
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'copy-button';
+  copy.setAttribute('aria-label', '复制回复');
+  copy.append(icon('copy'));
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(message.content);
+      copy.replaceChildren(icon('check'));
+      copy.setAttribute('aria-label', '已复制');
+      setTimeout(() => {
+        copy.replaceChildren(icon('copy'));
+        copy.setAttribute('aria-label', '复制回复');
+      }, 1600);
+    } catch { setFeedback('无法复制。可长按正文选中文字。'); }
+  });
+  const metrics = [];
+  if (typeof message.durationMs === 'number') metrics.push((message.durationMs / 1000).toFixed(1) + ' 秒');
+  if (typeof message.tokens === 'number') metrics.push(message.tokens.toLocaleString() + ' Token');
+  footer.append(copy);
+  if (metrics.length) footer.append(el('span', metrics.join(' · ')));
+  if (message.truncated) footer.append(el('span', '部分内容已省略，可在原主机查看全文。'));
+  article.append(heading, rich, footer);
+  return article;
+}
+
+function nearBottom() {
+  return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 84;
+}
+
+function jumpToLatest() {
+  scroller.scrollTop = scroller.scrollHeight;
+  $('latest').hidden = true;
+}
+
+function renderMessages(keepReadingPosition = false) {
+  const container = $('messages');
+  const stamp = JSON.stringify(messages);
+  if (stamp === messageStamp) return;
+  messageStamp = stamp;
+  const anchorTop = scroller.getBoundingClientRect().top;
+  const anchor = keepReadingPosition ? [...container.querySelectorAll<HTMLElement>('.message')].find(node => node.getBoundingClientRect().bottom > anchorTop) : undefined;
+  const anchorId = anchor?.dataset.messageId;
+  const offset = anchor?.getBoundingClientRect().top ?? 0;
+  let previousTime: Date | undefined;
+  const elements: HTMLElement[] = [];
+  for (const message of messages) {
+    const currentTime = date(message.at);
+    if (currentTime && (!previousTime || currentTime.toDateString() !== previousTime.toDateString() ||
+      currentTime.getTime() - previousTime.getTime() > 40 * 60 * 1000)) {
+      const timestamp = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(currentTime);
+      elements.push(el('time', timestamp, 'date-divider'));
+    }
+    previousTime = currentTime ?? previousTime;
+    elements.push(chatMessage(message));
+  }
+  container.replaceChildren(...(elements.length ? elements : [el('p', '还没有消息。', 'empty')]));
+  if (anchorId) {
+    const nextAnchor = elements.find(node => node.dataset.messageId === anchorId);
+    if (nextAnchor) scroller.scrollTop += nextAnchor.getBoundingClientRect().top - offset;
+  } else if (!keepReadingPosition) jumpToLatest();
+  previousScroll = scroller.scrollTop;
+}
+
+function researchWillQueue(thread: Thread | undefined): boolean {
+  const research = thread?.research;
+  return !!(research && (research.active || research.paused || research.waitingForDecision ||
+    research.pending || thread?.session.running));
+}
+
+function updateComposer() {
+  const pending = current?.research?.pending ?? 0;
+  const queueStatus = $('queue-status');
+  queueStatus.hidden = !researchWillQueue(current);
+  queueStatus.textContent = pending ? `${pending} 项排队 · 新消息将排队` : '新消息将排队';
+  send.disabled = !connected || !current || submitting || !text.value.trim() ||
+    (!current.session.research && !!current.session.running);
+  const proposal = current?.research?.proposal;
+  $('assignment-preview').hidden = !proposal;
+  if (displayedProposal !== proposal?.id) {
+    displayedProposal = proposal?.id;
+    $('assignment-changes').replaceChildren(...(proposal?.changes ?? []).map(change => {
+      const item = document.createElement('li');
+      item.append(el('span', change.label), el('span', (change.before ?? '自动分配') + ' → ' + change.after, 'caption'));
+      return item;
+    }));
+  }
+  $<HTMLButtonElement>('assignment-accept').disabled = $<HTMLButtonElement>('assignment-dismiss').disabled = !connected || submitting;
+}
+
+function showThread(result: Thread) {
+  const initial = !current;
+  const followLatest = initial || nearBottom();
+  current = result;
+  $('title').textContent = result.session.title || '未命名会话';
+  $('context').textContent = '原主机 · ' + (result.session.project?.name ||
+    (result.session.cwd === null ? '未绑定工作文件夹' : result.session.research ? '研究群' : agentName(result.session.agentId)));
+  ($('thread-location') as HTMLButtonElement).disabled = false;
+  $('research-detail').hidden = !result.session.research;
+  const running = result.research?.active || result.session.running;
+  $('run-state').hidden = !running;
+  $('run-copy').textContent = result.research?.steering ? '正在切换研究方向' : result.research?.active ? '研究进行中' : '正在处理';
+  if (loadedEarlier) {
+    const from = messages.findIndex(message => message.id === result.messages[0]?.id);
+    messages = [...messages.slice(0, from >= 0 ? from : messages.length), ...result.messages];
+  } else {
+    messages = result.messages;
+    hasEarlier = result.hasEarlier;
+  }
+  $('earlier').hidden = !hasEarlier;
+  renderMessages(!followLatest);
+  updateComposer();
+  if (followLatest) jumpToLatest();
+}
+
+async function loadEarlier() {
+  if (!selected || !messages[0] || !hasEarlier || loadingEarlier || !connected || !channel) return;
+  const id = selected.id;
+  const before = messages[0].id;
+  loadingEarlier = true;
+  try {
+    const result = await channel.call<Thread>({ action: 'session', sessionId: id, before });
+    if (selected?.id !== id || messages[0]?.id !== before) return;
+    loadedEarlier = true;
+    messages = [...result.messages, ...messages];
+    hasEarlier = result.hasEarlier;
+    $('earlier').hidden = !hasEarlier;
+    renderMessages(true);
+  } catch (error) { setFeedback(errorText(error)); }
+  finally { loadingEarlier = false; }
+}
+
+async function refresh() {
+  if (!channel || !connected || refreshing) return;
+  refreshing = true;
+  const id = selected?.id;
+  try {
+    if (id) {
+      const result = await channel.call<Thread>({ action: 'session', sessionId: id });
+      renderAttentionCount(result.attentionCount);
+      if (selected?.id === id) showThread(result);
+    } else {
+      const result = await channel.call<{ sessions: Session[]; attentionCount?: number; canStartChat?: boolean }>({ action: 'overview' });
+      renderAttentionCount(result.attentionCount);
+      $('new-chat').hidden = result.canStartChat !== true;
+      if (!selected) {
+        sessions = result.sessions;
+        showView('home');
+        renderList();
+      }
+    }
+  } catch (error) {
+    connectionState(false, errorText(error));
+    channel?.socket.close();
+  } finally {
+    refreshing = false;
+    if (selected?.id !== id) void refresh();
+  }
+}
+
+async function connect() {
+  if (reconnecting || connected) return;
+  clearTimeout(retry);
+  const pairing = invitation;
+  const device = pairing ?? savedDevice();
+  if (!connectId.test(host) || !device) {
+    showView('welcome');
+    return;
+  }
+  reconnecting = true;
+  $('retry').hidden = true;
+  const progress = pairing ? '正在安全配对…' : '正在连接原主机…';
+  $('welcome-copy').textContent = progress;
+  connectionState(false, progress);
+  let connection: Channel | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (!globalThis.crypto?.subtle) throw new Error('当前浏览器无法进行加密配对，请用系统浏览器打开配对链接。');
+    const next = connection = new Channel(device);
+    channel = next;
+    const result = await Promise.race([
+      next.open().then(() => pairing ? next.call<{ device: ConnectDeviceKey }>({ action: 'pair' }) : undefined),
+      new Promise<never>((_resolve, reject) => {
+        deadline = setTimeout(() => reject(new ConnectTimeout('连接原主机超时。')), 18_000);
+      }),
+    ]);
+    if (result) {
+      localStorage.setItem(storageKey, JSON.stringify(result.device));
+      localStorage.setItem('clab-connect-host', host);
+      invitation = undefined;
+    }
+    $('welcome-copy').textContent = '正在加载会话…';
+    backoff = 1500;
+    connectionState(true);
+    next.socket.addEventListener('close', () => {
+      if (next !== channel) return;
+      const detail = '连接断开，正在重连…';
+      connectionState(false, detail);
+      $('welcome-copy').textContent = detail;
+      $('retry').hidden = false;
+      if (!document.hidden) retry = setTimeout(() => void connect(), backoff);
+    }, { once: true });
+    void refresh();
+    if (taskFromLink && openTaskFromLink) {
+      openTaskFromLink = false;
+      void showProjectTask(taskFromLink);
+    } else if (openAttentionOnConnect) {
+      openAttentionOnConnect = false;
+      url.searchParams.delete('attention');
+      history.replaceState(null, '', url);
+      void showAttention();
+    }
+  } catch (error) {
+    connection?.socket.close();
+    const needsFreshPairing = pairing && (error instanceof ConnectTimeout || errorText(error) === '配对码已失效。');
+    const detail = needsFreshPairing
+      ? '配对未完成。请在电脑上的 Clab 生成新二维码后再扫码。'
+      : error instanceof DOMException && error.name === 'SecurityError'
+        ? '当前浏览器阻止了配对连接，请用系统浏览器打开配对链接。'
+        : errorText(error);
+    connectionState(false, detail);
+    $('welcome-copy').textContent = detail;
+    $('retry').hidden = false;
+    if (needsFreshPairing && savedDevice()) {
+      invitation = undefined;
+      retry = setTimeout(() => void connect(), 0);
+    } else if (!invitation && !document.hidden) {
+      retry = setTimeout(() => void connect(), backoff);
+      backoff = Math.min(30_000, backoff * 2);
+    }
+  } finally { clearTimeout(deadline); reconnecting = false; }
+}
+
+function showSheet(title: string, ...content: Node[]) {
+  $('sheet-title').textContent = title;
+  $('sheet-content').replaceChildren(...content);
+  if (!sheet.open) sheet.showModal();
+}
+
+async function showNewChat() {
+  if (!channel || !connected) return;
+  const draft = newChatDraft ??= { sessionId: uuidv4(), agentId: '', text: '' };
+  const form = document.createElement('form');
+  form.className = 'new-chat-form';
+  const agent = document.createElement('select');
+  agent.setAttribute('aria-label', 'Agent');
+  agent.required = true;
+  agent.disabled = true;
+  agent.append(new Option('选择 Agent', ''));
+  const agentLabel = el('label', 'Agent');
+  agentLabel.append(agent);
+  const message = document.createElement('textarea');
+  message.setAttribute('aria-label', '第一条消息');
+  message.rows = 3;
+  message.maxLength = 20000;
+  message.required = true;
+  message.value = draft.text;
+  message.placeholder = '输入第一条消息';
+  const messageLabel = el('label', '第一条消息');
+  messageLabel.append(message);
+  const button = el('button', '发送', 'primary') as HTMLButtonElement;
+  const feedback = el('p', '正在读取原主机的 Agent…', 'caption');
+  feedback.setAttribute('role', 'status');
+  const updateButton = () => { button.disabled = agent.disabled || !agent.value || !message.value.trim(); };
+  form.append(agentLabel, messageLabel, button, feedback);
+  form.addEventListener('input', () => {
+    draft.agentId = agent.value;
+    draft.text = message.value;
+    updateButton();
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (button.disabled || !channel || !connected) return;
+    draft.agentId = agent.value;
+    draft.text = message.value;
+    agent.disabled = message.disabled = true;
+    updateButton();
+    feedback.textContent = '正在发送…';
+    try {
+      const result = await channel.call<{ session: Session }>({ action: 'new-chat', ...draft });
+      newChatDraft = undefined;
+      if (form.isConnected && sheet.open) {
+        sheet.close();
+        openThread(result.session);
+      } else void refresh();
+    } catch (error) {
+      feedback.textContent = errorText(error);
+    } finally {
+      agent.disabled = message.disabled = false;
+      updateButton();
+    }
+  });
+  updateButton();
+  showSheet('新建会话', form);
+  try {
+    const { agents } = await channel.call<{ agents: { id: string; name: string }[] }>({ action: 'chat-agents' });
+    for (const item of agents) agent.append(new Option(item.name, item.id));
+    const defaultAgent = agents.length === 1 ? agents[0].id : '';
+    agent.value = agents.some(item => item.id === draft.agentId) ? draft.agentId : defaultAgent;
+    draft.agentId = agent.value;
+    agent.disabled = !agents.length;
+    feedback.textContent = agents.length ? '' : '原主机暂时没有可用的 Agent。';
+    updateButton();
+  } catch (error) {
+    feedback.textContent = errorText(error);
+  }
+}
+
+function renderAttentionCount(count = 0) {
+  for (const id of ['attention-count', 'thread-attention-count']) {
+    const badge = $(id);
+    badge.textContent = String(count);
+    badge.hidden = count === 0;
+  }
+}
+
+async function submitAttention(input: object, card: HTMLElement) {
+  const controls = [...card.querySelectorAll<HTMLButtonElement>('button')];
+  controls.forEach(button => { button.disabled = true; });
+  const feedback = card.querySelector<HTMLElement>('[role="status"]')!;
+  try {
+    if (!channel || !connected) throw new Error('请先连接原主机。');
+    await channel.call(input);
+    await showAttention();
+    void refresh();
+  } catch (error) {
+    feedback.textContent = errorText(error);
+  } finally { controls.forEach(button => { button.disabled = false; }); }
+}
+
+function attentionCard(title: string, question: string, details?: string) {
+  const card = el('article', '', 'attention-card');
+  card.append(el('p', title, 'caption'), el('h3', question));
+  if (details) card.append(el('p', details, 'sheet-note'));
+  const feedback = el('p', '', 'caption');
+  feedback.setAttribute('role', 'status');
+  card.append(feedback);
+  return card;
+}
+
+async function showAttention() {
+  showSheet('待处理', el('p', '正在检查原主机…', 'sheet-note'));
+  try {
+    if (!channel || !connected) throw new Error('请先连接原主机。');
+    const result = await channel.call<Attention>({ action: 'attention' });
+    if (!sheet.open || $('sheet-title').textContent !== '待处理') return;
+    renderAttentionCount(result.count);
+    const cards: Node[] = [];
+    for (const task of result.projectTasks ?? []) {
+      const card = attentionCard(task.projectName, task.title, task.status === 'failed' ? '执行失败' : '结果待审查');
+      card.append(option('查看原任务', false, () => void showProjectTask(task.id), false, false));
+      cards.push(card);
+    }
+    for (const request of result.permissions) {
+      const card = attentionCard(request.sessionTitle, agentName(request.agentId) + ' 请求使用 ' + request.toolName, request.inputSummary);
+      const actions = el('div', '', 'assignment-actions');
+      for (const choice of request.options) {
+        actions.append(option(choice.kind === 'allow_once' ? '仅允许这次' : '拒绝', false, () => {
+          const input = { action: 'answer-permission', sessionId: request.sessionId, requestId: request.requestId, optionId: choice.id };
+          void submitAttention(input, card);
+        }, false, false));
+      }
+      if (!request.options.length) card.append(el('p', '请到原主机处理。', 'sheet-note'));
+      card.append(actions);
+      cards.push(card);
+    }
+    for (const { sessionId, sessionTitle, decision } of result.research) {
+      const card = attentionCard(sessionTitle, decision.question, decision.reason);
+      const form = document.createElement('form');
+      const answer = document.createElement('textarea');
+      answer.required = true;
+      answer.maxLength = 1000;
+      answer.rows = 2;
+      answer.placeholder = '填写答复';
+      answer.setAttribute('aria-label', '答复');
+      for (const choice of decision.options) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'filter-button';
+        button.textContent = choice;
+        button.addEventListener('click', () => { answer.value = choice; answer.focus(); });
+        form.append(button);
+      }
+      const submit = document.createElement('button');
+      submit.className = 'primary';
+      submit.textContent = '答复并继续';
+      form.append(answer, submit);
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (answer.value.trim()) void submitAttention({
+          action: 'answer-attention', sessionId, decisionId: decision.id, text: answer.value.trim(),
+        }, card);
+      });
+      card.append(form);
+      cards.push(card);
+    }
+    if (!cards.length) cards.push(el('p', '没有待处理事项。', 'sheet-note'));
+    const notificationFeedback = el('p', '', 'caption');
+    notificationFeedback.setAttribute('role', 'status');
+    const notify = option(result.notificationsEnabled ? '关闭手机通知' : '开启手机通知', false,
+      () => void configureNotifications(notify, notificationFeedback, !result.notificationsEnabled), false, false);
+    showSheet('待处理', ...cards, notify, notificationFeedback);
+  } catch (error) {
+    if ($('sheet-title').textContent === '待处理' && sheet.open) showSheet('待处理', el('p', errorText(error), 'sheet-note'));
+  }
+}
+
+async function showProjectTask(taskId: string) {
+  const request = ++taskRequest;
+  showSheet('项目任务', el('p', '正在读取原任务…', 'sheet-note'));
+  try {
+    if (!channel || !connected) throw new Error('请先连接原主机。');
+    const task = await channel.call<ConnectProjectTask>({ action: 'project-task', taskId });
+    if (request === taskRequest && sheet.open && $('sheet-title').textContent === '项目任务') renderProjectTask(task);
+  } catch (error) {
+    if (request === taskRequest && sheet.open && $('sheet-title').textContent === '项目任务') {
+      showSheet('项目任务', el('p', errorText(error), 'sheet-note'));
+    }
+  }
+}
+
+function renderProjectTask(task: ConnectProjectTask) {
+  const { run } = task;
+  const status = { running: '正在执行', review: '待验收', failed: '执行失败', accepted: '已验收' }[run.status];
+  const card = attentionCard(task.projectName, task.title, `${status} · ${agentName(run.agentId)}`);
+  for (const content of [run.progress, run.error, run.result === run.error ? null : run.result]) {
+    if (!content) continue;
+    const line = el('p', content, 'sheet-note');
+    line.style.whiteSpace = 'pre-wrap';
+    line.style.overflowWrap = 'anywhere';
+    card.append(line);
+  }
+  if (run.fileCount) card.append(el('p', `${run.fileCount} 个文件有改动`, 'caption'));
+  const feedback = el('p', '', 'caption');
+  feedback.setAttribute('role', 'status');
+  const actions = el('div', '', 'assignment-actions');
+  if (run.sessionId) actions.append(option('打开执行会话', false, async () => {
+    try {
+      if (!channel || !connected) throw new Error('请先连接原主机。');
+      const known = sessions.find(session => session.id === run.sessionId);
+      const session = known ?? (await channel.call<Thread>({ action: 'session', sessionId: run.sessionId })).session;
+      sheet.close();
+      openThread(session);
+    } catch (error) { feedback.textContent = errorText(error); }
+  }, false, false));
+  if (run.status === 'running') actions.append(option('刷新进度', false, () => void showProjectTask(task.id), false, false));
+  const form = document.createElement('form');
+  const note = document.createElement('textarea');
+  const submit = document.createElement('button');
+  async function change(action: 'project-task-accept' | 'project-task-continue', button: HTMLButtonElement) {
+    if (button.disabled) return;
+    for (const actionButton of card.querySelectorAll('button')) actionButton.disabled = true;
+    try {
+      if (!channel || !connected) throw new Error('请先连接原主机。');
+      const next = await channel.call<ConnectProjectTask>({ action, taskId: task.id, runId: run.id, note: note.value.trim() });
+      if (sheet.open && sheet.contains(card)) renderProjectTask(next);
+      void refresh();
+    } catch (error) { feedback.textContent = errorText(error); }
+    finally { for (const actionButton of card.querySelectorAll('button')) actionButton.disabled = false; }
+  }
+  if (run.status === 'review') {
+    const accept = option('确认验收', false, () => void change('project-task-accept', accept), false, false);
+    actions.append(accept);
+  }
+  card.append(actions);
+  if (run.status === 'failed' || run.status === 'review') {
+    note.maxLength = 6000;
+    note.rows = 3;
+    note.required = run.status === 'review';
+    note.placeholder = run.status === 'review' ? '写下要修改的地方' : '补充要求（可选）';
+    note.setAttribute('aria-label', '补充要求');
+    submit.className = 'primary';
+    submit.textContent = run.status === 'review' ? '交回 Agent 处理' : '接着执行';
+    form.append(note, submit);
+    form.addEventListener('submit', event => { event.preventDefault(); void change('project-task-continue', submit); });
+    card.append(form);
+  }
+  card.append(feedback);
+  showSheet('项目任务', card);
+}
+
+async function configureNotifications(button: HTMLButtonElement, feedback: HTMLElement, enable: boolean) {
+  button.disabled = true;
+  try {
+    if (!channel || !connected) throw new Error('请先连接原主机。');
+    if (!enable) {
+      await channel.call({ action: 'push-subscription', subscription: null });
+      if ('serviceWorker' in navigator) {
+        const registration = await navigator.serviceWorker.getRegistration();
+        const subscription = await registration?.pushManager?.getSubscription();
+        await subscription?.unsubscribe();
+      }
+      await showAttention();
+      return;
+    }
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      throw new Error('此浏览器暂不支持手机通知。iPhone 请将 Clab 添加到主屏幕后打开。');
+    }
+    if (await Notification.requestPermission() !== 'granted') throw new Error('请在系统或浏览器设置中允许 Clab 通知。');
+    const registration = await navigator.serviceWorker.register('/sw.js');
+    const active = registration.active ? registration : await navigator.serviceWorker.ready;
+    const settings = await channel.call<{ publicKey: string }>({ action: 'push-settings' });
+    const existing = await active.pushManager.getSubscription();
+    const subscription = existing ?? await active.pushManager.subscribe({
+      userVisibleOnly: true, applicationServerKey: settings.publicKey,
+    });
+    await channel.call({ action: 'push-subscription', subscription: subscription.toJSON() });
+    await showAttention();
+  } catch (error) { feedback.textContent = errorText(error); }
+  finally { button.disabled = false; }
+}
+
+function option(label: string, selectedOption: boolean, action: () => void, disabled = false, closeOnClick = true) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'sheet-option';
+  button.disabled = disabled;
+  button.setAttribute('aria-pressed', String(selectedOption));
+  button.append(el('span', label));
+  if (selectedOption) button.append(icon('check'));
+  button.addEventListener('click', () => {
+    if (closeOnClick) sheet.close();
+    action();
+  });
+  return button;
+}
+
+function resizeInput() {
+  const atEnd = nearBottom();
+  text.style.height = 'auto';
+  text.style.height = Math.min(132, text.scrollHeight) + 'px';
+  if (atEnd && selected) jumpToLatest();
+}
+
+$('filter').addEventListener('click', () => {
+  showSheet('分组方式', ...(['project', 'date', 'status'] as const).map(value =>
+    option(groupNames[value], grouping === value, () => {
+      grouping = value;
+      localStorage.setItem('clab-connect-grouping', value);
+      renderList();
+    })));
+});
+$('connection').addEventListener('click', () => {
+  showSheet('连接与设备', el('p', connected ? '原主机在线' : '原主机尚未连接', 'sheet-note'),
+    option(connected ? '刷新会话' : '重新连接', false, () => void (connected ? refresh() : connect())));
+});
+$('new-chat').addEventListener('click', () => void showNewChat());
+$('research-detail').addEventListener('click', () => {
+  const research = current?.research;
+  const id = selected?.id;
+  if (!research || !id) return;
+  const status = research.steering ? '正在切换方向' : research.active ? '研究进行中' :
+    research.status === 'complete' ? '研究已完成' : '研究任务';
+  const content = [el('p', status, 'sheet-note')];
+  if (research.goal) content.push(el('p', research.goal, 'sheet-note'));
+  if (research.pending) content.push(el('p', research.pending + ' 项任务排队', 'caption'));
+  if (research.active && !research.steering) content.push(option('纠正方向', false, () => showResearchCorrection(id), false, false));
+  showSheet('研究详情', ...content);
+});
+
+function showResearchCorrection(id: string) {
+  const form = document.createElement('form');
+  form.className = 'research-correction';
+  const direction = document.createElement('textarea');
+  direction.required = true;
+  direction.maxLength = 20000;
+  direction.rows = 3;
+  direction.setAttribute('aria-label', '新的研究方向');
+  direction.placeholder = '输入新的研究方向';
+  const submit = el('button', '提交纠正方向', 'primary') as HTMLButtonElement;
+  const feedback = el('p', '', 'caption');
+  feedback.setAttribute('role', 'status');
+  form.append(direction, submit, feedback);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!direction.value.trim() || selected?.id !== id || !connected || !channel || submitting) return;
+    submitting = submit.disabled = true;
+    updateComposer();
+    try {
+      await channel.call({ action: 'follow-up', sessionId: id, text: direction.value, mode: 'steer' });
+      if (selected?.id === id) {
+        if (form.isConnected) sheet.close();
+        setFeedback('已提交方向修正。');
+        void refresh();
+      }
+    } catch (error) {
+      feedback.textContent = errorText(error);
+    } finally {
+      submitting = submit.disabled = false;
+      updateComposer();
+    }
+  });
+  showSheet('纠正方向', el('p', '提交后，本轮研究会按新方向重新规划。', 'sheet-note'), form);
+}
+$('thread-location').addEventListener('click', () => {
+  if (!current) return;
+  const { title, cwd, kind } = current.session;
+  const location = cwd === undefined ? '原主机尚未提供完整路径' : cwd ||
+    (kind === 'group' ? '未绑定，可在电脑的群聊设置中选择。' : '未绑定');
+  showSheet('会话位置', el('h3', '聊天记录'), el('p', '原主机的 Clab → ' + (title || '未命名会话'), 'sheet-note'),
+    el('h3', '工作文件夹'), el('p', location, 'sheet-note'));
+});
+async function decideAssignment(decision: AssignmentDecision) {
+  const proposal = current?.research?.proposal;
+  const id = selected?.id;
+  if (!id || !proposal || !channel || !connected || submitting) return;
+  submitting = true;
+  setFeedback('');
+  updateComposer();
+  try {
+    const result = await channel.call<{ proposal: ResearchAssignmentProposal | null }>({
+      action: 'assignment-decision', sessionId: id, proposalId: proposal.id, decision,
+    });
+    if (selected?.id === id && current?.research) {
+      current.research.proposal = result.proposal;
+      setFeedback(decision === 'accept' ? '已设为本群默认。' : '已取消分工变更。');
+    }
+  } catch (error) {
+    if (selected?.id === id) setFeedback(errorText(error));
+  } finally {
+    submitting = false;
+    updateComposer();
+    if (selected?.id === id) void refresh();
+  }
+}
+$('assignment-accept').addEventListener('click', () => void decideAssignment('accept'));
+$('assignment-dismiss').addEventListener('click', () => void decideAssignment('dismiss'));
+$('close-sheet').addEventListener('click', () => sheet.close());
+sheet.addEventListener('click', event => {
+  if (event.target !== sheet) return;
+  const b = sheet.getBoundingClientRect();
+  if (event.clientX < b.left || event.clientX > b.right || event.clientY < b.top || event.clientY > b.bottom) sheet.close();
+});
+$('toggle-search').addEventListener('click', () => {
+  const opening = $('search-box').hidden;
+  $('search-box').hidden = !opening;
+  $('toggle-search').setAttribute('aria-expanded', String(opening));
+  if (opening) search.focus();
+  else { search.value = ''; renderList(); }
+});
+search.addEventListener('input', renderList);
+$('all-sessions').addEventListener('click', () => { activeOnly = false; renderList(); });
+$('active-sessions').addEventListener('click', () => { activeOnly = true; renderList(); });
+$('back').addEventListener('click', backToList);
+$('retry').addEventListener('click', () => void connect());
+$('attention').addEventListener('click', () => void showAttention());
+$('thread-attention').addEventListener('click', () => void showAttention());
+$('earlier').addEventListener('click', () => void loadEarlier());
+$('latest').addEventListener('click', jumpToLatest);
+scroller.addEventListener('scroll', () => {
+  if (!selected) return;
+  const at = scroller.scrollTop;
+  if (at < previousScroll && at < 36) void loadEarlier();
+  previousScroll = at;
+  $('latest').hidden = nearBottom();
+}, { passive: true });
+text.addEventListener('input', () => { resizeInput(); updateComposer(); });
+composer.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (send.disabled || !selected || !channel) return;
+  const id = selected.id;
+  const value = text.value;
+  const queueOnOlderHost = !current?.research?.automaticSend && researchWillQueue(current);
+  const action = queueOnOlderHost ? 'follow-up' : 'send';
+  const mode = queueOnOlderHost ? 'queue' : 'auto';
+  submitting = true;
+  updateComposer();
+  setFeedback('正在提交…');
+  try {
+    const result = await channel.call<{ queued?: boolean }>({ action, sessionId: id, text: value, mode });
+    if (selected?.id === id) {
+      if (text.value === value) text.value = '';
+      resizeInput();
+      setFeedback((result?.queued ?? queueOnOlderHost) ? '已加入研究队列。' : '原主机已接收。');
+      jumpToLatest();
+      void refresh();
+    }
+  } catch (error) {
+    if (selected?.id === id) setFeedback(errorText(error));
+  } finally {
+    submitting = false;
+    updateComposer();
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) void (connected ? refresh() : connect());
+});
+window.visualViewport?.addEventListener('resize', () => {
+  const viewport = window.visualViewport;
+  if (!viewport || viewport.scale !== 1) return;
+  const atEnd = !!selected && nearBottom();
+  document.documentElement.style.setProperty('--app-height', Math.round(viewport.height) + 'px');
+  if (atEnd) jumpToLatest();
+});
+setInterval(() => { if (!document.hidden && connected) void refresh(); }, 5000);
+void connect();
+

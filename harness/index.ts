@@ -25,6 +25,7 @@
 import { once } from 'node:events';
 import { startServer, shutdown } from '../server/index.js';
 import { HANDSHAKE_PREFIX, CLAB_STDIN_PIPE_ENV } from '../shared/harness-protocol.js';
+import { recordStartup, startupErrorFields } from '../electron/startup-log.js';
 
 async function main(): Promise<void> {
   const srv = startServer();
@@ -67,6 +68,7 @@ if (process.env[CLAB_STDIN_PIPE_ENV] === '1' && process.stdin) {
 }
 
 void main().catch(err => {
+  recordStartup('harness_start_error', { parentPid: process.ppid, ...startupErrorFields(err) });
   console.error('[Harness] 启动失败:', err);
   process.exit(1);
 });

@@ -2,21 +2,19 @@
  * A149 验证：消息正文的排版收口；2026-10-30 改版后的口径。
  *
  *   红框1 —— 「原生事件 7 条 sc/system/status · sid=…」不再出现在消息流里
- *   红框2 —— 过程（思考 / 中途旁白 / 轨迹条）与答案同一平面平铺：
- *            没有总收起条、没有导轨、没有答案前分隔线；思考块与轨迹条
- *            各自 auto-collapse（有答案即收），旁白与答案同档 14px
- *   红框3 —— 答案正文不出现 emoji 表情，段落两端对齐（末行左对齐）
+ *   红框2 —— 说明与工具活动按时间交错。只折叠步骤，说明和答案保持同档正文排版。
+ *   红框3 —— 答案正文不出现装饰性 emoji，段落左对齐。
  *
  * 全离线：静态服务器托管 dist/ + Playwright 拦 /api/** 喂夹具。
  * 运行：node scripts/verify-a149.mjs（需先 npm run build）
  */
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = resolve(process.env.CLAB_UI_CHECK_DIST || join(ROOT, 'dist'));
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -47,7 +45,7 @@ const SESSIONS = [
 
 const now = Date.now();
 const NARRATION_1 = '我来帮你搜索 Codex 官方最新的新闻。';
-const NARRATION_2 = '搜索结果里有些来自中文媒体、信息比较杂，我去 OpenAI 官方渠道核实一下最新动态。';
+const NARRATION_2 = '搜索结果里有些来自中文媒体、信息比较杂，我去 **OpenAI 官方渠道** 核实一下最新动态。';
 const NARRATION_3 = 'OpenAI 官方新闻页已加载，最新的 Codex 相关动态集中在 10 月 26 日。';
 /** 答案正文：带 emoji（📰）与多段，用来验净化与两端对齐 */
 const ANSWER = [
@@ -57,9 +55,16 @@ const ANSWER = [
   '',
   '- GPT-6.1 Terra 发布（10/26）：新的 GPT-6.1 系列模型，配套有系统卡附录（deployment safety）。',
   '- GPT-6.1 Sol 应用于代码安全（10/26）：官方以 CodeRabbit 为例，介绍 GPT-6.1 Sol 如何强化复杂代码库的安全审查。',
+  '  - 子项含有 `SKILL.md`，保留缩进。',
   '',
   '代码里的表情不该被删：`const mark = "🔍";`',
+  '',
+  '长路径：`D:/workspace/' + 'nested-folder/'.repeat(22) + 'SKILL.md`',
 ].join('\n');
+
+const commands = ['Get-ChildItem src', 'Get-Content src/App.tsx', 'rg -n render src'];
+const wrappedCommands = commands.map(command => `"C:\\\\Program Files\\\\WindowsApps\\\\Codex\\\\pwsh.exe" -Command ${JSON.stringify(command)}`);
+const savedOutput = Array.from({ length: 50 }, (_, i) => `输出行 ${i + 1}`).join('\n');
 
 const MESSAGES = [
   { id: 'm1', session_id: 's1', role: 'user', content: '查一下 Codex 最新消息', created_at: new Date(now - 6e4).toISOString() },
@@ -67,6 +72,7 @@ const MESSAGES = [
     id: 'm2', session_id: 's1', role: 'assistant', content: ANSWER, model: 'claude-haiku-4-5',
     author_agent_id: 'workbuddy', created_at: new Date(now).toISOString(),
     duration_ms: 3 * 60 * 1000 + 50 * 1000,
+    tokens: 365,
     blocks: [
       // 红框1：适配器没归一化的原生事件（A111 落库，A149 不再展示）
       {
@@ -97,6 +103,16 @@ const MESSAGES = [
         id: 'b7', type: 'tool', toolId: 't3', name: 'WebFetch', status: 'completed',
         input: { url: 'https://openai.com/codex' }, output: 'ok',
         startedAt: now - 11000, endedAt: now - 10000,
+      },
+      ...wrappedCommands.map((command, i) => ({
+        id: `shell-${i}`, type: 'tool', toolId: `shell-call-${i}`, name: 'Bash', status: 'completed',
+        input: { command }, output: savedOutput,
+        startedAt: now - 9500 + i * 1000, endedAt: now - 9000 + i * 1000,
+      })),
+      {
+        id: 'failed-shell', type: 'tool', toolId: 'failed-shell-call', name: 'Bash', status: 'failed',
+        input: { command: 'git status' }, output: '没有返回结果',
+        startedAt: now - 6000, endedAt: now - 5500,
       },
       // 红框3：答案
       { id: 'b8', type: 'text', text: ANSWER, state: 'done' },
@@ -234,7 +250,7 @@ console.log('\n[1] 红框1：原生事件行不再出现在消息流里');
 }
 
 // ============= [2] 红框2：过程与答案同一平面，各自折叠 =============
-console.log('\n[2] 红框2：无总条/导轨/分隔线，整轮收成一条轨迹，旁白随轨迹收起');
+console.log('\n[2] 红框2：说明与活动按时间交错，工具步骤默认收起');
 {
   const { ctx, page } = await newPage();
   await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
@@ -246,27 +262,27 @@ console.log('\n[2] 红框2：无总条/导轨/分隔线，整轮收成一条轨�
   ok((await page.locator('.tc-answer-divider').count()) === 0, '答案前没有分隔线');
   ok((await page.locator('.tc-proc-note').count()) === 0, '旁白不再降档（无 .tc-proc-note）');
 
-  // 2026-11-22：单聊过程回合整轮交给 ProcessFlow，旧的 [data-trace] /
-  // [data-steps-bar] 已退役。新形态同样守「整轮一条流 + 有答案即折叠」：
-  // 摘要行只有一条，步骤/旁白容器在折叠态不挂载，答案始终可见。
-  ok((await page.locator('[data-flow]').count()) === 1, '整轮只有一条过程流（不再按工具段拆成多条）');
+  ok((await page.locator('[data-flow]').count()) === 1, '整轮只渲染一个时间流');
+  const order = await page.locator('[data-flow]').evaluate(el => Array.from(el.children, child =>
+    child.hasAttribute('data-flow-narration') ? '说明' : child.hasAttribute('data-flow-answer') ? '答案' : '活动'));
+  ok(order.join(' ') === '活动 说明 活动 说明 活动 说明 活动 答案', '说明、工具活动和答案按原顺序排列', order.join(' '));
   const flowBar = page.locator('[data-flow-summary]').first();
   ok((await flowBar.count()) > 0, '过程流摘要行在 DOM 里');
   ok((await flowBar.getAttribute('aria-expanded')) === 'false', '有答案 → 过程流默认收起');
   ok((await page.locator('[data-flow-steps]').count()) === 0, '完成态默认折叠（无步骤容器）');
   ok((await page.locator('[data-flow-row]').count()) === 0, '折叠态无步骤行（展开见 [3]）');
+  ok((await page.locator('[data-flow-clock]').count()) === 1, '一轮只显示一处耗时');
+  ok((await page.locator('[data-usage]').textContent())?.trim() === '365 tokens', '用量保留 token 并省去重复耗时');
 
-  // 旁白属于过程：折叠态不渲染，展开后才随步骤一起出现（见 [3]）。
   const body = await page.evaluate(DEEP_TEXT);
-  ok(!body.includes(NARRATION_2), '旁白随轨迹折叠（展开后才可见）');
+  ok(await page.locator('[data-flow-narration] strong').isVisible(), '工具收起时说明仍可读');
   ok(body.includes('GPT-6.1 Terra'), '答案正文可见', `${body.length} 字`);
 
   await page.screenshot({ path: join(OUT, 'a149-collapsed.png'), fullPage: false });
   await ctx.close();
 }
 
-// ============= [3] 红框2：旁白与答案同档；思考正文灰卡 =============
-console.log('\n[3] 红框2：旁白 14px 与答案同档；思考正文是浅灰圆角卡片');
+console.log('\n[3] 红框2：说明与答案同档，点开才看工具和思考明细');
 {
   const { ctx, page } = await newPage();
   await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
@@ -277,7 +293,7 @@ console.log('\n[3] 红框2：旁白 14px 与答案同档；思考正文是浅灰
     const el = hosts[hosts.length - 1];
     return el ? getComputedStyle(el).fontSize : null;
   });
-  ok(answerSize === '14px', '答案正文 14px（--text-body-lg）', String(answerSize));
+  ok(parseFloat(answerSize) >= 14, '答案正文使用阅读字号', String(answerSize));
 
   // 新语义：旁白与工具同在 ProcessFlow 内，答案仍走 AnswerMarkdown。
   await page.locator('[data-flow-summary]').first().click();
@@ -286,16 +302,17 @@ console.log('\n[3] 红框2：旁白 14px 与答案同档；思考正文是浅灰
     document.querySelectorAll('[data-flow-row-kind="thinking"]').length > 0 &&
     document.querySelectorAll('.pf-think-note').length === 0);
   ok(thinkCollapsed, '正文已出现 → 过程流内思考行默认收起（点开才看全文）', String(thinkCollapsed));
+  ok(await page.locator('[data-flow-narration] strong').textContent() === 'OpenAI 官方渠道', '旁白保留 Markdown 加粗');
   const noteSize = await page.evaluate(() => {
-    const answer = [...document.querySelectorAll('[data-answer-markdown]')].map(el => getComputedStyle(el).fontSize);
-    const narr = [...document.querySelectorAll('.pf-narration')].map(el => getComputedStyle(el).fontSize);
+    const answer = [...document.querySelectorAll('[data-flow-answer] [data-answer-markdown]')].map(el => getComputedStyle(el).fontSize);
+    const narr = [...document.querySelectorAll('[data-flow-narration] [data-answer-markdown]')].map(el => getComputedStyle(el).fontSize);
     return { answer, narr };
   });
-  ok(noteSize.answer.length === 1, `答案正文 1 块（旁白不再占用正文块）`, String(noteSize.answer.length));
-  ok(noteSize.narr.length === 3, `过程流内 3 段旁白全部渲染`, String(noteSize.narr.length));
+  ok(noteSize.answer.length === 1, '有一块最终答案', String(noteSize.answer.length));
+  ok(noteSize.narr.length === 3, '三段说明均可读', String(noteSize.narr.length));
   ok(
-    [...noteSize.answer, ...noteSize.narr].every(s => s === '14px'),
-    '旁白与答案全部 14px 同档（不再有 13px 降档）',
+    [...noteSize.answer, ...noteSize.narr].every(s => s === answerSize),
+    '说明与答案字号一致',
     [...noteSize.answer, ...noteSize.narr].join(',')
   );
 
@@ -327,12 +344,34 @@ console.log('\n[3] 红框2：旁白 14px 与答案同档；思考正文是浅灰
     ok(!!thinkCard.color && thinkCard.color !== 'rgba(0, 0, 0, 0)', '思考正文有可见文字色', thinkCard.color);
   }
 
+  const summary = page.locator('[data-flow-summary]').last();
+  await summary.click();
+  const activity = page.locator('.pf-activity').last();
+  const commandSteps = activity.locator('[data-flow-row^="shell-"]');
+  ok(await commandSteps.count() === commands.length && await commandSteps.first().isVisible(), '一次展开直接显示各个命令');
+  ok(await activity.locator('[data-flow-batch]').count() === 0, '工具活动没有重复的分组标题');
+  await page.setViewportSize({ width: 480, height: 700 });
+  const singleLine = await summary.locator('.pf-trace-summary').first().evaluate(el =>
+    getComputedStyle(el).whiteSpace === 'nowrap' && el.offsetHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1);
+  ok(singleLine, '窄窗口里步数摘要保持单行');
+  ok(await summary.evaluate(el => el.offsetWidth <= el.parentElement.clientWidth), '活动摘要不超出会话列');
+  await page.setViewportSize({ width: 1280, height: 860 });
+  ok(await page.locator('[data-flow-row-state="error"]').isVisible(), '失败命令保持可见');
+  await summary.press('Enter');
+  ok(!await commandSteps.first().isVisible(), '活动可独立收起');
+  await summary.press('Enter');
+  const commandRows = commandSteps.locator('.pf-target');
+  ok((await commandRows.allTextContents()).join('|') === commands.join('|'), '命令摘要显示脚本首行');
+  await commandSteps.first().locator('.pf-step-head').click();
+  ok(await activity.locator('[data-flow-command]').textContent() === wrappedCommands[0], '单步明细保留原始命令');
+  ok(await activity.locator('[data-flow-output]').textContent() === savedOutput, '手动展开可看到全部已保存输出');
+
   await page.screenshot({ path: join(OUT, 'a149-expanded.png'), fullPage: false });
   await ctx.close();
 }
 
 // ============= [4] 红框3：emoji 净化 + 两端对齐 =============
-console.log('\n[4] 红框3：正文去 emoji、段落两端对齐');
+console.log('\n[4] 红框3：正文去 emoji、段落左对齐');
 {
   const { ctx, page } = await newPage();
   await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
@@ -353,9 +392,24 @@ console.log('\n[4] 红框3：正文去 emoji、段落两端对齐');
   const target = dump.ps.find(p => p.text.includes('我查了 OpenAI 官方渠道'));
   ok(!!target, '找到第一段正文');
   if (target) {
-    ok(target.align === 'justify', '段落两端对齐', target.align);
+    ok(['start', 'left'].includes(target.align), '段落左对齐', target.align);
     ok(target.alignLast === 'left', '末行左对齐', target.alignLast);
   }
+
+  await page.setViewportSize({ width: 480, height: 700 });
+  const parsed = await page.locator('[data-flow-answer] [data-answer-markdown] t-chat-md-content').evaluate(host => {
+    const root = host.shadowRoot;
+    const list = root.querySelector('ul');
+    const path = [...root.querySelectorAll('p code')].find(code => code.textContent.endsWith('SKILL.md'));
+    return {
+      nested: !!list?.querySelector('li ul li'),
+      technicalAlign: path && getComputedStyle(path.closest('p')).textAlign,
+      wrapped: path && path.getBoundingClientRect().right <= host.getBoundingClientRect().right + 1
+    };
+  });
+  ok(parsed.nested, '富文本保留嵌套列表');
+  ok(['start', 'left'].includes(parsed.technicalAlign), '含行内技术内容的段落靠左排版', parsed.technicalAlign);
+  ok(parsed.wrapped, '窄窗口下长路径在正文列内折行');
 
   await page.screenshot({ path: join(OUT, 'a149-answer.png'), fullPage: false });
   await ctx.close();

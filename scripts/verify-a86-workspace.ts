@@ -81,7 +81,7 @@ function checkContracts() {
   // 静态引入会把 cherry-markdown 拖进入口 chunk（实测 892 KB → 4.15 MB）。
   ok(panel.includes("import('@tdesign-react/chat')"), '契约：md 复用 TDesign ChatMarkdown（动态 import）');
   ok(panel.includes('lazy('), '契约：ChatMarkdown 走 lazy（不拖首屏）');
-  ok(panel.includes('<ChatMarkdown content='), '契约：预览层真的用 ChatMarkdown 渲染');
+  ok(/<ChatMarkdown\b[^>]*\bcontent=/.test(panel), '契约：预览层真的用 ChatMarkdown 渲染');
   ok(panel.includes('data-markdown-preview'), '契约：富文本预览有标记（便于验证与排查）');
   ok(panel.includes('MAX_MARKDOWN_BYTES'), '契约：超大 md 退回纯文本（有阈值）');
   ok(/export const MAX_PREVIEW_LINES/.test(panel) && /export const MAX_MARKDOWN_BYTES/.test(panel), '契约：面板两个渲染阈值是导出常量（集中、可引）');

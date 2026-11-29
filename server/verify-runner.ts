@@ -59,7 +59,7 @@ function clip(text: string): { text: string; truncated: boolean } {
 }
 
 /** 杀整棵进程树。Windows 用 taskkill /T，其余平台用进程组。 */
-function killTree(child: ChildProcess): void {
+export function killTree(child: ChildProcess): void {
   const pid = child.pid;
   if (!pid) return;
   try {

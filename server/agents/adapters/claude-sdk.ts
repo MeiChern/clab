@@ -29,7 +29,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
 // P5 修2：首内容等待说明的看门狗（shared with codex-sdk / workbuddy）
 import { armWaitNote } from '../waitNote.js';
 import type {
@@ -81,6 +80,12 @@ import { AsyncQueue, PendingReplies, linkAbort } from '../channel.js';
 import { toUnpackedPath } from '../sdkRuntime.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
 import { locateClaudeSdk, CLAUDE_SDK_INSTALL_HINT } from '../claudeSdkLocator.js';
+import { findExecutable, probeVersion, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from '../probe.js';
+import { CliAdapter } from './cli.js';
+import { CLAUDE_STDIO_APPROVAL_ARGS } from './claude-control.js';
+import { claudeProfileEnv, effectiveClaudeCredential } from '../claudeCredentials.js';
+import { claudeMessageReceipt } from '../provider-receipt.js';
+import { boundProvider } from '../../shared-providers.js';
 import { withMemoryContext } from '../../memory.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
@@ -96,11 +101,6 @@ import {
   type StreamTextState,
 } from './streamText.js';
 import { mapClaudeCodeLine } from '../definitions.js';
-import {
-  inspectClaudeCredentials,
-  formatLocalMinute,
-  type CredentialVerdict,
-} from '../credentialStatus.js';
 import { recoveryHintFor } from '../recovery.js';
 import type {
   AgentDescriptor,
@@ -111,17 +111,6 @@ import type {
   SendContext,
 } from '../types.js';
 import type { AgentDefinition } from '../definitions.js';
-
-// 双形态解析基址：开发态是 tsx ESM，import.meta.url 可用；打包态被 esbuild
-// 打成 CJS（paths.ts 里写过的约束），import.meta 在 CJS 输出里是空对象，
-// 直接用会在进程启动时抛 ERR_INVALID_ARG_VALUE —— 安装包一打开就崩的元凶。
-// 此时 Node 的 CJS 包装器提供 __filename（指向 dist-electron/main.cjs），
-// 以它为基址 createRequire，node_modules 解析会向上走到 app.asar/node_modules。
-// ESM 源码态没有 __filename，但 typeof 不抛异常；declare 只是类型层声明。
-declare const __filename: string | undefined;
-const require = createRequire(
-  typeof __filename === 'string' ? __filename : import.meta.url,
-);
 
 /** 权限请求等待上限，与 WorkBuddy 通道保持同值 */
 const PERMISSION_TIMEOUT = 5 * 60 * 1000;
@@ -174,13 +163,16 @@ interface ClaudeWarmEntry {
 }
 
 
-/**
- * 找 SDK 自带的 claude 可执行文件。
- *
- * 为什么不用 `require.resolve('@anthropic-ai/claude-agent-sdk-win32-x64/package.json')`：
- * 平台包的 `exports` 里没有 `./package.json`，resolve 会直接抛错；从 SDK 自身
- * 入口往上退一级再按目录扫描，不依赖平台包声明的入口字段。
- */
+function findStandaloneClaude(): string | null {
+  return findExecutable('claude', userAgentBinDirs());
+}
+
+const CLAUDE_CLI_PROBE_ARGS = [
+  '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'manual',
+  ...CLAUDE_STDIO_APPROVAL_ARGS,
+];
+
+/** 从已定位的 SDK 查它实际使用的可执行文件，再查 Clab 组件和本机原生 CLI。 */
 function bundledBinary(): string | null {
   const override = process.env.CLAB_CLAUDE_SDK_BIN;
   if (override) {
@@ -190,71 +182,32 @@ function bundledBinary(): string | null {
   }
 
   const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
-  try {
-    const sdkDir = path.dirname(require.resolve('@anthropic-ai/claude-agent-sdk'));
-    const parent = path.dirname(sdkDir);
-    for (const name of fs.readdirSync(parent)) {
-      if (!name.startsWith('claude-agent-sdk-')) continue;
-      const candidate = path.join(parent, name, exe);
-      // 打包态：平台包被 smartUnpack 解到 app.asar.unpacked，而这里的路径仍是
-      // app.asar 内的 —— existsSync 为 true 但 spawn 会 ENOENT，必须改写。
-      if (fs.existsSync(candidate)) return toUnpackedPath(candidate);
+  const sdk = locateClaudeSdk();
+  if (sdk) {
+    const sdkDir = path.dirname(sdk.entry);
+    const platform = `claude-agent-sdk-${process.platform}-${process.arch}`;
+    for (const vendorDir of [path.dirname(sdkDir), path.join(sdkDir, 'node_modules', '@anthropic-ai')]) {
+      const candidate = findExecutable(toUnpackedPath(path.join(vendorDir, platform, exe)));
+      if (candidate) return candidate;
     }
-  } catch {
-    // 打包态下 node_modules 布局可能变；往下走按需下载目录
   }
-  // 瘦身批次 2：平台包不再随安装包分发，用户点「下载」后落在 <dataDir>/vendor/claude/
-  return resolveVendorComponentBinary('claude');
+  const component = resolveVendorComponentBinary('claude');
+  if (component) return component;
+  const standalone = findStandaloneClaude();
+  if (!standalone) return null;
+  const target = resolveAnyLaunchTarget(standalone);
+  if (target.problem || target.prefixArgs.length ||
+      (process.platform === 'win32' && !/\.exe$/i.test(target.command))) return null;
+  return target.command;
 }
 
-/**
- * 凭据检测结论 → 名册状态。
- *
- * 注意：`.claude.json` 只是应用配置，**不再单独作为已登录证据**。
- * 真正的证据是 `.claude/.credentials.json` 里的 token，或 `.claude.json`
- * 里的 `oauthAccount`（两者都没有 → 未检测到登录凭据）。
- */
-export function resolveClaudeCredential(
-  verdict: CredentialVerdict
-): Pick<AgentStatus, 'availability' | 'message' | 'probeState'> {
-  switch (verdict.state) {
-    case 'absent':
-      return {
-        availability: 'needs-auth',
-        message: `未检测到 Anthropic 登录凭据。怎么恢复：${recoveryHintFor('claude')}`,
-      };
-    case 'unreadable':
-      return {
-        availability: 'needs-auth',
-        message: `Anthropic 凭据文件无法解析（${verdict.reason}），请重新登录。怎么恢复：${recoveryHintFor('claude')}`,
-        probeState: 'credential-invalid',
-      };
-    case 'expired-needs-login':
-      return {
-        availability: 'needs-auth',
-        message: `Anthropic 登录态已过期（${formatLocalMinute(
-          new Date(verdict.expiresAt).toISOString()
-        )}），且没有可用的刷新令牌，需要重新登录。怎么恢复：${recoveryHintFor('claude')}`,
-        probeState: 'credential-invalid',
-      };
-    case 'expired-refreshable':
-      return {
-        // 硬要求：有 refresh_token 不判不可用
-        availability: 'ready',
-        message: `已检测到 Anthropic 登录态，但已过期（${formatLocalMinute(
-          new Date(verdict.expiresAt).toISOString()
-        )}）；首次使用会尝试刷新（未校验）`,
-      };
-    case 'present':
-      return {
-        availability: 'ready',
-        message: verdict.expiresAt
-          ? `已检测到本机 Anthropic 凭据（未校验，有效期至 ${formatLocalMinute(
-              new Date(verdict.expiresAt).toISOString()
-            )}）`
-          : '已检测到本机 Anthropic 凭据（未校验）',
-      };
-  }
+const CLAUDE_KEY_REQUIRED = `未配置 API Key。${recoveryHintFor('claude')}`;
+
+function claudeKeyStatus(): Pick<AgentStatus, 'availability' | 'message' | 'statusSummary' | 'statusDetail'> {
+  const configured = claudeProfileEnv(process.env);
+  return (configured.ANTHROPIC_API_KEY?.trim() || (configured.ANTHROPIC_BASE_URL && configured.ANTHROPIC_AUTH_TOKEN?.trim()))
+    ? { availability: 'ready', message: '已配置 Claude API Key（未校验）', statusSummary: '已配置 Claude API Key', statusDetail: '未校验' }
+    : { availability: 'needs-auth', message: CLAUDE_KEY_REQUIRED };
 }
 
 /** 权限模式 → Claude SDK 的 `PermissionMode` */
@@ -278,6 +231,9 @@ function claudePermissionMode(ctx: SendContext): {
 
 export class ClaudeSdkAdapter implements AgentProvider {
   readonly descriptor: AgentDescriptor;
+  private readonly localCli: CliAdapter | undefined;
+  private localStatus: AgentStatus | null | undefined;
+  private localProbe?: Promise<AgentStatus | null>;
   private status: AgentStatus | null = null;
   private active = new Map<string, { abort: () => void }>();
   private replies = new PendingReplies<PermissionDecision>();
@@ -291,18 +247,77 @@ export class ClaudeSdkAdapter implements AgentProvider {
 
   constructor(def: AgentDefinition) {
     this.descriptor = def.descriptor;
+    this.localCli = def.cli?.bidi ? new CliAdapter(def) : undefined;
+  }
+
+  private resolveLocalCli(refresh = false): Promise<AgentStatus | null> {
+    if (this.localProbe) return this.localProbe;
+    if (!refresh && this.localStatus !== undefined) return Promise.resolve(this.localStatus);
+    this.localProbe = this.probeLocalCli().catch(() => null).then(status => {
+      this.localStatus = status;
+      return status;
+    }).finally(() => { this.localProbe = undefined; });
+    return this.localProbe;
+  }
+
+  private async probeLocalCli(): Promise<AgentStatus | null> {
+    const binary = this.localCli && findStandaloneClaude();
+    if (!binary || !this.localCli) return null;
+    const target = resolveAnyLaunchTarget(binary);
+    if (target.problem) return null;
+    const requestId = 'clab-runtime-probe';
+    const [status, handshake, auth] = await Promise.all([
+      this.localCli.probe(),
+      runCapture(target, CLAUDE_CLI_PROBE_ARGS, { timeoutMs: 6_000, input: JSON.stringify({
+        type: 'control_request', request_id: requestId, request: { subtype: 'initialize' },
+      }) + '\n' }),
+      runCapture(target, ['auth', 'status', '--json'], { timeoutMs: 4_000 }),
+    ]);
+    if (!status.installed || !status.version || status.availability === 'unsupported' ||
+        !handshake.stdout.split(/\r?\n/).some(line => {
+          try {
+            const event = JSON.parse(line);
+            return event.type === 'control_response' && event.response?.request_id === requestId &&
+              event.response?.subtype === 'success';
+          } catch { return false; }
+        })) return null;
+    let loggedIn: boolean | undefined;
+    try {
+      const result = JSON.parse(auth.stdout);
+      if (typeof result.loggedIn === 'boolean') loggedIn = result.loggedIn;
+    } catch { /* The CLI will check the account when the user sends a message. */ }
+    const configured = claudeProfileEnv(process.env);
+    const hasKey = Boolean(configured.ANTHROPIC_API_KEY?.trim());
+    const gateway = Boolean(configured.ANTHROPIC_BASE_URL?.trim());
+    const gatewayCredential = gateway && Boolean(hasKey || configured.ANTHROPIC_AUTH_TOKEN?.trim());
+    return {
+      ...status,
+      transport: 'cli',
+      availability: gateway ? (gatewayCredential ? 'ready' : 'needs-auth') :
+        loggedIn || hasKey ? 'ready' : loggedIn === false ? 'needs-auth' : 'unknown',
+      statusSummary: `复用本机 Claude Code CLI v${status.version}`,
+      message: gateway ? (gatewayCredential ? 'Claude Code CLI 使用已配置的网关，连接时验证' : '未配置 API Key，请填写当前网关的密钥') :
+        loggedIn ? 'Claude Code CLI 检测到本机登录，发送时验证' : hasKey ? '已配置 Claude API Key' :
+        loggedIn === false ? 'Claude Code CLI 待登录' : 'Claude Code CLI 的登录状态待确认',
+    };
   }
 
   async probe(): Promise<AgentStatus> {
     const now = new Date().toISOString();
+    const local = await this.resolveLocalCli(true);
+    if (local) return (this.status = local);
 
     // 2026-11-23 合规改造：SDK 本体为专有许可，已排除出安装包，由用户自装。
     // 先查本体再查 exe —— 两者缺一都(true)不可用，且必须如实报「未安装」，
     // 不能显示「已就绪」却在发消息时才抛错（假绿）。
     if (!locateClaudeSdk()) {
+      const cli = findStandaloneClaude();
+      const version = cli ? (await probeVersion(cli)).version : undefined;
       this.status = {
         availability: 'not-installed',
         installed: false,
+        sdkMissing: true,
+        ...(version && cli ? { version, binaryPath: cli, statusSummary: '已检测到本机 Claude Code CLI' } : {}),
         message: `Claude SDK 本体未安装。请在终端运行：${CLAUDE_SDK_INSTALL_HINT}`,
         probedAt: now,
       };
@@ -320,18 +335,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
       return this.status;
     }
 
-    const envConfigured = Boolean(
-      process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_CODE_OAUTH_TOKEN
-    );
     this.status = {
-      ...(envConfigured
-        ? {
-            availability: 'ready' as const,
-            message: '已通过环境变量配置凭据（未校验）',
-            statusSummary: '已通过环境变量配置凭据',
-            statusDetail: '未校验',
-          }
-        : resolveClaudeCredential(inspectClaudeCredentials())),
+      ...claudeKeyStatus(),
       installed: true,
       binaryPath: binary,
       probedAt: now,
@@ -340,24 +345,14 @@ export class ClaudeSdkAdapter implements AgentProvider {
   }
 
   /**
-   * 用前校验：只读 `~/.claude` 下的凭据文件，不发网络请求。
+   * 用前检查 Clab 当前的 API Key，不发网络请求。
    * 由注册表在「本会话第一次发消息」时调一次。
    */
   refreshCredential(): AgentStatus | null {
+    if (this.localStatus) return null;
     if (!this.status?.installed) return null;
     const now = new Date().toISOString();
-    const envConfigured = Boolean(
-      process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_CODE_OAUTH_TOKEN
-    );
-    const resolved: Pick<AgentStatus, 'availability' | 'message' | 'probeState' | 'statusSummary' | 'statusDetail'> =
-      envConfigured
-        ? {
-            availability: 'ready',
-            message: '已通过环境变量配置凭据（未校验）',
-            statusSummary: '已通过环境变量配置凭据',
-            statusDetail: '未校验',
-          }
-        : resolveClaudeCredential(inspectClaudeCredentials());
+    const resolved = claudeKeyStatus();
     const next: AgentStatus = {
       ...this.status,
       availability: resolved.availability,
@@ -366,18 +361,49 @@ export class ClaudeSdkAdapter implements AgentProvider {
       statusDetail: resolved.statusDetail,
       probedAt: now,
     };
-    if (resolved.probeState) next.probeState = resolved.probeState;
-    else delete next.probeState;
-    if (!envConfigured) {
-      delete next.statusSummary;
-      delete next.statusDetail;
-    }
+    delete next.probeState;
     if (resolved.availability === 'ready') delete next.lastError;
     this.status = next;
     return next;
   }
 
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
+    const profile = effectiveClaudeCredential();
+    const model = profile.shared ? profile.model : ctx.model || profile.model;
+    const applyProfile = (env: NodeJS.ProcessEnv) => claudeProfileEnv(env, model, profile);
+    const configured = applyProfile(process.env);
+    let host: string | undefined;
+    try { host = new URL(configured.ANTHROPIC_BASE_URL || '').host; } catch { /* Default Console routing. */ }
+    yield { type: 'init', sessionId: ctx.sessionId, receipt: {
+      source: profile.shared ? 'shared' : profile.profileName ? 'profile' : 'agent',
+      providerName: profile.profileName || 'Claude Code 本机配置', ...(host ? { providerHost: host } : {}),
+      ...(model ? { requestedModel: model } : {}),
+    } };
+    for await (const event of this.sendWithProfile({ ...ctx, model }, configured, applyProfile)) {
+      yield event.type === 'error' && host && /\b(?:402|429)\b|insufficient balance/i.test(event.message)
+        ? { ...event, message: `${event.message}（服务商 ${host}）` } : event;
+    }
+  }
+
+  private async *sendWithProfile(ctx: SendContext, configured: NodeJS.ProcessEnv,
+    applyProfile: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv): AsyncIterable<AgentEvent> {
+    if (configured.ANTHROPIC_BASE_URL && !configured.ANTHROPIC_API_KEY && !configured.ANTHROPIC_AUTH_TOKEN) {
+      yield { type: 'error', message: '未配置 API Key，请填写当前 Claude Code 网关的密钥。' };
+      return;
+    }
+    if (this.localCli && await this.resolveLocalCli()) {
+      if (ctx.signal?.aborted) return;
+      const systemPrompt = withExtensionsContext(withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd), this.descriptor.id);
+      yield* this.localCli.send({ ...ctx, systemPrompt }, applyProfile);
+      return;
+    }
+    const apiKey = configured.ANTHROPIC_API_KEY?.trim() ||
+      (configured.ANTHROPIC_BASE_URL ? configured.ANTHROPIC_AUTH_TOKEN?.trim() : undefined);
+    if (!apiKey) {
+      this.closeWarm();
+      yield { type: 'error', message: CLAUDE_KEY_REQUIRED };
+      return;
+    }
     const queue = new AsyncQueue<AgentEvent>();
     const sessionId = ctx.sessionId;
     let aborted = false;
@@ -422,7 +448,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
       ),
       ctx.answerLanguage
     );
-    const warmEntry = this.takeWarm(ctx, binary, extraPrompt);
+    const warmEntry = this.takeWarm(ctx, binary, extraPrompt, apiKey, configured);
 
     void (async () => {
       let tokens = 0;
@@ -451,7 +477,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
         if (!q) {
           q = sdk.query({
             prompt: ctx.prompt,
-            options: this.claudeOptions(ctx, extraPrompt, binary, controller, canUseTool, data => {
+            options: this.claudeOptions(ctx, extraPrompt, binary, configured, controller, canUseTool, data => {
               // 只留最后几行：CLI 的诊断经常带整段堆栈，全存会把日志撑爆
               stderrLines.push(data);
               if (stderrLines.length > 30) stderrLines.shift();
@@ -538,7 +564,16 @@ export class ClaudeSdkAdapter implements AgentProvider {
    * 不影响任何一次真实发送。
    */
   prewarm(ctx: SendContext): void {
+    if (this.localStatus || (this.localStatus === undefined && this.localCli && findStandaloneClaude())) return;
     try {
+      const shared = boundProvider('claude');
+      if (shared) ctx = { ...ctx, model: shared.model };
+      const configured = claudeProfileEnv(process.env, ctx.model);
+      const apiKey = configured.ANTHROPIC_API_KEY?.trim();
+      if (!apiKey) {
+        this.closeWarm();
+        return;
+      }
       const binary = bundledBinary();
       if (!binary) return;
       const extraPrompt = withAnswerLanguage(
@@ -548,7 +583,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
         ),
         ctx.answerLanguage
       );
-      const key = this.warmKeyOf(ctx, binary, extraPrompt);
+      const key = this.warmKeyOf(ctx, binary, extraPrompt, apiKey, configured);
       if (this.warm?.key === key) return;
       this.closeWarm();
 
@@ -587,7 +622,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
         .then(sdk => {
           if (typeof sdk.startup !== 'function') return null;
           return sdk.startup({
-            options: this.claudeOptions(ctx, extraPrompt, binary, controller, proxy, data => {
+            options: this.claudeOptions(ctx, extraPrompt, binary, configured, controller, proxy, data => {
               stderrLines.push(data);
               if (stderrLines.length > 30) stderrLines.shift();
             }),
@@ -617,11 +652,13 @@ export class ClaudeSdkAdapter implements AgentProvider {
   private takeWarm(
     ctx: SendContext,
     binary: string | null,
-    extraPrompt: string
+    extraPrompt: string,
+    apiKey: string,
+    configured: NodeJS.ProcessEnv
   ): ClaudeWarmEntry | null {
     const entry = this.warm;
     if (!entry) return null;
-    if (!binary || entry.key !== this.warmKeyOf(ctx, binary, extraPrompt)) {
+    if (!binary || entry.key !== this.warmKeyOf(ctx, binary, extraPrompt, apiKey, configured)) {
       this.closeWarm();
       return null;
     }
@@ -644,7 +681,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
    * 预热键。必须覆盖 `claudeOptions` 在预热时就冻结的**所有**宿主级选项：
    * 少一项就可能让 spare 带着旧配置接客（例如换了模型却仍用旧进程）。
    */
-  private warmKeyOf(ctx: SendContext, binary: string, extraPrompt: string): string {
+  private warmKeyOf(ctx: SendContext, binary: string, extraPrompt: string, apiKey: string, configured: NodeJS.ProcessEnv): string {
     return [
       this.descriptor.id,
       binary,
@@ -652,7 +689,11 @@ export class ClaudeSdkAdapter implements AgentProvider {
       ctx.model || '',
       ctx.resumeToken || '',
       ctx.permissionMode || 'default',
+      ...(ctx.historySearchTool ? ['history'] : []),
       ctx.sessionId,
+      configured.ANTHROPIC_BASE_URL ?? '',
+      configured.ANTHROPIC_API_KEY ? 'api-key' : 'bearer',
+      createHash('sha256').update(apiKey).digest('hex'),
       createHash('sha1').update(extraPrompt).digest('hex').slice(0, 16),
     ].join('\u0001');
   }
@@ -662,11 +703,20 @@ export class ClaudeSdkAdapter implements AgentProvider {
     ctx: SendContext,
     extraPrompt: string,
     binary: string | null,
+    configured: NodeJS.ProcessEnv,
     abortController: AbortController,
     canUseTool: CanUseTool,
     stderr: (data: string) => void
   ): ClaudeOptions {
+    // SDK receives the Console key through the child environment, never through argv.
+    const env: NodeJS.ProcessEnv = { ...configured };
+    for (const name of [
+      'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
+      'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_MANTLE',
+    ]) delete env[name];
+    if (env.ANTHROPIC_API_KEY) delete env.ANTHROPIC_AUTH_TOKEN;
     return {
+      env,
       cwd: ctx.cwd || process.cwd(),
       ...(ctx.model ? { model: ctx.model } : {}),
       ...(ctx.resumeToken ? { resume: ctx.resumeToken } : {}),
@@ -677,11 +727,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
       // P1：0.3.316 的 Options 已支持该字段；打开后才会收到 `stream_event`
       // （SDKPartialAssistantMessage），正文才能逐块而不是整条到达。
       includePartialMessages: true,
-      // A176：知识库检索是只读能力，sessionId 由宿主塞进子进程环境；
-      // 工具的权限放行在 sdkApproval 里按 mcp__kb__ 前缀单独处理。
-      mcpServers: {
+      mcpServers: ctx.historySearchTool ? {
         [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id),
-      },
+      } : {},
       systemPrompt: extraPrompt
         ? { type: 'preset', preset: 'claude_code', append: extraPrompt }
         : { type: 'preset', preset: 'claude_code' },
@@ -690,15 +738,17 @@ export class ClaudeSdkAdapter implements AgentProvider {
   }
 
   abort(sessionId: string): void {
+    this.localCli?.abort(sessionId);
     this.active.get(sessionId)?.abort();
     this.active.delete(sessionId);
   }
 
   resolvePermission(requestId: string, decision: PermissionDecision): boolean {
-    return this.replies.settle(requestId, decision);
+    return this.replies.settle(requestId, decision) || this.localCli?.resolvePermission(requestId, decision) === true;
   }
 
   dispose(): void {
+    this.localCli?.dispose();
     this.closeWarm();
     for (const entry of this.active.values()) entry.abort();
     this.active.clear();
@@ -760,6 +810,8 @@ export function mapClaudeSdkMessage(
   queue: AsyncQueue<AgentEvent>,
   stream: StreamTextState
 ): 'continue' | 'result' {
+  const receipt = claudeMessageReceipt(msg);
+  if (receipt) queue.push({ type: 'init', sessionId: ctx.sessionId, receipt });
   const m = msg as unknown as {
     type?: string;
     subtype?: string;

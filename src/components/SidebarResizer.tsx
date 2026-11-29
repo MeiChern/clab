@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
-import { SIDEBAR_MAX, SIDEBAR_MIN, saveSidebarWidth } from '../uiPrefs';
+import { paneWidthFromKey, SIDEBAR_MAX, SIDEBAR_MIN, saveSidebarWidth } from '../uiPrefs';
 import { pushPrefs } from '../prefs';
 
 /**
@@ -53,6 +53,7 @@ function currentWidth(): number {
 
 export function SidebarResizer({ onCommit }: SidebarResizerProps) {
   const [dragging, setDragging] = useState(false);
+  const [width, setWidth] = useState(currentWidth);
   const startRef = useRef({ x: 0, width: 0 });
   const widthRef = useRef(0);
 
@@ -84,6 +85,7 @@ export function SidebarResizer({ onCommit }: SidebarResizerProps) {
       delete document.body.dataset.resizing;
       setDragging(false);
       const w = saveSidebarWidth(widthRef.current);
+      setWidth(w);
       onCommit?.(w);
     },
     [onCommit]
@@ -93,22 +95,33 @@ export function SidebarResizer({ onCommit }: SidebarResizerProps) {
     <div
       role="separator"
       aria-orientation="vertical"
-      aria-label="拖动调整列表栏宽度"
+      aria-label="调整列表栏宽度"
       aria-valuemin={SIDEBAR_MIN}
       aria-valuemax={SIDEBAR_MAX}
+      aria-valuenow={width}
+      tabIndex={0}
       data-sidebar-resizer
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
+      onKeyDown={event => {
+        const next = paneWidthFromKey(event.key, currentWidth(), SIDEBAR_MIN, SIDEBAR_MAX, 'left');
+        if (next === undefined) return;
+        event.preventDefault();
+        const saved = saveSidebarWidth(next);
+        setWidth(saved);
+        onCommit?.(saved);
+      }}
       // 双击复位：用户拖到一个别扭的宽度后，不用去设置里找「恢复默认」
       onDoubleClick={() => {
         document.documentElement.style.removeProperty('--tc-sidebar-width');
         localStorage.removeItem('clab.sidebar-width');
         // A135：服务端那份也要清，否则下次启动又变回用户刚放弃的宽度
         pushPrefs({ sidebarWidth: null });
+        setWidth(currentWidth());
       }}
-      title="拖动调整宽度，双击恢复默认"
+      title="拖动或用方向键调整列表栏宽度，双击恢复默认"
       className="group relative z-10 -mr-1 w-[5px] shrink-0 cursor-col-resize"
       style={{
         // A103：父级容器加了 6px 的缝（--tc-column-gap）。这条负边距先把缝
@@ -132,7 +145,7 @@ export function SidebarResizer({ onCommit }: SidebarResizerProps) {
         }}
       />
       <span
-        className="pointer-events-none absolute inset-y-0 left-0 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
+        className="pointer-events-none absolute inset-y-0 left-0 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100"
         style={{ width: 1, backgroundColor: dragging ? 'transparent' : 'var(--td-brand-color)' }}
       />
     </div>

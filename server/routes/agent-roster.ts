@@ -96,7 +96,8 @@ export function registerAgentRosterRoutes(app: Express): void {
     try {
       const agentId = String((req.body ?? {}).agentId ?? '');
       if (!agentId) return res.status(400).json({ error: '缺少 agentId' });
-      const result = startLogin(agentId);
+      const attemptId = typeof req.body?.attemptId === 'string' ? req.body.attemptId : undefined;
+      const result = startLogin(agentId, attemptId);
       if ('error' in result) return res.status(400).json({ error: result.error });
       res.json({ ok: true, ...result });
     } catch (error: any) {
@@ -116,8 +117,10 @@ export function registerAgentRosterRoutes(app: Express): void {
     res.json({ ok: true });
   });
 
-  app.post("/api/agents/login-terminal/stop", (_req, res) => {
-    stopLogin();
+  app.post("/api/agents/login-terminal/stop", (req, res) => {
+    const agentId = typeof req.body?.agentId === 'string' ? req.body.agentId : undefined;
+    const attemptId = typeof req.body?.attemptId === 'string' ? req.body.attemptId : undefined;
+    stopLogin(agentId, attemptId);
     res.json({ ok: true });
   });
 

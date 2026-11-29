@@ -123,7 +123,7 @@ function readText(file: string): string | null {
  * 逐字符扫描、尊重字符串与转义，避免把 "https://..." 里的 // 当注释切掉。
  * 先试严格 JSON.parse，失败再剥注释；仍失败返回 null（绝不抛）。
  */
-function parseJsonLoose(raw: string): Record<string, unknown> | null {
+export function parseJsonLoose(raw: string): Record<string, unknown> | null {
   try {
     const v = JSON.parse(raw);
     return isObj(v) ? v : null;

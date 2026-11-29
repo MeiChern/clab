@@ -5,22 +5,27 @@
  *   GET  /api/library/stats                     来源与项目统计
  *   POST /api/library/sync                      触发三源导入，返回导入摘要
  *   GET  /api/library/conversations            列表（source/project/q 过滤 + 分页）
- *   GET  /api/library/conversations/:key       单会话 + 全量消息
+ *   GET  /api/library/conversations/:key       单会话 + 消息（可按序号分页）
  *   GET  /api/library/search                   全文检索（FTS5 trigram，中文子串）
- *   GET  /api/memory/chatmem                   项目长期记忆（ChatMem MCP get_project_context）
+ *   GET  /api/memory/project                   已确认的项目记忆与待确认数量
+ *   GET  /api/memory/project/references        项目文件、旧归档与交接
  *
  * 所有路由都挂在 /api 下，自动继承 local token 鉴权。
  */
 
 import type { Express } from 'express';
+import { getAllSessions } from '../db.js';
 import {
   getConversation,
+  deleteLibraryConversation,
   getMeta,
   libraryStats,
   listConversations,
   searchLibrary,
+  updateLibraryConversation,
 } from '../library/store.js';
 import { runImportAll } from '../library/importers.js';
+import { resolveLibraryImage } from '../library/images.js';
 import {
   getPaper,
   listPapers,
@@ -29,13 +34,15 @@ import {
   kgPaperNeighbors,
   kgConceptPapers,
 } from '../library/store.js';
-import { recallProjectContext } from '../kb/chatmem.js';
+import { readAgentMemoryDocuments, readLocalProjectMemory, readLocalProjectReferences } from '../library/local-memory.js';
 import { searchEvidence, verifyEvidenceClaims, evaluateEvidence } from '../library/evidence.js';
 
 export function registerLibraryRoutes(app: Express): void {
-  app.get('/api/library/stats', (_req, res) => {
+  const archivedOf = (value: unknown) => value === '1' ? true : value === '0' ? false : undefined;
+
+  app.get('/api/library/stats', (req, res) => {
     try {
-      const stats = libraryStats();
+      const stats = libraryStats(archivedOf(req.query.archived));
       let lastImport: unknown = null;
       try {
         const raw = getMeta('lastImport');
@@ -49,9 +56,9 @@ export function registerLibraryRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/library/sync', (_req, res) => {
+  app.post('/api/library/sync', async (req, res) => {
     try {
-      const summary = runImportAll();
+      const summary = await runImportAll(req.query.conversations === '1');
       res.json({ ok: true, summary, stats: libraryStats() });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -61,22 +68,89 @@ export function registerLibraryRoutes(app: Express): void {
   app.get('/api/library/conversations', (req, res) => {
     try {
       const source = typeof req.query.source === 'string' ? req.query.source : undefined;
+      const agent = typeof req.query.agent === 'string' ? req.query.agent : undefined;
       const project = typeof req.query.project === 'string' ? req.query.project : undefined;
       const q = typeof req.query.q === 'string' ? req.query.q : undefined;
       const limit = Number(req.query.limit) || 50;
       const offset = Number(req.query.offset) || 0;
-      res.json({ conversations: listConversations({ source, project, q, limit, offset }) });
+      const liveSessionIds = req.query.archive === '1' ? getAllSessions().map(session => session.id) : undefined;
+      const archived = archivedOf(req.query.archived);
+      res.json({ conversations: listConversations({
+        source, agent, external: req.query.external === '1', liveSessionIds, archived, project, q, limit, offset,
+        searchMessages: req.query.searchMessages === '1',
+      }) });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
   });
 
+  app.get('/api/library/conversations/:key/figure', (req, res) => {
+    const { seq, source } = req.query;
+    if (typeof seq !== 'string' || !/^\d+$/.test(seq) || !Number.isSafeInteger(Number(seq)) ||
+      typeof source !== 'string' || !source || source.length > 4096) return res.sendStatus(400);
+    const index = Number(seq);
+    const { conv, messages: [message] } = getConversation(req.params.key, { limit: 1, from: index });
+    if (!conv || message?.seq !== index) return res.sendStatus(404);
+    const figure = resolveLibraryImage(conv, message, source);
+    if (!figure) return res.sendStatus(404);
+    res.set({
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+    });
+    res.type(figure.mime!).sendFile(figure.abs);
+  });
+
   app.get('/api/library/conversations/:key', (req, res) => {
     try {
-      const key = decodeURIComponent(req.params.key ?? '');
-      const { conv, messages } = getConversation(key);
+      const count = req.query.limit;
+      const before = req.query.before;
+      const from = req.query.from;
+      const limit = count === undefined ? undefined : Number(count);
+      const hasValidCursor = (value: unknown) =>
+        value === undefined || (typeof value === 'string' && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)));
+      if (
+        (limit !== undefined && (typeof count !== 'string' || !/^\d+$/.test(count) || !Number.isSafeInteger(limit) || limit < 1 || limit > 100))
+        || !hasValidCursor(before) || !hasValidCursor(from)
+        || (before !== undefined && from !== undefined)
+        || (limit === undefined && (before !== undefined || from !== undefined))
+      ) {
+        return res.status(400).json({ error: '无效的消息分页参数' });
+      }
+      const { conv, messages, page } = getConversation(req.params.key ?? '', limit === undefined ? undefined : {
+        limit,
+        before: before === undefined ? undefined : Number(before),
+        from: from === undefined ? undefined : Number(from),
+        includeTurns: before === undefined && from === undefined,
+      });
       if (!conv) return res.status(404).json({ error: '会话不存在' });
-      res.json({ conversation: conv, messages });
+      res.json({ conversation: conv, messages, page });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.patch('/api/library/conversations/:key', (req, res) => {
+    try {
+      const { title, archived, pinned } = req.body ?? {};
+      if ((title !== undefined && (typeof title !== 'string' || !title.trim() || title.trim().length > 120))
+        || (archived !== undefined && typeof archived !== 'boolean')
+        || (pinned !== undefined && typeof pinned !== 'boolean')
+        || (title === undefined && archived === undefined && pinned === undefined)) {
+        return res.status(400).json({ error: '无效的会话设置' });
+      }
+      const conversation = updateLibraryConversation(req.params.key, { title: title?.trim(), archived, pinned });
+      if (!conversation) return res.status(404).json({ error: '本机会话不存在' });
+      res.json({ conversation });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/library/conversations/:key', (req, res) => {
+    try {
+      if (!deleteLibraryConversation(req.params.key)) return res.status(404).json({ error: '本机会话不存在' });
+      res.json({ success: true });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -189,20 +263,40 @@ export function registerLibraryRoutes(app: Express): void {
     try {
       const q = typeof req.query.q === 'string' ? req.query.q : '';
       const limit = Number(req.query.limit) || 30;
-      res.json({ hits: searchLibrary(q, limit) });
+      const project = typeof req.query.project === 'string' ? req.query.project : undefined;
+      const agent = typeof req.query.agent === 'string' ? req.query.agent : undefined;
+      const filters = { project, agent, external: req.query.external === '1' };
+      const byTitle = q.trim() ? listConversations({ ...filters, q, limit }).map(row => ({ ...row, snippet: '' })) : [];
+      const byContent = searchLibrary(q, limit, filters);
+      const hits = new Map(byContent.map(row => [row.conv_key, row]));
+      for (const row of byTitle) if (!hits.has(row.conv_key)) hits.set(row.conv_key, row);
+      res.json({ hits: [...hits.values()].slice(0, Math.min(Math.max(limit, 1), 100)) });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
   });
 
-  app.get('/api/memory/chatmem', async (req, res) => {
+  app.get('/api/memory/local-agents', (_req, res) => {
+    res.json({ documents: readAgentMemoryDocuments() });
+  });
+
+  app.get(['/api/memory/project', '/api/memory/chatmem'], (req, res) => {
     try {
       const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
-      const q = typeof req.query.q === 'string' ? req.query.q : '项目记忆';
       if (!cwd) return res.status(400).json({ error: '缺少 cwd 参数' });
-      const payload = await recallProjectContext(cwd, q, 5);
-      if (!payload) return res.json({ available: false, payload: null });
-      res.json({ available: true, payload });
+      const local = readLocalProjectMemory(cwd);
+      const available = local.approved_memories.length || local.pending_count;
+      res.json({ available: !!available, payload: available ? local : null });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/memory/project/references', (req, res) => {
+    try {
+      const cwd = typeof req.query.cwd === 'string' ? req.query.cwd : '';
+      if (!cwd) return res.status(400).json({ error: '缺少 cwd 参数' });
+      res.json(readLocalProjectReferences(cwd));
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

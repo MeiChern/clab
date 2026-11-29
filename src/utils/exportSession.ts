@@ -16,6 +16,7 @@
  */
 
 import { api } from '../api';
+import { conversationAgent } from '../../shared/conversation-agent';
 
 /** `GET /api/sessions/:id` 返回的 session 字段（这里只挑导出要用的） */
 export interface SessionExportMeta {
@@ -230,10 +231,10 @@ export function buildSessionMarkdown(
  * 失败不静默：Toast 报错由调用方决定怎么呈现，这里 throw，
  * 让「以为导出成功、其实文件夹里什么都没有」不发生。
  */
-export async function exportSessionToMarkdown(
+export async function readSessionMarkdown(
   sessionId: string,
   resolveName: AgentNameResolver = id => id
-): Promise<{ fileName: string; chars: number }> {
+): Promise<{ fileName: string; markdown: string }> {
   const res = await api.get(`/api/sessions/${sessionId}`);
   if (!res.ok) {
     throw new Error(`导出自会话失败（HTTP ${res.status}）`);
@@ -255,6 +256,35 @@ export async function exportSessionToMarkdown(
   const markdown = buildSessionMarkdown(meta, rows, resolveName);
   const fileName = `${safeFileName(meta.title)}.md`;
 
+  return { fileName, markdown };
+}
+
+export async function exportSessionToMarkdown(
+  sessionId: string,
+  resolveName?: AgentNameResolver
+): Promise<{ fileName: string; chars: number }> {
+  return downloadSessionMarkdown(await readSessionMarkdown(sessionId, resolveName));
+}
+
+export async function readLibraryConversationMarkdown(key: string, resolveName?: AgentNameResolver) {
+  const res = await api.get(`/api/library/conversations/${encodeURIComponent(key)}`);
+  if (!res.ok) throw new Error(`读取本机会话失败（HTTP ${res.status}）`);
+  const { conversation, messages } = await res.json();
+  const title = conversation.title || '无标题会话';
+  const agent = conversationAgent(conversation.agent, conversation.source);
+  const date = (value: number | null) => new Date(value ?? conversation.created_at ?? 0).toISOString();
+  const rows: ExportMessageRow[] = messages.flatMap((message: { seq: number; role: string; content: string; ts: number | null }) =>
+    message.role === 'user' || message.role === 'assistant' ? [{
+      id: String(message.seq), role: message.role, content: message.content, created_at: date(message.ts),
+      author_agent_id: message.role === 'assistant' ? agent : null,
+    }] : []);
+  const markdown = buildSessionMarkdown({
+    id: key, title, model: '', agent_id: agent, cwd: conversation.project_dir, created_at: date(conversation.created_at),
+  }, rows, resolveName);
+  return { fileName: `${safeFileName(title)}.md`, markdown };
+}
+
+export function downloadSessionMarkdown({ fileName, markdown }: { fileName: string; markdown: string }) {
   const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

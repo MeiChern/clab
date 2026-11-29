@@ -12,6 +12,14 @@
     "retired": "脚本自述已退役，被测 UI 已不存在，保留仅作历史记录。"
   },
   "entries": {
+    "verify:remote-chat": {
+      "category": "needs-built-app",
+      "reason": "使用已构建的浏览器界面连接回环续聊端口，以隔离数据库验证配对、原会话续接及撤销访问。"
+    },
+    "verify:chat-pause": {
+      "category": "needs-built-app",
+      "reason": "用构建产物、系统浏览器和隔离数据库独立复测单聊暂停、引导及更换 Agent、模型和权限后的接续。"
+    },
     "verify:orchestrator": {
       "category": "offline-unit",
       "reason": "编排引擎决策逻辑的纯函数验证：先后顺序、prompt 内容、路由解析、失败兜底，不调真实 LLM、不联网。"

@@ -25,9 +25,9 @@
  * 拿不到注入）仍然能用；② 七条既有闸门断言的就是 localStorage 里的键，镜像让它们
  * 继续有效；③ 注入失败时还有一层兜底。读取顺序固定为 **注入 > localStorage > 默认**。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { dataDirPath } from './paths.js';
+import { readConfigFile, writeConfigFile } from './config-file.js';
 import { isCloseBehavior, type CloseBehavior } from '../shared/close-behavior.js';
 import { isAnswerLanguage, type AnswerLanguage } from '../shared/answer-language.js';
 import { isInterfaceLanguage, type InterfaceLanguage } from '../shared/interface-language.js';
@@ -53,6 +53,7 @@ export interface Prefs {
   transparency?: number;
   sidebarWidth?: number;
   workspaceWidth?: number;
+  groupSettingsWidth?: number;
   workspaceOpen?: boolean;
   /**
    * 左侧二级栏是否收起（标题栏左侧 logo 格的折叠开关）。
@@ -64,6 +65,7 @@ export interface Prefs {
   sidebarCollapsed?: boolean;
   glow?: GlowPrefs;
   defaultModel?: string;
+  qoderModelOverrides?: Record<string, boolean>;
   /**
    * 关闭窗口的行为（A154）。
    *
@@ -103,7 +105,7 @@ export interface Prefs {
    * 尊重在意这一点的用户）。显式 false 才关；null = 回到默认开。
    */
   canaryEnabled?: boolean;
-  /** 单聊右侧过程面板的停靠形态与位置（2026-11-22） */
+  /** 兼容旧客户端读写的过程面板布局。 */
   processPanel?: ProcessPanelPrefs;
 }
 
@@ -146,11 +148,23 @@ export const PREFS_LIMITS = {
   transparency: [0, 100],
   sidebarWidth: [220, 460],
   workspaceWidth: [240, 560],
+  groupSettingsWidth: [264, 680],
   glowSize: [200, 900],
   glowBrightness: [0, 200],
 } as const;
 
 const MAX_MODEL_ID_LEN = 200;
+
+function qoderModelOverridesOf(value: unknown): Record<string, boolean> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const entries: Array<[string, boolean]> = [];
+  for (const [id, enabled] of Object.entries(value)) {
+    const name = id.trim().toLowerCase();
+    if (!name || name.length > MAX_MODEL_ID_LEN || typeof enabled !== 'boolean') return undefined;
+    entries.push([name, enabled]);
+  }
+  return Object.fromEntries(entries);
+}
 
 let cached: Prefs | null = null;
 
@@ -177,15 +191,19 @@ export function normalizePrefs(input: unknown): Prefs {
   if (isIntIn(o.transparency, PREFS_LIMITS.transparency)) out.transparency = o.transparency;
   if (isIntIn(o.sidebarWidth, PREFS_LIMITS.sidebarWidth)) out.sidebarWidth = o.sidebarWidth;
   if (isIntIn(o.workspaceWidth, PREFS_LIMITS.workspaceWidth)) out.workspaceWidth = o.workspaceWidth;
+  if (isIntIn(o.groupSettingsWidth, PREFS_LIMITS.groupSettingsWidth)) out.groupSettingsWidth = o.groupSettingsWidth;
   if (typeof o.workspaceOpen === 'boolean') out.workspaceOpen = o.workspaceOpen;
   if (typeof o.sidebarCollapsed === 'boolean') out.sidebarCollapsed = o.sidebarCollapsed;
   if (typeof o.defaultModel === 'string' && o.defaultModel.trim()) {
     out.defaultModel = o.defaultModel.trim().slice(0, MAX_MODEL_ID_LEN);
   }
+  const qoderModelOverrides = qoderModelOverridesOf(o.qoderModelOverrides);
+  if (qoderModelOverrides) out.qoderModelOverrides = qoderModelOverrides;
   if (isCloseBehavior(o.closeBehavior)) out.closeBehavior = o.closeBehavior;
   if (isLinkOpenMode(o.linkOpenMode)) out.linkOpenMode = o.linkOpenMode;
   if (isAnswerLanguage(o.answerLanguage)) out.answerLanguage = o.answerLanguage;
   if (isInterfaceLanguage(o.interfaceLanguage)) out.interfaceLanguage = o.interfaceLanguage;
+  if (typeof o.canaryEnabled === 'boolean') out.canaryEnabled = o.canaryEnabled;
   // 过程面板曾经在这里漏判：写入成功、重启后注入值却没有它，偏好看起来「存不上」。
   if (isProcessPanelPrefs(o.processPanel)) out.processPanel = o.processPanel;
   const g = o.glow as Record<string, unknown> | undefined;
@@ -199,22 +217,21 @@ export function normalizePrefs(input: unknown): Prefs {
 
 function readFromDisk(): Prefs {
   try {
-    if (!existsSync(filePath())) return {};
-    return normalizePrefs(JSON.parse(readFileSync(filePath(), 'utf-8')));
+    return normalizePrefs(readPreferenceDocument());
   } catch {
     return {};
   }
 }
 
-function persist(next: Prefs): void {
-  cached = next;
+function readPreferenceDocument(): Record<string, unknown> {
   try {
-    mkdirSync(dataDirPath, { recursive: true });
-    writeFileSync(filePath(), JSON.stringify(next, null, 2), 'utf-8');
-  } catch (e) {
-    // 写不进去只影响「下次启动还认不认得」；本次进程内仍然生效
-    console.warn('[Preferences] 写入失败（本次进程内仍生效）:', (e as Error).message);
+    const stored = readConfigFile(filePath());
+    if (stored === undefined) return {};
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) return stored as Record<string, unknown>;
+  } catch {
+    // Keep the existing document available for repair.
   }
+  throw new Error('无法读取现有界面偏好，已保留原文件。');
 }
 
 export function loadPrefs(): Prefs {
@@ -275,6 +292,11 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
         else if (isIntIn(v, PREFS_LIMITS.workspaceWidth)) patch.workspaceWidth = v;
         else return { ok: false, error: `workspaceWidth 必须是 240–560 的整数，收到 ${JSON.stringify(v)}` };
         break;
+      case 'groupSettingsWidth':
+        if (v === null) patch.groupSettingsWidth = null;
+        else if (isIntIn(v, PREFS_LIMITS.groupSettingsWidth)) patch.groupSettingsWidth = v;
+        else return { ok: false, error: '群聊设置宽度必须是 264–680 的整数' };
+        break;
       case 'workspaceOpen':
         if (v === null) patch.workspaceOpen = null;
         else if (typeof v === 'boolean') patch.workspaceOpen = v;
@@ -291,6 +313,12 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
           patch.defaultModel = v.trim();
         } else return { ok: false, error: 'defaultModel 必须是非空字符串（≤200 字）' };
         break;
+      case 'qoderModelOverrides': {
+        const overrides = qoderModelOverridesOf(v);
+        if (!overrides) return { ok: false, error: 'Qoder 模型开关必须使用模型名和布尔值。' };
+        patch.qoderModelOverrides = overrides;
+        break;
+      }
       case 'closeBehavior':
         if (v === null) patch.closeBehavior = null;
         else if (isCloseBehavior(v)) patch.closeBehavior = v;
@@ -371,14 +399,22 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
 
 /** 合并补丁并落盘。`null` = 清掉该项；`undefined` = 不动 */
 export function savePrefs(patch: PrefsPatch): Prefs {
-  const next: Prefs = { ...loadPrefs() };
+  const next = readPreferenceDocument();
   for (const key of Object.keys(patch) as (keyof Prefs)[]) {
     const v = patch[key];
     if (v === null) delete next[key];
-    else if (v !== undefined) (next as Record<string, unknown>)[key] = v;
+    else if (v !== undefined) {
+      if (key === 'glow' || key === 'processPanel' || key === 'qoderModelOverrides') {
+        const old = next[key];
+        const kept = old && typeof old === 'object' && !Array.isArray(old) ? { ...old } as Record<string, unknown> : {};
+        if (key === 'processPanel') for (const field of ['mode', 'x', 'y', 'minX', 'minY', 'lastMode']) delete kept[field];
+        next[key] = { ...kept, ...(v as object) };
+      } else next[key] = v;
+    }
   }
-  persist(next);
-  return { ...next };
+  writeConfigFile(filePath(), next);
+  cached = normalizePrefs(next);
+  return { ...cached };
 }
 
 /**

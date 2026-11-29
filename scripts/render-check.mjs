@@ -331,40 +331,24 @@ await shot('light-contacts');
 await goContacts({ dark: true });
 await shot('dark-contacts');
 
-/**
- * A112：名册上的状态词必须按接入方式分开说。
- *
- * `needs-auth` 的中文原本一律写「未登录」，但 HTTP 类（豆包、Kimi 开放平台）
- * 压根没有「登录」这个动作 —— 用户在豆包 App / Kimi 桌面版里登录一百次也不会
- * 让这一行变绿。名册写「未登录」，等于指着一个不存在的动作让他反复重试。
- * 夹具里 doubao 是 `kind:'http' + needs-auth`，专守这一支。
- */
-await goContacts();
-const doubaoRow = await page.locator('[data-agent-row="doubao"]').first().innerText();
-const labelOk = doubaoRow.includes('缺 Key');
-if (!labelOk) failures.push(`http 类状态词应为「缺 Key」，实际：${doubaoRow.replace(/\s+/g, ' ')}`);
-console.log(labelOk ? '  ✓ http 类未就绪标「缺 Key」而不是「未登录」' : '  ❌ http 类状态词仍是「未登录」');
+const modelInContacts = await page.locator('[data-agent-row="doubao"]').count();
+if (modelInContacts) failures.push('豆包模型 API 出现在通讯录');
+console.log(modelInContacts ? '  ❌ 模型 API 出现在通讯录' : '  ✓ 通讯录只显示 Agent');
 
 /**
  * Agent 资料页的过程能力清单（A111）。
  *
- * 两个 Agent 各截一张，因为要验的是**两种不同的「不支持」**：
- *   workbuddy —— 部分支持（置灰那几项要和高亮的明显可区分）
- *   doubao    —— 空清单（七项全置灰 + 一句「只返回最终回答」的说明）
- *
- * 入口是悬停头像 → 名片里的「查看资料」。名片是 portal 渲染的，所以
- * 必须真的 hover 一次，直接找按钮会找不到。
+ * WorkBuddy 部分支持过程能力，置灰项应与已支持项区分。
  */
 async function goAgentDetail(agentId) {
   await goContacts();
-  // 通讯录整行本身就是「查看资料」按钮，直接点，不必先悬停出头像名片
-  const row = page.locator(`[data-agent-row="${agentId}"]`).first();
+  const row = page.locator(`[data-agent-profile="${agentId}"]`).first();
   await row.waitFor({ state: 'visible', timeout: 8000 });
   await row.click();
   await page.waitForTimeout(900);
 }
 
-for (const agentId of ['workbuddy', 'doubao']) {
+for (const agentId of ['workbuddy']) {
   try {
     await goAgentDetail(agentId);
     await shot(`light-detail-${agentId}`);

@@ -35,6 +35,7 @@ import { spawnSync } from 'node:child_process';
 import { AcpAdapter } from '../server/agents/adapters/acp.js';
 import type { AgentDefinition } from '../server/agents/definitions.js';
 import type { AgentEvent, SendContext } from '../server/agents/types.js';
+import { classifyFailure, failureAdvice } from '../server/agents/recovery.js';
 import { createModelRoute, deleteModelRoute } from '../server/modelRoutes.js';
 
 let pass = 0;
@@ -64,6 +65,8 @@ try {
 let mode = 'ok';
 try { mode = fs.readFileSync(path.join(dir, 'mode.txt'), 'utf8').trim(); } catch {}
 let sessionSeq = 0;
+let permissionSeq = 0;
+const promptsWaiting = new Map();
 
 function send(obj) { try { process.stdout.write(JSON.stringify(obj) + '\\n'); } catch {} }
 function respond(id, result) { send({ jsonrpc: '2.0', id, result }); }
@@ -74,6 +77,16 @@ rl.on('line', line => {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   if (!msg || typeof msg !== 'object') return;
+  if (promptsWaiting.has(msg.id) && msg.result) {
+    const prompt = promptsWaiting.get(msg.id);
+    promptsWaiting.delete(msg.id);
+    notify('session/update', {
+      sessionId: prompt.params.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: msg.result.outcome.optionId } },
+    });
+    respond(prompt.id, { stopReason: 'end_turn' });
+    return;
+  }
   if (msg.method === 'initialize') {
     if (mode === 'hang-init') return; // 永不回复，进程保持存活
     respond(msg.id, { protocolVersion: 1, agentInfo: { name: 'fake-hermes', version: '1.0.0-test' } });
@@ -81,7 +94,22 @@ rl.on('line', line => {
   }
   if (msg.method === 'session/new') {
     if (mode === 'hang-new') return; // 永不回复，进程保持存活（复现 gateway 挂死）
+    if (mode === 'agy-auth') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } });
+      return;
+    }
     sessionSeq += 1;
+    if (mode === 'agy-config' || mode === 'agy-permission') {
+      respond(msg.id, {
+        sessionId: 'agy-new-' + sessionSeq,
+        models: { availableModels: [{ modelId: 'gemini-test-high', name: 'Gemini (High)' }] },
+        configOptions: [
+          { id: 'model', category: 'model', currentValue: 'gemini-test', options: [{ value: 'gemini-test', name: 'Gemini' }] },
+          { id: 'thought_level', currentValue: 'medium', options: ['low', 'medium', 'high', 'xhigh'].map(value => ({ value })) },
+        ],
+      });
+      return;
+    }
     if (mode === 'dsh-config') {
       // DSH 0.2.2-rc.5 实测：没有 models.availableModels，模型在 configOptions
       // 里按 provider 分两层；reasoning_effort 混在一起，不能被当成模型。
@@ -118,6 +146,47 @@ rl.on('line', line => {
     return;
   }
   if (msg.method === 'session/prompt') {
+    if (mode === 'agy-work') {
+      const text = msg.params.prompt[0].text;
+      const update = update => notify('session/update', { sessionId: msg.params.sessionId, update });
+      if (text === 'warmup') {
+        respond(msg.id, { stopReason: 'end_turn' });
+        return;
+      }
+      if (text === 'control') {
+        for (const delay of [100, 250, 450, 650]) {
+          setTimeout(() => update({ sessionUpdate: 'usage_update', used: 10 }), delay);
+        }
+        return;
+      }
+      if (text === 'render') {
+        update({ sessionUpdate: 'tool_call', toolCallId: 'render', status: 'in_progress' });
+        setTimeout(() => update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'composing' } }), 700);
+        setTimeout(() => update({ sessionUpdate: 'tool_call_update', toolCallId: 'render', status: 'completed' }), 750);
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'render complete' } });
+          respond(msg.id, { stopReason: 'end_turn' });
+        }, 1550);
+        return;
+      }
+      update({ sessionUpdate: text === 'cancel' ? 'agent_message_chunk' : 'agent_thought_chunk',
+        content: { type: 'text', text: 'started' } });
+      return;
+    }
+    if (mode === 'agy-permission') {
+      const id = 'tool-approval-' + ++permissionSeq;
+      promptsWaiting.set(id, msg);
+      send({ jsonrpc: '2.0', id, method: 'session/request_permission', params: {
+        sessionId: msg.params.sessionId,
+        toolCall: { kind: 'execute', title: 'Fixture command' },
+        options: [
+          { optionId: 'reject', kind: 'reject_once', name: 'Deny' },
+          { optionId: 'always', kind: 'allow_always', name: 'Always allow' },
+          { optionId: 'once', kind: 'allow_once', name: 'Allow' },
+        ],
+      } });
+      return;
+    }
     if (mode === 'silent-prompt') {
       // 完全静默：既不发 update 也不回包 —— 必须按注入窗口快速失败
       return;
@@ -153,11 +222,19 @@ rl.on('line', line => {
     respond(msg.id, {});
     return;
   }
+  if (msg.method === 'session/close' || msg.method === 'session/resume') {
+    try { fs.appendFileSync(path.join(dir, 'config-set.jsonl'), JSON.stringify({ configId: msg.method, ...msg.params }) + '\\n'); } catch {}
+    respond(msg.id, {});
+    return;
+  }
   if (msg.method === 'session/request_permission') {
     respond(msg.id, { outcome: { outcome: 'cancelled' } });
     return;
   }
-  // session/cancel 等：忽略 —— 挂死的进程不会因为收到 cancel 就活过来
+  if (msg.method === 'session/cancel' && mode === 'agy-work') {
+    fs.appendFileSync(path.join(dir, 'cancelled.jsonl'), JSON.stringify(msg.params.sessionId) + '\\n');
+  }
+  // 模拟尚未确认取消的进程，保留旧 prompt 的 RPC ID。
 });
 `;
 
@@ -170,7 +247,7 @@ const launchesPath = path.join(tmpDir, 'launches.jsonl');
 const modePath = path.join(tmpDir, 'mode.txt');
 const configSetPath = path.join(tmpDir, 'config-set.jsonl');
 
-function setMode(mode: 'ok' | 'hang-new' | 'hang-init' | 'dsh-config' | 'slow-prompt' | 'silent-prompt'): void {
+function setMode(mode: 'ok' | 'hang-new' | 'hang-init' | 'dsh-config' | 'slow-prompt' | 'silent-prompt' | 'agy-auth' | 'agy-config' | 'agy-permission' | 'agy-work'): void {
   fs.writeFileSync(modePath, mode, 'utf8');
 }
 function readLaunches(): number[] {
@@ -184,7 +261,7 @@ function readLaunches(): number[] {
     })
     .filter(pid => pid > 0);
 }
-function readConfigSets(): Array<{ configId?: string; value?: unknown; sessionId?: string }> {
+function readConfigSets(): Array<{ configId?: string; value?: unknown; sessionId?: string; mcpServers?: { name: string }[] }> {
   if (!fs.existsSync(configSetPath)) return [];
   return fs.readFileSync(configSetPath, 'utf8')
     .split('\n')
@@ -663,8 +740,7 @@ console.log('[B] 自愈后同一适配器换全新进程正常工作');
     say('B3', '拉起的是全新进程（pid 与 [A] 的三个都不同）',
       pids.length === 4 && pids[3] !== aPids[0] && pids[3] !== aPids[1] && pids[3] !== aPids[2], `pids=${pids.join(',')}`);
     say('B4', '文本内容来自新进程（hello）', text?.content === 'hello', `text=${String(text?.content)}`);
-    const sessions = (bAdapter as unknown as { acpSessions: Map<string, string> }).acpSessions;
-    const mapped = sessions.get('sess-ok2') ?? '';
+    const mapped = events.find(event => event.type === 'init')?.resumeToken ?? '';
     say('B5', '会话映射指向新进程的 sessionId（内嵌新 pid）',
       mapped.includes(String(pids[3] ?? '')), `mapped=${mapped}`);
   } finally {
@@ -691,8 +767,166 @@ console.log('[C] initialize 超时：同样杀树重建重试一次');
     const dead1 = pids[0] !== undefined && await waitPidDead(pids[0]);
     const dead2 = pids[1] !== undefined && await waitPidDead(pids[1]);
     say('C5', '两个进程都已被杀', dead1 && dead2, `pids=${pids.join(',')}`);
+
+    const status = await cAdapter.probe();
+    say('C6', '握手重试超时后仍识别 CLI 已安装且连接待确认',
+      status.installed && status.availability === 'unknown' && status.probeState === 'timeout');
   } finally {
     cAdapter?.dispose();
+  }
+}
+
+console.log('[Antigravity] 探测登录、原生参数和 ACP 会话续接');
+{
+  const def: AgentDefinition = {
+    ...buildDef(),
+    defaultModel: 'gemini-test',
+    acp: {
+      probeSession: true,
+      resumeSessions: true,
+      clientApprovesFullAccess: true,
+      sessionOptions: {
+        model: 'model', reasoning: 'thought_level', defaultReasoning: 'medium', mode: 'mode',
+        modes: { default: 'default', plan: 'plan', acceptEdits: 'accept-edits' },
+      },
+    },
+  };
+  resetLaunches();
+  const adapter = new AcpAdapter(def, { requestTimeoutMs: INJECTED_TIMEOUT, initTimeoutMs: INJECTED_TIMEOUT });
+  try {
+    setMode('agy-auth');
+    const loggedOut = await adapter.probe();
+    say('AG1', '握手成功但创建会话需要鉴权时显示待登录', loggedOut.availability === 'needs-auth');
+
+    setMode('agy-config');
+    const loggedIn = await adapter.probe();
+    say('AG2', '登录后重新握手并关闭临时探测会话', loggedIn.availability === 'ready' && readConfigSets().some(p => p.configId === 'session/close'));
+    say('AG3', '模型菜单采用 ACP 的独立模型项', adapter.availableModels.map(m => m.modelId).join() === 'gemini-test');
+    say('AG3b', '模型菜单展示 ACP 上报的思考档位',
+      adapter.availableModels[0]?.reasoning?.levels.map(level => level.value).join() === 'low,medium,high,xhigh');
+    const { events } = await collect(adapter, {
+      ...makeCtx('clab-agy-chat', 'gemini-test-high'), permissionMode: 'plan', resumeToken: 'agy-persisted-session',
+    }, WATCHDOG_MS);
+    const params = readConfigSets().filter(p => p.sessionId === 'agy-persisted-session');
+    say('AG4', '通过 ACP 恢复持久会话', params[0]?.configId === 'session/resume' && events.some(e => e.type === 'text'));
+    const sameSession = { ...makeCtx('clab-agy-chat', 'gemini-test-high'), resumeToken: 'agy-persisted-session' };
+    await collect(adapter, { ...sameSession, historySearchTool: true }, WATCHDOG_MS);
+    await collect(adapter, sameSession, WATCHDOG_MS);
+    const kbMounts = readConfigSets().filter(row => row.configId === 'session/resume' && row.sessionId === sameSession.resumeToken);
+    say('AG4b', '同一会话仅在获准的回合挂载知识库工具', JSON.stringify(kbMounts.map(row =>
+      row.mcpServers?.map(server => server.name))) === JSON.stringify([[], ['kb'], []]));
+    say('AG5', '计划档和旧模型组合按独立 ACP 配置下发',
+      [['mode', 'plan'], ['model', 'gemini-test'], ['thought_level', 'high']].every(([id, value]) => params.some(p => p.configId === id && p.value === value)));
+    const defaultTurn = await collect(adapter, { ...makeCtx('clab-agy-default'), model: undefined }, WATCHDOG_MS);
+    const defaultParams = readConfigSets().filter(p => p.sessionId?.startsWith('agy-new-'));
+    say('AG6', '未指定模型或推理档时下发 Antigravity 默认配置', defaultTurn.events.some(e => e.type === 'text') &&
+      [['model', 'gemini-test'], ['thought_level', 'medium']].every(([id, value]) => defaultParams.some(p => p.configId === id && p.value === value)));
+    await collect(adapter, { ...makeCtx('clab-agy-extra', 'gemini-test'), reasoningEffort: 'xhigh' }, WATCHDOG_MS);
+    say('AG6b', '显式设置超高思考档时下发 xhigh',
+      readConfigSets().some(p => p.configId === 'thought_level' && p.value === 'xhigh'));
+  } finally {
+    adapter.dispose();
+  }
+}
+
+console.log('[Antigravity] 全放行、场景工具限制及手动授权等待');
+{
+  setMode('agy-permission');
+  resetLaunches();
+  const adapter = new AcpAdapter({ ...buildDef(), acp: { clientApprovesFullAccess: true } }, {
+    requestTimeoutMs: INJECTED_TIMEOUT,
+    initTimeoutMs: INJECTED_TIMEOUT,
+  });
+  try {
+    const open = await collect(adapter, {
+      ...makeCtx('agy-full'), allowedTools: ['shell'], permissionMode: 'bypassPermissions',
+    }, WATCHDOG_MS);
+    say('AP1', '当前轮全放行返回一次性允许，且不发授权卡',
+      open.events.some(e => e.type === 'text' && e.content === 'once') &&
+      !open.events.some(e => e.type === 'permission_request' || e.type === 'error'));
+    const restricted = await collect(adapter, {
+      ...makeCtx('agy-restricted'), permissionMode: 'bypassPermissions',
+    }, WATCHDOG_MS);
+    say('AP2', '全放行仍受场景工具白名单限制',
+      restricted.events.some(e => e.type === 'text' && e.content === 'reject'));
+    const manual: AgentEvent[] = [];
+    for await (const event of adapter.send({
+      ...makeCtx('agy-manual'), allowedTools: ['shell'], permissionMode: 'default',
+    })) {
+      manual.push(event);
+      if (event.type === 'permission_request') {
+        await sleep(INJECTED_TIMEOUT + 200);
+        say('AP3', '超过空闲窗口后仍能答复手动授权',
+          adapter.resolvePermission(event.requestId, { behavior: 'allow', optionId: 'once' }));
+      }
+    }
+    say('AP4', '人工允许后工具继续执行并正常结束',
+      manual.some(e => e.type === 'text' && e.content === 'once') && !manual.some(e => e.type === 'error'));
+  } finally {
+    adapter.dispose();
+  }
+}
+
+console.log('[Antigravity] 登录服务器不可达与本机登录态区分');
+{
+  const def = buildDef();
+  const adapter = new AcpAdapter({
+    ...def,
+    descriptor: { ...def.descriptor, id: 'antigravity' },
+    acp: { probeSession: true, env: {
+      HTTPS_PROXY: 'http://127.0.0.1:1', https_proxy: 'http://127.0.0.1:1',
+      NO_PROXY: '', no_proxy: '',
+    } },
+  }, { requestTimeoutMs: INJECTED_TIMEOUT, initTimeoutMs: INJECTED_TIMEOUT });
+  try {
+    setMode('agy-auth');
+    const status = await adapter.probe();
+    say('AG7', 'Google 登录服务连不上时显示网络不通',
+      status.availability === 'unreachable' && status.installed && !!status.statusDetail?.includes('Google'));
+    const { events } = await collect(adapter, makeCtx('agy-offline'), WATCHDOG_MS);
+    const error = errorMessage(events);
+    say('AG8', '发送路径同样归类为网络问题，恢复提示只指向网络或代理',
+      classifyFailure(error) === 'network' && !/重新登录|acp --login/.test(failureAdvice('antigravity', error) ?? ''));
+    setMode('agy-config');
+    say('AG9', '网络恢复后可以用原登录建立会话', (await adapter.probe()).availability === 'ready');
+  } finally {
+    adapter.dispose();
+  }
+}
+
+console.log('[Antigravity] 模型推理、工具执行和静默恢复');
+{
+  setMode('agy-work');
+  resetLaunches();
+  const def = buildDef();
+  const adapter = new AcpAdapter({ ...def, descriptor: { ...def.descriptor, id: 'antigravity' } }, {
+    requestTimeoutMs: 500, initTimeoutMs: INJECTED_TIMEOUT, promptHardCapMs: 3500,
+  });
+  const base = makeCtx('antigravity-work');
+  const cancels = path.join(tmpDir, 'cancelled.jsonl');
+  try {
+    await collect(adapter, { ...base, prompt: 'warmup' }, WATCHDOG_MS);
+    const control = await collect(adapter, { ...base, prompt: 'control' }, WATCHDOG_MS);
+    say('AW1', '额度和会话元数据持续回传时，仍及时结束零进展请求',
+      errorMessage(control.events).includes('ACP 请求超时') && control.elapsedMs < 900, `elapsed=${control.elapsedMs}ms`);
+    const stalled = await collect(adapter, { ...base, prompt: 'stall' }, WATCHDOG_MS);
+    say('AW2', '已开始但卡住的推理明确指明阶段，并保留继续入口所需的会话',
+      errorMessage(stalled.events).includes('推理长时间未回传进度') && stalled.elapsedMs >= 1300);
+    const abort = new AbortController();
+    const resuming = makeCtx('antigravity-resume');
+    let native: string | undefined;
+    for await (const event of adapter.send({ ...resuming, prompt: 'cancel', signal: abort.signal })) {
+      if (event.type === 'init') native = event.resumeToken ?? undefined;
+      if (event.type === 'text') abort.abort();
+    }
+    const resumed = await collect(adapter, { ...resuming, prompt: 'render' }, WATCHDOG_MS);
+    const cancelCount = fs.readFileSync(cancels, 'utf8').trim().split('\n').filter(line => JSON.parse(line) === native).length;
+    say('AW3', '旧轮取消只通知一次，旧计时器不会中止同一原生会话的续跑',
+      cancelCount === 1 && resumed.events.some(event => event.type === 'done') &&
+      resumed.events.some(event => event.type === 'text' && event.content === 'render complete') &&
+      !resumed.events.some(event => event.type === 'error'), `cancelCount=${cancelCount}, elapsed=${resumed.elapsedMs}ms`);
+  } finally {
+    adapter.dispose();
   }
 }
 

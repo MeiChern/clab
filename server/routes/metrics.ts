@@ -7,9 +7,46 @@
  */
 
 import type { Express } from 'express';
-import { computeMetrics } from '../metrics.js';
+import { computeMetrics, computeWorkActivity } from '../metrics.js';
+import { readAgentQuotaGroups } from '../agents/quota-registry.js';
+import { registry } from '../agents/registry.js';
 
 export function registerMetricsRoutes(app: Express): void {
+  app.get('/api/metrics/quotas', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (req.query.stream === '1') {
+      res.set('Content-Type', 'text/event-stream; charset=utf-8');
+      res.set('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+      const send = (payload: object) => {
+        if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      };
+      try {
+        await readAgentQuotaGroups(registry.list(), req.query.refresh === '1', group => send({ group }));
+        send({ done: true });
+      } catch {
+        send({ error: true });
+      } finally {
+        if (!res.destroyed) res.end();
+      }
+      return;
+    }
+    try {
+      res.json({ groups: await readAgentQuotaGroups(registry.list(), req.query.refresh === '1') });
+    } catch {
+      res.sendStatus(500);
+    }
+  });
+
+  app.get('/api/metrics/activity', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json({ days: computeWorkActivity() });
+    } catch {
+      res.sendStatus(500);
+    }
+  });
+
   app.get('/api/metrics/overview', (_req, res) => {
     try {
       res.json(computeMetrics());

@@ -3,9 +3,11 @@ import { createPortal } from 'react-dom';
 import { RefreshCw, RotateCcw, X } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
 import { InstallCard } from './InstallCard';
+import { VendorComponentRow } from './VendorComponentCard';
 import { useOverflowY } from '../hooks/useOverflowY';
 import {
   agentStatusViewOf,
+  agentEntryAction,
   availabilityLabelOf,
   COMING_SOON_STATUS_LABEL,
   COMING_SOON_TIER_LABEL,
@@ -54,6 +56,7 @@ interface GetAgentsDialogProps {
   onClose: () => void;
   onReprobe?: () => void;
   onOpenCredential?: (agentId: string) => void;
+  onStartChat?: (agentId: string) => void;
   /** 点名字看完整资料（可选；清单页里点了会先关掉自己） */
   onViewDetail?: (agentId: string) => void;
   /** 把「已从列表移除」的内置 Agent 放回 Agent 列表 */
@@ -83,10 +86,7 @@ const GROUP_HINT: Record<InstallMethod, string> = {
 /**
  * 进清单的判定（A71）。
  *
- * `method:'key'` 的条目是**特例**：它们由本应用直接发 HTTP 或走内置 SDK，
- * 机器上不用装任何东西，缺凭据时状态是 `needs-auth` —— 如果按"只有未安装才进清单"
- * 判断，豆包 / Kimi / WorkBuddy 永远不会出现在这个清单里，而它们恰恰是新用户
- * 最先要处理的三条（不填 Key 一条都用不了）。
+ * 内置 SDK 等 Agent 可直接配置凭据，缺 Key 时也需要在清单里给出入口。
  *
  * 其余条目仍然是「没装 / 装了起不来」才进 —— 已经装好只差登录的 CLI 不进来，
  * 否则用户会被引去重装一个没坏的东西。
@@ -107,6 +107,7 @@ export function GetAgentsDialog({
   onClose,
   onReprobe,
   onOpenCredential,
+  onStartChat,
   onViewDetail,
   onRestore,
 }: GetAgentsDialogProps) {
@@ -134,7 +135,8 @@ export function GetAgentsDialog({
   }, [open, onClose]);
 
   const pending = useMemo(() => agents.filter(isInstallable), [agents]);
-  const readyCount = agents.filter(a => a.status.availability === 'ready').length;
+  const ready = agents.filter(agent => agent.status.availability === 'ready' && agentEntryAction(agent) === 'chat');
+  const readyCount = ready.length;
 
   const groups = useMemo(() => {
     const byMethod = new Map<InstallMethod, RegisteredAgent[]>();
@@ -186,7 +188,7 @@ export function GetAgentsDialog({
               className="mt-1 text-secondary"
               style={{ color: 'var(--td-text-color-secondary)' }}
             >
-              这些命令行工具不在安装包里，需要装到你的机器上
+              使用已就绪的 Agent，或获取其他 Agent
             </p>
           </div>
           <span
@@ -214,6 +216,17 @@ export function GetAgentsDialog({
           className="tc-scroll-fade min-h-0 flex-1 overflow-y-auto"
           data-fade={overflowing ? '1' : undefined}
         >
+          {!!ready.length && onStartChat && <section className="px-5 pb-3 pt-2" aria-label="可直接使用的 Agent">
+            <h3 className="py-2 text-secondary font-medium">可直接使用</h3>
+            {ready.map(agent => <button key={agent.id} type="button" data-get-agents-start={agent.id}
+              className="tc-list-item flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left"
+              onClick={() => { onClose(); onStartChat(agent.id); }}>
+              <AgentAvatar id={agent.id} name={agent.name} icon={agent.icon} src={agent.logoUrl} color={agent.color}
+                availability={agent.status.availability} />
+              <span className="min-w-0 flex-1 truncate text-body">{agent.name}</span>
+              <span className="shrink-0 text-caption">发消息</span>
+            </button>)}
+          </section>}
           {/* 已从列表移除：用户自己隐藏的内置 Agent，一行一个「重新添加」。
               与下面的安装分组无关 —— 它们不缺安装、不缺 Key，缺的只是一次恢复。 */}
           {hiddenAgents.length > 0 && (
@@ -249,7 +262,6 @@ export function GetAgentsDialog({
                     src={a.logoUrl}
                     color={a.color}
                     availability={a.status.availability}
-                    size={28}
                   />
                   <span
                     className="min-w-0 flex-1 truncate text-body"
@@ -326,7 +338,6 @@ export function GetAgentsDialog({
                           src={a.logoUrl}
                           color={a.color}
                           availability={a.status.availability}
-                          size={28}
                         />
                         {onViewDetail ? (
                           <button
@@ -356,6 +367,9 @@ export function GetAgentsDialog({
                           {availabilityLabelOf(a)}
                         </span>
                       </div>
+                      {a.id === 'antigravity' && (
+                        <VendorComponentRow agentId={a.id} onInstalled={onReprobe} />
+                      )}
                       <InstallCard
                         agent={a}
                         bare
@@ -401,7 +415,8 @@ export function GetAgentsDialog({
                   data-coming-soon-row={a.id}
                   data-coming-soon-selectable="0"
                 >
-                  <div className="flex items-baseline gap-2">
+                  <div className="flex items-center gap-2">
+                    <AgentAvatar id={a.id} name={a.name} tileSize={22} />
                     <span
                       className="min-w-0 flex-1 truncate text-body"
                       style={{ color: 'var(--td-text-color-secondary)' }}

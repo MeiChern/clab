@@ -15,6 +15,7 @@ import './lib/temp-data-dir.js';
 import net from 'net';
 import {
   resolveModelForAgent,
+  setCatalogModelLookup,
   PLATFORM_DEFAULT_MODEL,
   SDK_DEFAULT_MODEL,
 } from '../server/model-routing.js';
@@ -69,15 +70,16 @@ function ok(cond: boolean, label: string, detail?: string) {
     'SDK：缺省应回落到 SDK 默认模型 default-model'
   );
   eq(resolveModelForAgent('workbuddy', ''), SDK_DEFAULT_MODEL, 'SDK：空串应视作未指定');
+  eq(resolveModelForAgent('workbuddy', SDK_DEFAULT_MODEL), SDK_DEFAULT_MODEL, 'WorkBuddy 接收自己的默认别名');
+  eq(resolveModelForAgent('codex', SDK_DEFAULT_MODEL), resolveModelForAgent('codex'), 'Codex 不接收 WorkBuddy 的默认别名');
 
   // 白名单类（opencode）：只有命中白名单才采用
   const oc = findDef('opencode')!;
   eq(resolveModelForAgent('opencode', oc.defaultModel!), oc.defaultModel!, '白名单：命中的请求值应被采用');
-  eq(
-    resolveModelForAgent('opencode', oc.models![2]),
-    oc.models![2],
-    '白名单：白名单里的其它项也应被采用'
-  );
+  const additional = 'test-provider/additional-model';
+  setCatalogModelLookup((agent, model) => agent === 'opencode' && model === additional);
+  eq(resolveModelForAgent('opencode', additional), additional, '动态目录中的其它模型也应被采用');
+  setCatalogModelLookup(null);
   // 这是本次修复的核心：平台默认模型曾被原样注入 opencode，直接报
   // Invalid model reference 让它完全不可用
   eq(

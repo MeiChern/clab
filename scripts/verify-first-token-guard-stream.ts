@@ -11,6 +11,7 @@
  */
 import './lib/temp-data-dir.js';
 import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { withFirstTokenGuard, guardTimeoutMessage } from '../server/agents/firstTokenGuardStream.js';
 import type { AgentEvent } from '../server/agents/types.js';
 
@@ -41,15 +42,38 @@ async function collect(it: AsyncIterable<AgentEvent>): Promise<AgentEvent[]> {
 async function main() {
   // [1] 措辞中性（推广到所有通道，不写死 SDK / 模型）
   const msg = guardTimeoutMessage(120_000);
-  ok(msg.includes('120 秒') && !/SDK|模型/.test(msg), '超时措辞中性且含秒数', msg);
+  ok(msg.includes('120 秒') && msg.includes('超时') && !/SDK|模型/.test(msg), '超时文案可标为重试且含秒数', msg);
 
   // [2] 首字前超时 → throw 人话错误
   {
-    const guarded = withFirstTokenGuard(delayedSource(500), 60);
+    const guarded = withFirstTokenGuard(() => delayedSource(500), { timeoutMs: 60 });
     let threw: Error | null = null;
     try { await collect(guarded); } catch (e) { threw = e as Error; }
     ok(threw !== null, '首字前超时会抛出');
-    ok(!!threw && /秒没有任何响应/.test(threw.message), '抛的是人话错误', threw?.message);
+    ok(!!threw && /仍未收到回复或任务进展/.test(threw.message), '错误说明仍在等待回复或任务进展', threw?.message);
+  }
+
+  // The real CLI emits a synthetic init before spawning the process.
+  {
+    const parent = new AbortController();
+    const seen: AgentEvent['type'][] = [];
+    let adapterCancelled = false;
+    let threw: Error | null = null;
+    const guarded = withFirstTokenGuard(async function* (signal) {
+      yield { type: 'init', sessionId: 's', source: 'structured_cli' };
+      yield { type: 'usage', tokens: 0 };
+      yield { type: 'raw', channel: 'cli:startup', payload: {} };
+      yield { type: 'text', content: ' \n' };
+      try { await delay(500, undefined, { signal }); }
+      catch (error) { adapterCancelled = signal.aborted; throw error; }
+    }, { signal: parent.signal, timeoutMs: 60 });
+    try {
+      for await (const event of guarded) seen.push(event.type);
+    } catch (error) { threw = error as Error; }
+    await sleep(0);
+    ok(seen.join(',') === 'init,usage,raw,text', '启动、用量、原始事件和空白文本按原顺序透传', seen.join(','));
+    ok(!!threw && /仍未收到回复或任务进展/.test(threw.message), '仅有元数据或空白仍会超时', threw?.message);
+    ok(adapterCancelled && !parent.signal.aborted, '超时会通知适配器中止，调用方收到超时错误');
   }
 
   // [3] 首字及时到达 → 正常透传，不误杀
@@ -59,7 +83,7 @@ async function main() {
       { type: 'text', content: 'hi' },
       { type: 'done' },
     ];
-    const got = await collect(withFirstTokenGuard(delayedSource(10, events), 300));
+    const got = await collect(withFirstTokenGuard(() => delayedSource(10, events), { timeoutMs: 300 }));
     ok(got.length === 3, '首字及时到达：事件全透传', `收到 ${got.length}`);
     ok(got[1]?.type === 'text' && got[2]?.type === 'done', '事件顺序不变');
   }
@@ -68,16 +92,31 @@ async function main() {
   {
     const source: AsyncIterable<AgentEvent> = {
       async *[Symbol.asyncIterator]() {
-        yield { type: 'init', sessionId: 's' } as AgentEvent;
+        yield { type: 'init', sessionId: 's' };
+        yield { type: 'tool', id: 'long-tool', name: 'Read' };
         await sleep(180); // 远超 60ms 阈值
         yield { type: 'text', content: 'after long tool' } as AgentEvent;
       },
     };
     let threw: Error | null = null;
     let got: AgentEvent[] = [];
-    try { got = await collect(withFirstTokenGuard(source, 60)); } catch (e) { threw = e as Error; }
-    ok(threw === null, '首字后 180ms 长间隔不被误杀（防误杀长任务）', threw?.message ?? 'ok');
-    ok(got.length === 2 && got[1]?.type === 'text', '长间隔后正文照常到达', JSON.stringify(got.map(e => e.type)));
+    try { got = await collect(withFirstTokenGuard(() => source, { timeoutMs: 60 })); } catch (e) { threw = e as Error; }
+    ok(threw === null, '工具启动后可超过首字等待时间', threw?.message ?? 'ok');
+    ok(got.length === 3 && got[2]?.type === 'text', '长间隔后正文照常到达', JSON.stringify(got.map(e => e.type)));
+  }
+
+  {
+    const parent = new AbortController();
+    const guarded = withFirstTokenGuard(async function* () {
+      yield { type: 'init', sessionId: 's' };
+      await sleep(500);
+    }, { signal: parent.signal, timeoutMs: 80 });
+    const iterator = guarded[Symbol.asyncIterator]();
+    await iterator.next();
+    const pending = iterator.next();
+    parent.abort();
+    const result = await pending;
+    ok(result.done === true, '等待首个进展时可以主动暂停');
   }
 
   // [5] 反向探针：如果不包护栏，慢源不会抛（证明超时断言不是恒真）
@@ -89,10 +128,10 @@ async function main() {
 
   // [6] 静态闸门：registry.stream 真的包了，且有关闭开关
   const src = readFileSync(new URL('../server/agents/registry.ts', import.meta.url), 'utf8');
-  ok(src.includes('withFirstTokenGuard(source)'), 'registry.stream 包装护栏');
+  ok(src.includes('withFirstTokenGuard(signal => provider.send({ ...request, signal })'), 'registry.stream 将超时信号传给适配器');
   ok(src.includes('CLAB_REGISTRY_FIRST_TOKEN_GUARD'), '有一键关闭开关（可回退）');
   // 反向探针：包装调用出现在 stream 方法体内（不是 import 完没用）
-  const streamBlock = src.slice(src.indexOf('stream(id: string'), src.indexOf('stream(id: string') + 1400);
+  const streamBlock = src.slice(src.indexOf('stream(id: string'), src.indexOf('private async *observeResponse'));
   ok(streamBlock.includes('withFirstTokenGuard'), '包装在 stream() 方法体内');
 
   // [7] 静态闸门：turn-runner 既有 catch/finish 负责 error + run_end（护栏不重复造）

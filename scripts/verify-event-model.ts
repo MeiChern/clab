@@ -523,73 +523,10 @@ function asArray(ev: AgentEvent | AgentEvent[] | null): AgentEvent[] {
 }
 
 {
-  const agy = mapperOf('antigravity');
-  ok(!!agy, 'antigravity：有行映射器');
-
-  // ACTIVE 与 DONE 都带 text_delta（短回复只有 DONE），必须无条件拼接
-  eq(
-    asArray(agy!({ event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'ap' } }))[0]?.type,
-    'text',
-    'agy：ACTIVE 增量 → text'
-  );
-  eq(
-    asArray(agy!({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'ple' } }))[0]?.type,
-    'text',
-    'agy：DONE 增量也照发'
-  );
-
-  const toolEvs = asArray(
-    agy!({
-      event: 'step_update',
-      step_update: {
-        step_index: 4,
-        state: 'DONE',
-        step_type: 'tool',
-        tool_name: 'run_command',
-        tool_info: { name: 'run_command', parameters: { CommandLine: 'echo hi' }, output: 'hi\r\n' },
-      },
-    })
-  );
-  eq(toolEvs.length, 2, 'agy：工具步骤拆成工具 + 结果');
-  eq(toolEvs[1]?.type === 'tool_result' ? (toolEvs[1] as any).isError : true, false, 'agy：工具成功不标错');
-
-  const failTool = asArray(
-    agy!({
-      event: 'step_update',
-      step_update: {
-        step_index: 5,
-        state: 'DONE',
-        step_type: 'tool',
-        tool_info: { name: 'run_command', parameters: {}, error: { type: 'denied', message: 'soft-denied' } },
-      },
-    })
-  );
-  eq(failTool[1]?.type === 'tool_result' ? (failTool[1] as any).isError : false, true, 'agy：工具失败标错');
-
-  const agyUsage = asArray(
-    agy!({ event: 'result', result: { status: 'SUCCESS', response: 'apple', usage: { total_tokens: 1234 } } })
-  );
-  const usageEv = agyUsage.find(e => e.type === 'usage') as any;
-  eq(usageEv?.tokens, 1234, 'agy：result 里的用量');
-  // 已经拼过 delta 就不能再把整轮 response 发一遍（会重复整段正文）
-  eq(agyUsage.some(e => e.type === 'text'), false, 'agy：拼过 delta 后不重复发 response');
-
-  const agyErr = asArray(agy!({ event: 'result', result: { status: 'ERROR', error: 'invalid model selection' } }));
-  eq(agyErr[0]?.type, 'error', 'agy：非 SUCCESS 状态 → error');
-
-  const agyDef = AGENT_DEFS.find(d => d.descriptor.id === 'antigravity')!;
-  eq(
-    agyDef.cli!.extractResumeToken?.({ event: 'init', conversation_id: 'conv-1' }) ?? '',
-    'conv-1',
-    'agy：init 取 conversation_id'
-  );
-}
-
-{
-  // 一个全新的 mapper：没有任何 delta，result.response 必须兜底成正文
-  const fresh = mapperOf('antigravity')!;
-  const fallback = asArray(fresh({ event: 'result', result: { status: 'SUCCESS', response: '只有 result 的短回复' } }));
-  eq(fallback[0]?.type === 'text' ? (fallback[0] as any).content : '', '只有 result 的短回复', 'agy：无 delta 时用 response 兜底');
+  const agy = AGENT_DEFS.find(d => d.descriptor.id === 'antigravity');
+  eq(agy?.descriptor.kind, 'acp', 'Antigravity：使用 ACP 事件通道');
+  eq(agy?.acp?.args, ['acp'], 'Antigravity：启动官方 ACP 命令');
+  ok(!agy?.cli, 'Antigravity：没有旧 headless 通道');
 }
 
 {

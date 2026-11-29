@@ -316,6 +316,55 @@ console.log('\n[2] 项目列表：名称 / 路径 / 会话数');
   await ctx.close();
 }
 
+// ============= 项目列表排序与筛选 =============
+console.log('\n项目列表：排序、筛选与路径搜索');
+{
+  const archived = {
+    ...PROJECT_B, id: 'p-archive', name: 'archive', path: 'd:/history/archive',
+    managed: false, sessionCount: 5, archiveCount: 5, agents: ['qoder', 'codex'], memory: null,
+  };
+  const { ctx, page } = await newPage({ projects: [
+    { ...PROJECT_A, agents: ['codex'] },
+    { ...PROJECT_B, name: 'aardvark', agents: ['claude'] },
+    archived,
+  ] });
+  await gotoProjects(page);
+  const rows = () => page.locator('[data-project-row]').evaluateAll(items => items.map(item => item.dataset.projectRow).join(','));
+  const toggle = page.locator('[data-project-list-controls]');
+  const options = page.getByRole('dialog', { name: '排序与筛选项目' });
+  const pick = label => options.getByText(label, { exact: true }).click();
+
+  await page.locator('[data-project-row="p-a"]').click();
+  await toggle.click();
+  await pick('会话数量');
+  ok(await rows() === 'p-archive,p-a,p-b', '会话数量从多到少');
+  await pick('项目名称');
+  ok(await rows() === 'p-b,p-archive,p-a', '项目名称升序');
+  await pick('Codex');
+  ok(await rows() === 'p-archive,p-a', 'Agent 筛选匹配项目内的实时和导入会话');
+  await pick('有项目记忆');
+  ok(await rows() === 'p-a', '有记忆筛选按实际项目记忆生效');
+  await pick('从本机历史发现');
+  ok(await rows() === 'p-archive', '本机历史筛选只显示未登记的项目');
+  ok(await page.locator('[data-project-detail="p-a"]').isVisible(), '筛选不关闭已打开的项目详情');
+  await page.keyboard.press('Escape');
+  ok(!(await options.isVisible()) && await toggle.evaluate(el => el === document.activeElement), 'Esc 关闭并回到筛选入口');
+
+  const search = page.locator('[data-project-search]');
+  await search.fill('d:/work');
+  ok(await page.locator('[data-project-search-empty]').isVisible(), '目录搜索与筛选共同生效');
+  await toggle.click();
+  await pick('工作项目');
+  ok(await rows() === 'p-a', '项目类型、Agent 与路径可以同时筛选');
+  await pick('不限 Agent');
+  ok(await rows() === 'p-b,p-a', '工作项目筛选可以和目录路径组合');
+  await options.getByRole('button', { name: '恢复默认' }).click();
+  ok(await search.inputValue() === 'd:/work' && await rows() === 'p-a,p-b', '恢复默认保留搜索输入');
+  await search.clear();
+  ok(await rows() === 'p-a,p-b,p-archive', '恢复最近活动排序与全部项目');
+  await ctx.close();
+}
+
 // ============= [3][4] 详情 + 会话过滤 =============
 console.log('\n[3] 项目详情：路径 / 记忆条 / 会话列表');
 console.log('[4] 会话过滤：只显示属于本项目的会话');
@@ -504,6 +553,12 @@ console.log('\n[9] 窄屏单栏：列表与详情互斥，详情有返回键');
   // 窄屏刚进来：只有列表，没有详情（没有自动选中第一个项目）
   ok(await page.locator('[data-project-detail]').count() === 0, '窄屏刚进入只显示列表（不自动跳详情）');
 
+  const toggle = page.locator('[data-project-list-controls]');
+  const options = page.getByRole('dialog', { name: '排序与筛选项目' });
+  await toggle.click();
+  await options.getByText('有项目记忆', { exact: true }).click();
+  await page.keyboard.press('Escape');
+
   await page.locator('[data-project-row="p-a"]').click();
   await page.waitForTimeout(500);
   ok(await page.locator('[data-project-detail="p-a"]').count() === 1, '点项目后显示详情');
@@ -514,6 +569,7 @@ console.log('\n[9] 窄屏单栏：列表与详情互斥，详情有返回键');
   await page.waitForTimeout(500);
   ok(await page.locator('[data-project-panel]').count() === 1, '返回后回到列表');
   ok(await page.locator('[data-project-detail]').count() === 0, '详情已收起');
+  ok(await page.locator('[data-project-row]').count() === 1, '窄屏返回列表后保留项目筛选');
 
   ok(errors.length === 0, '无控制台错误', errors.slice(0, 2).join(' | ') || 'clean');
   await ctx.close();

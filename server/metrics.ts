@@ -18,6 +18,7 @@ import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { dataDirPath } from './paths.js';
+import type { WorkActivityDay } from '../shared/work-activity.js';
 
 function openRo(p: string): DatabaseSync | null {
   try {
@@ -40,6 +41,48 @@ function tableExists(db: DatabaseSync, name: string): boolean {
     return !!row?.name;
   } catch {
     return false;
+  }
+}
+
+export function computeWorkActivity(): WorkActivityDay[] {
+  const chat = openRo(path.join(dataDirPath, 'chat.db'));
+  if (!chat) throw new Error('Work activity database is unavailable');
+  try {
+    const calendar = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' });
+    const cursor = new Date();
+    cursor.setDate(cursor.getDate() - 83);
+    cursor.setHours(0, 0, 0, 0);
+    const since = cursor.getTime() / 1000;
+    const days = new Map<string, { userMessages: number; completedRuns: number; sessions: Set<string> }>();
+    for (let i = 0; i < 84; i++) {
+      days.set(calendar.format(cursor), { userMessages: 0, completedRuns: 0, sessions: new Set() });
+      cursor.setDate(cursor.getDate() + 1);
+      cursor.setHours(0, 0, 0, 0);
+    }
+
+    // Group days in Node's local time zone, which also honors IANA TZ values on Windows.
+    const events = chat.prepare(`
+      WITH activity(at, sessionId, completed) AS (
+        SELECT unixepoch(created_at), session_id, 0 FROM messages WHERE role = 'user'
+        UNION ALL
+        SELECT unixepoch(finished_at), session_id, 1 FROM runs WHERE status = 'finished'
+      )
+      SELECT at, sessionId, completed FROM activity WHERE at >= ? AND at < ?
+    `).iterate(since, cursor.getTime() / 1000) as unknown as Iterable<{
+      at: number; sessionId: string | null; completed: 0 | 1;
+    }>;
+    for (const event of events) {
+      const day = days.get(calendar.format(event.at * 1000));
+      if (!day) continue;
+      day.completedRuns += event.completed;
+      day.userMessages += 1 - event.completed;
+      if (event.sessionId) day.sessions.add(event.sessionId);
+    }
+    return [...days].map(([date, { userMessages, completedRuns, sessions }]) => ({
+      date, userMessages, completedRuns, activeSessions: sessions.size,
+    }));
+  } finally {
+    chat.close();
   }
 }
 

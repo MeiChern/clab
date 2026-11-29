@@ -18,7 +18,7 @@
  *    不需要自己算选区，undo/redo 栈也由浏览器维护 —— 自己拼「插入 + 恢复
  *    选区」会把用户的撤销历史打碎。
  * 2. **粘贴不能走 execCommand**。Chromium 明确禁止脚本执行 paste（永远返回
- *    false），只能读 `navigator.clipboard.readText()` 再手动插。插完必须
+ *    false），要通过 Clipboard API 读取。文本插完必须
  *    **派发一个 input 事件**，否则 TDesign 的受控状态不更新，字插进去了
  *    但 React 以为还是空的（下次一渲染就没了）。
  * 3. **拿不到 textarea 就安静失败**。组件是异步挂载的，找不到时什么都别做，
@@ -113,9 +113,27 @@ export interface SenderEditResult {
 
 /** 右键菜单的每一项调用的就是它。返回结果供调用方决定要不要弹提示 */
 export async function senderEdit(
-  action: 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll' | 'clear'
+  action: 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll' | 'clear',
+  pasteImages?: (files: File[]) => Promise<void>
 ): Promise<SenderEditResult> {
   if (action === 'paste') {
+    if (pasteImages && navigator.clipboard?.read) {
+      let files: File[] = [];
+      try {
+        focusTextarea();
+        for (const item of await navigator.clipboard.read()) {
+          const type = item.types.find(type => type.startsWith('image/'));
+          if (type) files.push(new File([await item.getType(type)], '', { type }));
+        }
+      } catch {
+        // Some browsers permit readText while restricting access to clipboard items.
+        files = [];
+      }
+      if (files.length) {
+        await pasteImages(files);
+        return { ok: true };
+      }
+    }
     return (await pasteText())
       ? { ok: true }
       : { ok: false, note: '读取剪贴板失败，请用 Ctrl+V 粘贴' };

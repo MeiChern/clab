@@ -14,7 +14,8 @@
  */
 
 import { build } from 'esbuild';
-import { cp, mkdir, rm } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { gzipSync } from 'node:zlib';
 
 const OUT_DIR = 'dist-electron';
 
@@ -22,8 +23,9 @@ await rm(OUT_DIR, { recursive: true, force: true });
 await mkdir(OUT_DIR, { recursive: true });
 
 await build({
-  entryPoints: ['electron/main.ts'],
-  outfile: `${OUT_DIR}/main.cjs`,
+  entryPoints: ['electron/main.ts', 'electron/startup-log.ts', 'electron/workbuddy-quota.ts'],
+  outdir: OUT_DIR,
+  outExtension: { '.js': '.cjs' },
   bundle: true,
   platform: 'node',
   // Electron 44 内置 Node 24.21，这里取 node22 更保守，兼容更低版本 Electron
@@ -83,6 +85,7 @@ await cp('electron/bootstrap.cjs', `${OUT_DIR}/bootstrap.cjs`);
 // Electron 直接拒绝创建窗口（报 "Unable to load preload script"），
 // 而且是**启动即崩**，不会静默降级。
 await cp('electron/preload.cjs', `${OUT_DIR}/preload.cjs`);
+await cp('skills/group-chat', `${OUT_DIR}/group-chat-skills`, { recursive: true });
 
 /**
  * 窗口图标与托盘图标要各拷一份到 dist-electron/。
@@ -115,5 +118,30 @@ try {
  * 文件执行。
  */
 await cp('server/agents/adapters/sdk-settings-shim.cjs', `${OUT_DIR}/sdk-settings-shim.cjs`);
+
+// A remote host installs this same backend and UI using its own Node and Git.
+// Include only selected build output and the production dependency manifest.
+await cp('scripts/ssh-workspace-bootstrap.cjs', `${OUT_DIR}/ssh-workspace-bootstrap.cjs`);
+if (await readFile('dist/index.html').catch(() => null)) {
+  const source = JSON.parse(await readFile('package.json', 'utf8'));
+  const manifest = { name: source.name, version: source.version, license: source.license,
+    engines: source.engines, dependencies: source.dependencies };
+  const files = { 'package.json': Buffer.from(JSON.stringify(manifest)).toString('base64') };
+  async function include(filename) {
+    files[filename] = (await readFile(filename)).toString('base64');
+  }
+  async function includeDirectory(directory) {
+    for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+      const filename = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) await includeDirectory(filename);
+      else if (entry.isFile() && !filename.endsWith('.map')) await include(filename);
+    }
+  }
+  for (const filename of ['package-lock.json', 'LICENSE', 'THIRD-PARTY-LICENSES.txt', ...
+    ['harness.cjs', 'kb-mcp.cjs', 'sdk-settings-shim.cjs'].map(name => `${OUT_DIR}/${name}`)]) await include(filename);
+  await includeDirectory('dist');
+  await includeDirectory(`${OUT_DIR}/group-chat-skills`);
+  await writeFile(`${OUT_DIR}/ssh-workspace-runtime.json.gz`, gzipSync(JSON.stringify(files)));
+}
 
 console.log(`✓ ${OUT_DIR}/main.cjs + bootstrap.cjs + preload.cjs 构建完成`);

@@ -1,231 +1,180 @@
-import { useEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { Search, Loader2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Bot, Check, ChevronDown, Folder, Forward, Loader2, MessagesSquare, Search } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
-import { useTranslation, type MessageKey } from '../i18n';
+import { FeatureDialog } from './FeatureDialog';
+import { useTranslation } from '../i18n';
 import { api } from '../api';
+import type { Model, RegisteredAgent, Session } from '../types';
+import './handoff-dialog.css';
 
-/**
- * 跨 Agent 会话转交（A226）—— 选接手人的弹窗。
- *
- * ## 为什么是「选人即生效」而不是「选人再确认」
- *
- * 转交是**可逆**的（想换回来再走一遍同一个菜单），而且它不立刻花钱——
- * 真正的下一条指令才发生调用。给一个低风险可逆操作再加一道确认，
- * 用户会开始无脑点确认，确认框就失去意义了。
- *
- * ## 只列在线的
- *
- * 转给一个「未安装」的 Agent，下一轮必然报错——那一轮用户的问题已经
- * 排在队里了。没就绪的条目置灰并标注状态，让用户当场就知道为什么选不了。
- */
+export type ForwardRecipient = { kind: 'agent' | 'session'; id: string };
 
-interface HandoffDialogProps {
-  open: boolean;
-  /** 当前正在对话的 Agent（不参与候选） */
-  currentAgentId?: string;
+const RECENTS_KEY = 'clab:forward-recipients';
+
+export function HandoffDialog({ source, messageId, sessions, agents, onClose, onSend }: {
+  source: Session;
+  messageId?: string;
+  sessions: Session[];
+  agents: RegisteredAgent[];
   onClose: () => void;
-  /**
-   * 执行转交。由上层实现（要更新会话的 agentId 与名册状态）。
-   * 返回 ok:false 时把 error 显示在弹窗里（弹窗不关，用户可以直接重选）。
-   */
-  onHandoff: (targetAgentId: string) => Promise<{ ok: boolean; error?: string; targetName?: string }>;
-}
-
-interface AgentOption {
-  id: string;
-  name: string;
-  color?: string;
-  icon?: string;
-  logoUrl?: string;
-  availability: string;
-  custom?: boolean;
-}
-
-export function HandoffDialog({ open, currentAgentId, onClose, onHandoff }: HandoffDialogProps) {
+  onSend: (recipient: ForwardRecipient, prompt: string, model?: string) => Promise<void>;
+}) {
   const { t } = useTranslation();
-  const [agents, setAgents] = useState<AgentOption[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [kind, setKind] = useState<ForwardRecipient['kind']>('agent');
   const [keyword, setKeyword] = useState('');
-  const [pending, setPending] = useState<string | null>(null);
+  const [recipient, setRecipient] = useState<ForwardRecipient>();
+  const [catalog, setCatalog] = useState<{ agentId: string; models: Model[]; defaultModel?: string }>();
+  const [model, setModel] = useState<string>();
+  const [prompt, setPrompt] = useState('');
+  const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-
+  const instruction = useRef<HTMLTextAreaElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const [recents] = useState(() => (localStorage.getItem(RECENTS_KEY) || '').split('\n'));
+  const selectedAgentId = recipient?.kind === 'agent' ? recipient.id : undefined;
+  const currentCatalog = catalog?.agentId === selectedAgentId ? catalog : undefined;
+  const selectedMessage = messageId ? source.messages.find(message => message.id === messageId) : undefined;
   useEffect(() => {
-    if (!open) return;
-    setLoading(true);
-    setError('');
-    setKeyword('');
-    let cancelled = false;
-    api.get('/api/agents')
-      .then(r => r.json())
-      .then((data: { agents?: AgentOption[] }) => {
-        if (cancelled) return;
-        setAgents(Array.isArray(data.agents) ? data.agents : []);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
+    if (!selectedAgentId) return;
+    const controller = new AbortController();
+    api.get(`/api/agents/${encodeURIComponent(selectedAgentId)}/models`, { signal: controller.signal })
+      .then(async res => {
+        if (!res.ok) return;
+        const data = await res.json();
+        if (controller.signal.aborted) return;
+        setCatalog({ agentId: selectedAgentId,
+          models: data.selectable === false || !Array.isArray(data.models) ? [] :
+            (data.models as Model[]).filter(model => model.enabled !== false),
+          defaultModel: data.defaultModel,
+        });
+      }).catch(() => undefined);
+    return () => controller.abort();
+  }, [selectedAgentId]);
+  const matches = useMemo(() => {
+    const term = keyword.trim().toLocaleLowerCase();
+    const candidates = kind === 'agent'
+      ? agents.filter(agent => agent.status.availability === 'ready').map(agent => ({ id: agent.id, title: agent.name, agent }))
+      : sessions.filter(s => (s.kind === 'group' || s.agentId) && !s.isLocal && !s.archivedAt && s.id !== source.id)
+        .map(s => ({ id: s.id, title: s.title, agent: undefined }));
+    const rank = (id: string) => {
+      const index = recents.indexOf(`${kind}:${id}`);
+      return index < 0 ? recents.length : index;
     };
-  }, [open]);
+    return candidates.filter(row => `${row.title} ${row.id}`.toLocaleLowerCase().includes(term))
+      .sort((a, b) => rank(a.id) - rank(b.id));
+  }, [agents, kind, keyword, recents, sessions, source.id]);
 
-  const candidates = useMemo(() => {
-    const kw = keyword.trim().toLowerCase();
-    return agents
-      .filter(a => a.id !== currentAgentId)
-      .filter(a => !kw || a.name.toLowerCase().includes(kw) || a.id.toLowerCase().includes(kw))
-      .sort((a, b) => {
-        const ra = a.availability === 'ready' ? 0 : 1;
-        const rb = b.availability === 'ready' ? 0 : 1;
-        return ra - rb;
-      });
-  }, [agents, currentAgentId, keyword]);
-
-  const pick = async (agent: AgentOption) => {
-    if (pending) return;
-    if (agent.availability !== 'ready') {
-      setError(t('handoff.notReady', { name: agent.name }));
+  async function send() {
+    if (!recipient || pending) return;
+    setPending(true);
+    setError('');
+    try {
+      await onSend(recipient, prompt, model);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : t('handoff.failed'));
+      setPending(false);
       return;
     }
-    setPending(agent.id);
-    setError('');
-    const result = await onHandoff(agent.id);
-    setPending(null);
-    if (result.ok) {
-      onClose();
-    } else {
-      setError(result.error || t('handoff.failed'));
-    }
-  };
+    const key = `${recipient.kind}:${recipient.id}`;
+    try { localStorage.setItem(RECENTS_KEY, [key, ...recents.filter(id => id && id !== key)].slice(0, 8).join('\n')); }
+    finally { onClose(); }
+  }
 
-  if (!open) return null;
-
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center p-4 sm:p-6"
-      style={{ backgroundColor: 'var(--tc-mask-soft)' }}
-      onMouseDown={e => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('handoff.title')}
-        data-handoff-dialog
-        className="tc-dialog flex max-h-[min(560px,100%)] w-[min(420px,100%)] flex-col overflow-hidden rounded-2xl"
-      >
-        <div
-          className="flex h-[72px] shrink-0 items-center justify-between px-5"
-          style={{ borderBottom: '1px solid var(--tc-divider)' }}
-        >
+  return <FeatureDialog title={t(messageId ? 'handoff.forwardMessage' : 'chat.handoff')}
+    width={648} onClose={() => { if (!pending) onClose(); }} closeOnEscape={!pending} anchor="data-handoff-dialog">
+    <form className="flex min-h-0 flex-1 flex-col" onSubmit={event => { event.preventDefault(); void send(); }}>
+      <div className="clab-feature-body handoff-body">
+        <div className="handoff-source">
+          <span className="handoff-source-icon"><Forward size={19} aria-hidden="true" /></span>
           <div className="min-w-0">
-            <h3 className="text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-              {t('handoff.title')}
-            </h3>
-            <p className="truncate text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {t('handoff.subtitle')}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t('handoff.cancel')}
-            className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
-            style={{ color: 'var(--td-text-color-secondary)' }}
-          >
-            <X size={16} />
-          </button>
-        </div>
-
-        <div className="px-5 pt-3">
-          <div
-            className="flex h-10 w-full items-center gap-2 rounded-full bg-transparent px-3.5 transition-colors focus-within:bg-[var(--tc-fill-hover)]"
-            style={{ border: '1px solid var(--tc-divider)' }}
-          >
-            <Search size={14} style={{ color: 'var(--td-text-color-placeholder)' }} />
-            <input
-              value={keyword}
-              onChange={e => setKeyword(e.target.value)}
-              placeholder={t('handoff.search')}
-              data-handoff-search
-              className="w-full bg-transparent text-body outline-none"
-              style={{ color: 'var(--td-text-color-primary)' }}
-            />
-            {/* E-3：有内容时显示 × 清除（同通讯录/建群搜索框） */}
-            {keyword && (
-              <button
-                type="button"
-                onClick={() => setKeyword('')}
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full"
-                style={{ color: 'var(--td-text-color-placeholder)' }}
-                aria-label={t('contacts.clearSearch')}
-                data-handoff-search-clear
-              >
-                <X size={13} />
-              </button>
-            )}
+            <p>{t('handoff.source')}</p>
+            <strong title={source.title}>{source.title}</strong>
+            {selectedMessage?.content.trim() && <blockquote className="line-clamp-2">{selectedMessage.content.trim()}</blockquote>}
           </div>
         </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
-          {loading ? (
-            <div className="flex items-center justify-center py-8">
-              <Loader2 size={18} className="animate-spin" style={{ color: 'var(--td-text-color-placeholder)' }} />
+        <div className="handoff-grid">
+          <section className="handoff-targets" aria-label={t('handoff.recipient')}>
+            <h3>{t('handoff.recipient')}</h3>
+            <div className="handoff-switch" role="group" aria-label={t('handoff.recipient')}>
+              {(['agent', 'session'] as const).map(value => <button key={value} type="button" disabled={pending}
+                aria-pressed={kind === value}
+                onClick={() => {
+                  if (kind === value) return;
+                  setKind(value); setKeyword(''); setRecipient(undefined); setModel(undefined); setError(''); search.current?.focus();
+                }}>
+                {value === 'agent' ? <Bot size={15} aria-hidden="true" /> : <MessagesSquare size={15} aria-hidden="true" />}
+                {t(value === 'agent' ? 'handoff.newAgentChat' : 'handoff.existingChat')}
+              </button>)}
             </div>
-          ) : candidates.length === 0 ? (
-            <p className="px-3 py-8 text-center text-body" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {t('handoff.noCandidate')}
-            </p>
-          ) : (
-            candidates.map(agent => {
-              const ready = agent.availability === 'ready';
-              return (
-                <button
-                  key={agent.id}
-                  type="button"
-                  onClick={() => void pick(agent)}
-                  disabled={pending !== null}
-                  data-handoff-option={agent.id}
-                  className="tc-list-item flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:opacity-60"
-                >
-                  <AgentAvatar
-                    id={agent.id}
-                    name={agent.name}
-                    icon={agent.icon}
-                    src={agent.logoUrl}
-                    color={agent.color}
-                    availability={agent.availability as never}
-                    size={36}
-                  />
-                  <span className="min-w-0 flex-1 truncate text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-                    {agent.name}
-                  </span>
-                  {!ready && (
-                    <span className="shrink-0 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                      {/* availability 与 status.<key> 文案键一一对应（types.ts 同一套枚举） */}
-                      {t(`status.${agent.availability}` as MessageKey)}
-                    </span>
-                  )}
-                  {pending === agent.id && <Loader2 size={14} className="animate-spin" style={{ color: 'var(--td-brand-color)' }} />}
-                </button>
-              );
-            })
-          )}
+            <div className="tc-input handoff-search">
+              <Search size={15} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />
+              <input ref={search} value={keyword} onChange={event => setKeyword(event.target.value)}
+                aria-label={t('handoff.search')} placeholder={t('handoff.search')} disabled={pending}
+                onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
+                className="min-w-0 flex-1 bg-transparent outline-none" data-handoff-search />
+            </div>
+            <div className="handoff-options" role="group" aria-label={t('handoff.recipient')}>
+              {matches.map(option => {
+                const selected = recipient?.kind === kind && recipient.id === option.id;
+                return <button key={option.id} type="button" disabled={pending} aria-pressed={selected} data-handoff-option={option.id}
+                  className="handoff-option"
+                  onClick={() => {
+                    if (!selected) { setRecipient({ kind, id: option.id }); setModel(undefined); }
+                    setError(''); instruction.current?.focus();
+                  }}>
+                  {option.agent ? <AgentAvatar id={option.id} name={option.title} src={option.agent.logoUrl}
+                    icon={option.agent.icon} color={option.agent.color} tileSize={24} /> :
+                    <span className="handoff-chat-icon"><MessagesSquare size={14} aria-hidden="true" /></span>}
+                  <span className="flex-1 truncate" title={option.title}>{option.title}</span>
+                  {selected && <span className="handoff-check"><Check size={13} aria-hidden="true" /></span>}
+                </button>;
+              })}
+              {!matches.length && <p className="px-2 py-2 text-caption text-[var(--td-text-color-secondary)]">{t('handoff.noCandidate')}</p>}
+            </div>
+          </section>
+          <div className="handoff-instruction">
+            <label>
+              <strong>{t('handoff.instruction')}</strong>
+              <textarea ref={instruction} value={prompt} onChange={event => setPrompt(event.target.value)}
+                placeholder={t('handoff.promptPlaceholder')} disabled={pending} rows={3}
+                onKeyDown={event => {
+                  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }}
+                className="tc-input" />
+            </label>
+            {currentCatalog && currentCatalog.models.length > 0 && <details key={selectedAgentId} className="text-caption">
+              <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-md px-2 py-1 hover:bg-[var(--tc-fill-hover)]">
+                {currentCatalog.models.find(option => option.modelId === (model ?? currentCatalog.defaultModel))?.name || t('handoff.defaultModel')}
+                <ChevronDown size={13} aria-hidden="true" />
+              </summary>
+              <div className="mt-1 max-h-32 overflow-auto border-l border-[var(--tc-edge)] pl-2">
+                {[{ modelId: '', name: t('handoff.defaultModel') }, ...currentCatalog.models].map(option => <button
+                  key={option.modelId} type="button" disabled={pending} aria-pressed={(model ?? '') === option.modelId}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--tc-fill-hover)] aria-pressed:bg-[var(--tc-fill-selected)]"
+                  onClick={event => { setModel(option.modelId || undefined); event.currentTarget.closest('details')?.removeAttribute('open'); }}>
+                  <span className="truncate">{option.name}</span>
+                  {(model ?? '') === option.modelId && <Check size={14} aria-hidden="true" />}
+                </button>)}
+              </div>
+            </details>}
+            {kind === 'agent' && source.cwd && <div className="flex min-w-0 items-center gap-2 text-caption text-[var(--td-text-color-secondary)]" title={source.cwd}>
+              <Folder size={14} className="shrink-0" aria-hidden="true" />
+              <span className="truncate">{source.cwd}</span>
+            </div>}
+          </div>
         </div>
-
-        {error && (
-          <p className="px-5 pb-3 text-caption" style={{ color: 'var(--tc-status-danger)' }} data-handoff-error>
-            {error}
-          </p>
-        )}
-        <p className="px-5 pb-4 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          {t('handoff.footnote')}
-        </p>
+        {error && <p role="alert" className="text-body text-[var(--td-error-color)]" data-handoff-error>{error}</p>}
       </div>
-    </div>,
-    document.body
-  );
+      <div className="clab-feature-footer handoff-footer">
+        <button type="button" onClick={onClose} disabled={pending} className="tc-btn-secondary">{t('handoff.cancel')}</button>
+        <button type="submit" disabled={pending || !recipient} className="tc-btn-brand inline-flex items-center gap-1.5">
+          {pending ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Forward size={14} aria-hidden="true" />}
+          {t('handoff.send')}
+        </button>
+      </div>
+    </form>
+  </FeatureDialog>;
 }

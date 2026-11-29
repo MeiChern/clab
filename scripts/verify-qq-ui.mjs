@@ -6,7 +6,7 @@
  *   [2] 群聊 → 右侧成员栏 + 头部「群名（N）」
  *   [3] 单聊 → 头部名字 + 在线状态
  *   [4] 会话右键 → 置顶 / 标记未读 / 免打扰 / 复制名称 / 删除
- *   [5] 通讯录 → 搜索框 + 右侧「+」+ 联系人/群聊 两个 Tab
+ *   [5] 通讯录 → Agent 搜索框和添加菜单
  *   [6] 视觉 → 侧栏宽度令牌、会话头部与消息区同色、标题 16px
  *
  * 全离线：静态服务器托管 dist/ + Playwright 拦 /api/** 喂夹具。
@@ -149,25 +149,13 @@ ok((await page.getByRole('tooltip').count()) === 0, '移开后名片消失');
 // ============= [2] 群聊：右栏 + 头部人数 =============
 console.log('\n[2] 群聊成员栏');
 await go('/chat/g1');
-const memberPanel = page.locator('aside[aria-label="群聊成员"]');
-// A72 起默认折叠：成员栏是查阅面板，236px 常驻会挤掉消息区四分之一。
-// 先断言「默认不在」，再展开验内容 —— 内容没变，只是默认态变了。
-ok((await memberPanel.count()) === 0, '**默认折叠**（A72：不常驻占 236px）');
-await page.locator('[data-member-panel-collapsed]').hover();
-await page.waitForTimeout(250);
-await page.locator('[data-member-panel-collapsed] button').click();
-await page.waitForTimeout(400);
-ok((await memberPanel.count()) === 1, '展开后群聊右侧有成员栏');
-{
-  const box = await memberPanel.boundingBox();
-  ok(!!box && Math.round(box.width) === 236, '成员栏宽度 = 236px', box ? `w=${Math.round(box.width)}` : '无 box');
-  const text = await memberPanel.innerText();
-  ok(text.includes('群聊成员'), '成员栏标题在位');
-  ok(text.includes('3'), '成员栏显示人数', text.replace(/\n/g, ' ').slice(0, 40));
-  ok((await memberPanel.locator('.tc-list-item').count()) === 3, '成员栏列出 3 个成员');
-  // 非在线成员带状态说明，在线成员不带 —— 有状态文字才需要标
-  ok(text.includes('未登录'), '离线成员如实标状态');
-}
+const memberPanel = page.locator('[data-group-settings] aside');
+ok(!(await memberPanel.count()), '默认收起群聊设置');
+await page.locator('[data-chat-more]').click();
+const members = memberPanel.locator('[data-settings-member]');
+await members.first().waitFor();
+ok((await members.count()) === 3, '群设置列出 3 个成员');
+ok((await memberPanel.innerText()).includes('未登录'), '离线成员如实标状态');
 {
   const gHeaderText = await page.locator('main header').first().innerText();
   // S2-2（审查报告）：群名与成员信息合并为「群名（N 人 · M 在线）」一处说完。
@@ -175,7 +163,7 @@ ok((await memberPanel.count()) === 1, '展开后群聊右侧有成员栏');
   ok(gHeaderText.includes('2 在线'), '头部显示在线人数');
 }
 // 成员栏里悬停也能出名片
-await memberPanel.locator('span.inline-flex').first().hover();
+await members.first().locator('[data-agent-avatar]').hover();
 await page.waitForTimeout(500);
 ok((await page.getByRole('tooltip').count()) === 1, '成员栏头像同样可悬停出名片');
 await page.mouse.move(200, 700);
@@ -184,7 +172,7 @@ await shot('qq-group-members');
 
 // 单聊不应出现成员栏
 await go('/chat/s1');
-ok((await page.locator('aside[aria-label="群聊成员"]').count()) === 0, '单聊没有成员栏');
+ok((await page.locator('[data-group-settings]').count()) === 0, '单聊没有成员栏');
 
 // ============= [3] 单聊头部 =============
 console.log('\n[3] 单聊头部：名字 + 在线状态');
@@ -300,24 +288,21 @@ ok(
 );
 
 // ============= [5] 通讯录搜索行 =============
-console.log('\n[5] 通讯录：搜索框 + 右侧添加 + 两个 Tab');
+console.log('\n[5] 通讯录：Agent 搜索和添加');
 await page.locator('nav button[aria-label="通讯录"]').click();
 await page.waitForTimeout(700);
-ok((await page.getByPlaceholder('搜索 Agent、群聊').count()) === 1, '搜索框在位');
+ok((await page.getByPlaceholder('搜索 Agent', { exact: true }).count()) === 1, 'Agent 搜索框在位');
 // ⚠️ 必须 exact：`+` 菜单里有一项叫「添加模型厂商」，而 getByRole 的 name 是**子串匹配**，
 // 菜单一展开（下面第 311 行要再点一次关掉它）就会同时命中两个，抛 strict mode violation。
 // 这不是选择器写得松，是「添加」这个词被两处共用 —— 所以两处都必须精确。
 ok((await page.getByRole('button', { name: '添加', exact: true }).count()) === 1, '搜索框右侧是「+」');
 await page.getByRole('button', { name: '添加', exact: true }).click();
 await page.waitForTimeout(200);
-ok((await page.getByRole('button', { name: '发起群聊' }).count()) === 1, '「+」菜单含发起群聊');
+ok((await page.getByRole('button', { name: '发起群聊', exact: true }).count()) === 0, '通讯录添加菜单不含发起群聊');
 ok((await page.getByRole('button', { name: '重新探测' }).count()) === 1, '「+」菜单含重新探测');
 await shot('qq-contacts-add');
 await page.getByRole('button', { name: '添加', exact: true }).click();
-{
-  const labels = await page.getByRole('tab').evaluateAll(els => els.map(e => e.textContent.trim()));
-  ok(labels.join('|') === 'Agent|群聊', 'Tab = Agent / 群聊（S3-4：首字母大写）', labels.join(' | '));
-}
+ok((await page.getByRole('tab', { name: '群聊', exact: true }).count()) === 0, '通讯录没有群聊标签');
 
 // ============= [6] 视觉令牌 =============
 console.log('\n[6] 侧栏宽度 / 头部底色');

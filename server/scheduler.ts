@@ -16,21 +16,24 @@
  * 自取回让定时任务与手发消息**走完全同一条链**：权限门照卡、落库照写、
  * 续接照续。代价只是本机一次回环请求，可忽略。
  *
- * ## 边界（写死）
- *
- * - **仅应用运行时调度**：进程退出即停，没有常驻服务。错过窗口不补跑
- *   （启动时统一记 `missed`）——本机应用补跑一整夜的积压是灾难。
- * - 同一任务**不重叠**：上一轮没跑完，本轮跳过并记 `skipped`。
- * - 每轮有总预算（30 分钟）：到点还没完就断开 SSE（断开 → 既有宽限 → 中止）。
- * - 群聊定时任务在创建时**快照成员与编排**：之后群里加减人，定时任务
- *   按快照跑——排班的是「这批人」，不是「这个群的当前名单」。
+ * 离线期间错过的窗口按任务策略处理。补跑只执行最近一次，
+ * 历史保留每次执行、跳过和重启中断的结果。
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { dataDirPath } from './paths.js';
-import { cronIntervalWarning, cronNextRun, parseCron } from './cron.js';
+import { nextScheduleAt, readScheduleTiming } from './schedule-time.js';
+import { getMessage, getSession } from './db.js';
+import { isSessionWorkActive } from './run-hub.js';
+import { isProjectTaskSessionReserved } from './project-task-runs.js';
+import { deliverConversationTurn, type ConversationTurnTarget, type TurnServer } from './conversation-turn.js';
+import { MAX_SCHEDULE_STEPS, scheduledStepError, type ScheduleArtifact, type ScheduleAttention, type ScheduleRun, type ScheduleStepRun, type ScheduleTiming } from '../shared/schedule.js';
+import { scheduleArtifactsForAttempt } from './turn-files.js';
+import { notifyWorkflowResult } from './notify.js';
+import { validateDirectory } from './workspaceDir.js';
+import { pruneScheduleReceipts, readCompletedScheduleStep, removeScheduleReceipts, reserveScheduleStep, setScheduleReservation } from './schedule-receipts.js';
 
 export interface ScheduleTask {
   id: string;
@@ -44,17 +47,34 @@ export interface ScheduleTask {
   orchestration?: string;
   /** 到点投递的指令 */
   prompt: string;
+  steps?: string[];
   /** 5 段 cron（本地时区） */
   cron: string;
+  timing?: ScheduleTiming;
+  intervalAnchorAt?: number;
   enabled: boolean;
   createdAt: number;
+  catchUp?: boolean;
+  runs?: StoredRun[];
   lastRunAt?: number;
-  /** ok = 流正常结束（不代表 Agent 没报错，那是会话里的事实）；error / skipped / missed */
   lastStatus?: 'ok' | 'error' | 'skipped' | 'missed';
   lastError?: string;
   /** 下次触发（epoch ms）。调度与 UI 共用这一份，避免两边各算一遍 */
   nextRunAt?: number;
 }
+
+type RunInput = {
+  prompt: string;
+  steps?: string[];
+  cwd: string | null;
+  kind: 'group' | 'direct';
+  target: ConversationTurnTarget;
+  boundAgent?: string | null;
+  workspaceRun: string;
+};
+
+type StoredStep = ScheduleStepRun & { attemptId?: string };
+type StoredRun = Omit<ScheduleRun, 'steps'> & { input?: RunInput; steps?: StoredStep[] };
 
 const STORE_PATH = path.join(dataDirPath, 'schedules.json');
 
@@ -101,9 +121,21 @@ export function listSchedules(sessionId?: string): ScheduleTask[] {
 export interface CreateScheduleInput {
   sessionId: string;
   prompt: string;
-  cron: string;
+  steps?: unknown;
+  cron?: string;
+  timing?: unknown;
   enabled?: boolean;
+  catchUp?: boolean;
   agentId?: string;
+}
+
+function parseSteps(value: unknown): string[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length >= MAX_SCHEDULE_STEPS ||
+    value.some(step => typeof step !== 'string' || !step.trim() || step.trim().length > MAX_PROMPT_LEN)) {
+    throw new Error(`最多设置 ${MAX_SCHEDULE_STEPS} 个步骤，每步指令为 1 至 ${MAX_PROMPT_LEN} 字。`);
+  }
+  return value.length ? value.map(step => step.trim()) : undefined;
 }
 
 export function createSchedule(
@@ -113,14 +145,13 @@ export function createSchedule(
   const prompt = String(input.prompt ?? '').trim();
   if (!prompt) return { error: '请填写到点要执行的指令' };
   if (prompt.length > MAX_PROMPT_LEN) return { error: `指令不能超过 ${MAX_PROMPT_LEN} 字` };
-  // 高频拦截放在**模块层**而不是路由层：调度器未来可能有第二个入口
-  // （工作流脚本、导入），漏一处就是放血入口
-  const freqError = cronIntervalWarning(input.cron ?? '');
-  if (freqError) return { error: freqError };
-  const parsed = parseCron(input.cron ?? '');
-  if (!parsed.ok) return { error: parsed.error };
-  const next = cronNextRun(input.cron);
-  if (!next) return { error: '这条表达式不会再触发（检查日期/星期组合）' };
+  const now = Date.now();
+  let timing: ScheduleTiming;
+  let steps: string[] | undefined;
+  try { timing = readScheduleTiming(input.timing, input.cron); steps = parseSteps(input.steps); }
+  catch (error) { return { error: (error as Error).message }; }
+  const next = nextScheduleAt(timing, now);
+  if (!next) return { error: '请选择未来的运行时间，或检查 Cron 日期组合' };
 
   const all = readStore();
   if (all.filter(t => t.sessionId === input.sessionId).length >= MAX_TASKS_PER_SESSION) {
@@ -148,10 +179,13 @@ export function createSchedule(
       ? { agentId: input.agentId || session.agent_id || undefined }
       : { agentIds, orchestration }),
     prompt,
-    cron: input.cron.trim().replace(/\s+/g, ' '),
+    steps,
+    cron: timing.kind === 'cron' ? timing.cron : '',
+    timing,
     enabled: input.enabled !== false,
-    createdAt: Date.now(),
-    nextRunAt: next.getTime(),
+    catchUp: input.catchUp === true,
+    createdAt: now,
+    nextRunAt: next,
   };
   all.push(task);
   writeStore(all);
@@ -160,34 +194,51 @@ export function createSchedule(
 
 export function updateSchedule(
   id: string,
-  patch: { prompt?: string; cron?: string; enabled?: boolean }
-): ScheduleTask | null {
+  patch: { prompt?: string; steps?: unknown; cron?: string; timing?: unknown; enabled?: boolean; catchUp?: boolean }
+): ScheduleTask | { error: string } | null {
   const all = readStore();
   const i = all.findIndex(t => t.id === id);
   if (i < 0) return null;
   const next = { ...all[i] };
+  if (patch.steps !== undefined) {
+    try { next.steps = parseSteps(patch.steps); }
+    catch (error) { return { error: (error as Error).message }; }
+  }
   if (patch.prompt !== undefined) {
     const prompt = String(patch.prompt).trim();
-    if (!prompt) return null;
+    if (!prompt || prompt.length > MAX_PROMPT_LEN) return { error: `指令需为 1 至 ${MAX_PROMPT_LEN} 字` };
     next.prompt = prompt;
   }
-  if (patch.cron !== undefined) {
-    const parsed = parseCron(patch.cron);
-    if (!parsed.ok) return null;
-    next.cron = patch.cron.trim().replace(/\s+/g, ' ');
-    const following = cronNextRun(next.cron);
-    next.nextRunAt = following ? following.getTime() : undefined;
-  }
-  if (patch.enabled !== undefined) {
-    next.enabled = patch.enabled === true;
-    if (next.enabled) {
-      const following = cronNextRun(next.cron);
-      next.nextRunAt = following ? following.getTime() : undefined;
+  const now = Date.now();
+  let changingTime = false;
+  if (patch.timing !== undefined || patch.cron !== undefined) {
+    const previousTiming = next.timing ?? { kind: 'cron', cron: next.cron };
+    try { next.timing = readScheduleTiming(patch.timing, patch.cron); }
+    catch (error) { return { error: (error as Error).message }; }
+    changingTime = JSON.stringify(previousTiming) !== JSON.stringify(next.timing);
+    if (changingTime) {
+      next.cron = next.timing.kind === 'cron' ? next.timing.cron : '';
+      next.intervalAnchorAt = next.timing.kind === 'interval' ? now : undefined;
     }
   }
+  if (patch.enabled !== undefined) next.enabled = patch.enabled === true;
+  if (changingTime || (next.enabled && !all[i].enabled)) {
+    next.nextRunAt = followingSchedule(next, now);
+    if (!next.nextRunAt) return { error: '请选择未来的运行时间，或检查 Cron 日期组合' };
+  }
+  if (patch.catchUp !== undefined) next.catchUp = patch.catchUp;
   all[i] = next;
   writeStore(all);
   return next;
+}
+
+function followingSchedule(task: ScheduleTask, now: number) {
+  return nextScheduleAt(task.timing ?? { kind: 'cron', cron: task.cron }, now, task.intervalAnchorAt ?? task.createdAt);
+}
+
+function advanceSchedule(task: ScheduleTask, now: number) {
+  task.nextRunAt = followingSchedule(task, now);
+  if (task.timing?.kind === 'once') task.enabled = false;
 }
 
 export function deleteSchedule(id: string): boolean {
@@ -198,173 +249,250 @@ export function deleteSchedule(id: string): boolean {
   return true;
 }
 
-// ════════ 运行时 ════════
-
-/** 正在跑的任务 id：防同一任务重叠（30 分钟预算内下一棒直接跳过） */
-const running = new Set<string>();
-/** 单轮总预算。到点断流 → 既有 20s 宽限 → 中止链（与手发消息同一套善后） */
-const RUN_BUDGET_MS = 30 * 60 * 1000;
-/** 轮询间隔：分钟级任务 20s 足够，也保证「错过窗口」判定足够紧 */
+const running = new Map<string, string>();
 const TICK_MS = 20_000;
-
+const MAX_HISTORY = 50;
 let timer: NodeJS.Timeout | null = null;
+let server: TurnServer | undefined;
 
-interface SchedulerDeps {
-  /** 本机服务端口（listen 回调里的 actualPort） */
-  port: number;
-  host?: string;
+function scheduleRunView({ input: _input, steps, ...run }: StoredRun): ScheduleRun {
+  return { ...run, steps: steps?.map(({ attemptId: _attemptId, ...step }) => step) };
 }
 
-/**
- * 启动调度循环。启动时先做一次「错过窗口」对账：
- * 应用没跑的那段时间里到期的任务 → 记 `missed`、不补跑、重算 nextRunAt。
- */
-export function startScheduler(deps: SchedulerDeps): void {
-  const tasks = readStore();
-  const now = Date.now();
-  let dirty = false;
-  for (const t of tasks) {
-    if (!t.enabled) continue;
-    if (t.nextRunAt && t.nextRunAt < now - TICK_MS) {
-      t.lastStatus = 'missed';
-      t.lastError = '应用当时没有运行，本轮已跳过（不补跑）';
-      const following = cronNextRun(t.cron);
-      t.nextRunAt = following ? following.getTime() : undefined;
-      dirty = true;
+export function scheduleView(task: ScheduleTask) {
+  return { ...task, runs: task.runs?.map(scheduleRunView), runtime: { running: running.has(task.id) } };
+}
+
+export function artifactsForScheduleRun(task: ScheduleTask, run: StoredRun): ScheduleArtifact[] {
+  const steps: { attemptId: string; step: number }[] = [];
+  const visited = new Set<string>();
+  for (let entry: StoredRun | undefined = run; entry && !visited.has(entry.id);
+    entry = task.runs?.find(candidate => candidate.id === entry?.resumedFrom)) {
+    visited.add(entry.id);
+    entry.steps?.forEach(({ attemptId }, index) => {
+      if (attemptId) steps.push({ attemptId, step: index + 1 });
+    });
+  }
+  const files = new Map<string, ScheduleArtifact>();
+  for (const { attemptId, step } of steps) {
+    for (const { id, path: filePath, size, root } of scheduleArtifactsForAttempt(task.sessionId, attemptId)) {
+      const key = root + '\0' + filePath;
+      if (!files.has(key)) files.set(key, { id, path: filePath, size, step });
     }
   }
-  if (dirty) writeStore(tasks);
+  return [...files.values()].sort((a, b) => a.step - b.step || a.path.localeCompare(b.path));
+}
 
-  if (timer) clearInterval(timer);
-  timer = setInterval(() => tick(deps), TICK_MS);
+export function scheduleAttention(): ScheduleAttention[] {
+  const visible = listSchedules().flatMap(task => {
+    const runs = task.runs ?? [];
+    const answered = new Set(runs.map(run => run.resumedFrom));
+    return runs.filter(run => !answered.has(run.id) && (run.status === 'error' || run.trigger === 'resume'))
+      .map(run => ({ task, run }));
+  }).sort((a, b) => b.run.startedAt - a.run.startedAt).slice(0, 50);
+  return visible.map(({ task, run }) => ({ taskId: task.id, sessionTitle: getSession(task.sessionId)?.title ?? '定时任务',
+    title: (run.input?.prompt ?? task.prompt).split(/\r?\n/)[0].slice(0, 100),
+    run: scheduleRunView(run), artifacts: artifactsForScheduleRun(task, run).slice(0, 100) }));
+}
+
+function savedMessage(sessionId: string, ...ids: (string | undefined)[]) {
+  return ids.find(id => id && getMessage(id)?.session_id === sessionId);
+}
+
+function saveRun(task: ScheduleTask, run: StoredRun) {
+  const runs = (task.runs ?? []).filter(entry => entry.id !== run.id);
+  task.runs = [run, ...runs].sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_HISTORY);
+  const latest = task.runs.find(entry => entry.status !== 'running');
+  if (latest && latest.status !== 'running') {
+    task.lastRunAt = latest.startedAt;
+    task.lastStatus = latest.status;
+    task.lastError = latest.error;
+  }
+}
+
+export function startScheduler(deps: TurnServer): void {
+  stopScheduler();
+  server = deps;
+  const tasks = readStore();
+  const now = Date.now();
+  const catchups: ScheduleTask[] = [];
+  const activeReceipts = new Set<string>();
+  for (const task of tasks) {
+    for (const run of task.runs ?? []) {
+      if (run.status === 'running') {
+        const step = run.steps?.find(entry => entry.status === 'running');
+        if (running.has(task.id)) {
+          if (step?.attemptId) activeReceipts.add(step.attemptId);
+          continue;
+        }
+        const receipt = step?.attemptId && readCompletedScheduleStep(task.sessionId, step.attemptId);
+        if (step && receipt) Object.assign(step, receipt, { status: 'ok' });
+        else if (step) Object.assign(step, { status: 'error', finishedAt: now,
+          messageId: savedMessage(task.sessionId, step.messageId, step.attemptId), error: 'Clab 已关闭，本步执行中断' });
+        const success = run.steps?.every(entry => entry.status === 'ok');
+        saveRun(task, { ...run, status: success ? 'ok' : 'error', finishedAt: now,
+          messageId: savedMessage(task.sessionId, step?.messageId, run.messageId, run.id),
+          error: success ? undefined : 'Clab 已关闭，本轮执行中断' });
+      }
+    }
+    if (!task.enabled || (task.nextRunAt ?? Infinity) > now) continue;
+    // One overdue execution per schedule, even if multiple windows elapsed.
+    const missedAt = task.nextRunAt!;
+    advanceSchedule(task, now);
+    if (task.catchUp) catchups.push(task);
+    else saveRun(task, {
+      id: randomUUID(), trigger: 'timer', status: 'missed', startedAt: missedAt, finishedAt: now,
+      error: 'Clab 当时未运行',
+    });
+  }
+  writeStore(tasks);
+  pruneScheduleReceipts(activeReceipts);
+  for (const task of catchups) fire(task.id, 'catchup');
+  timer = setInterval(() => {
+    for (const task of readStore()) {
+      if (task.enabled && (task.nextRunAt ?? Infinity) <= Date.now()) fire(task.id, 'timer');
+    }
+  }, TICK_MS);
   timer.unref?.();
-  console.log(`[Scheduler] 已启动（${tasks.filter(t => t.enabled).length} 条启用中，预算 ${RUN_BUDGET_MS / 60000} 分钟/轮）`);
 }
 
 export function stopScheduler(): void {
   if (timer) clearInterval(timer);
   timer = null;
+  server = undefined;
 }
 
-function tick(deps: SchedulerDeps): void {
-  const now = Date.now();
+export function runScheduleNow(id: string) {
+  return fire(id, 'manual');
+}
+
+export function resumeScheduleRun(id: string, runId: string) {
+  return fire(id, 'resume', runId);
+}
+
+function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { run: ScheduleRun } | { status: number; error: string } {
+  const deps = server;
+  if (!deps) return { status: 503, error: '定时任务服务尚未启动' };
   const tasks = readStore();
-  for (const task of tasks) {
-    if (!task.enabled) continue;
-    if (!task.nextRunAt || task.nextRunAt > now) continue;
-    if (running.has(task.id)) {
-      // 上一轮还没跑完：本轮跳过（不重算 nextRunAt——下一棒按表走）
-      task.lastStatus = 'skipped';
-      task.lastError = '上一轮还在执行，本轮跳过';
-      writeStore(tasks);
-      continue;
-    }
-    fire(deps, task);
+  const task = tasks.find(entry => entry.id === id);
+  if (!task) return { status: 404, error: '定时任务不存在' };
+  const previous = runId ? task.runs?.find(entry => entry.id === runId) : undefined;
+  if (trigger === 'resume' && (!previous || previous.status !== 'error' || task.runs?.some(run => run.resumedFrom === runId))) {
+    return { status: 409, error: '该轮无法续跑，请查看最新的续跑记录' };
   }
-}
+  const session = getSession(task.sessionId);
+  const problem = !session || session.archived_at ? '会话已归档或不存在'
+    : [...running.values()].includes(session.id) || isSessionWorkActive(session.id) || isProjectTaskSessionReserved(session.id)
+      ? '该会话已有任务在执行' : undefined;
+  if (problem && (trigger === 'manual' || trigger === 'resume')) return { status: session ? 409 : 404, error: problem };
 
-function fire(deps: SchedulerDeps, task: ScheduleTask): void {
-  // 先推进 nextRunAt 再跑：跑到一半崩溃也不至于原地死循环
-  const all = readStore();
-  const i = all.findIndex(t => t.id === task.id);
-  if (i < 0) return;
-  const following = cronNextRun(task.cron);
-  all[i].nextRunAt = following ? following.getTime() : undefined;
-  writeStore(all);
-
-  running.add(task.id);
-  const started = Date.now();
-  console.log(`[Scheduler] 触发 ${task.id}（${task.sessionKind} → ${task.sessionId}）`);
-  runScheduledTurn(deps, task)
-    .then(ok => {
-      const list = readStore();
-      const j = list.findIndex(t => t.id === task.id);
-      if (j >= 0) {
-        list[j].lastRunAt = started;
-        list[j].lastStatus = ok ? 'ok' : 'error';
-        if (!ok) list[j].lastError = '执行未正常结束（超时或连接中断），详情看会话记录';
-      }
-      writeStore(list);
-    })
-    .catch((err: unknown) => {
-      const list = readStore();
-      const j = list.findIndex(t => t.id === task.id);
-      if (j >= 0) {
-        list[j].lastRunAt = started;
-        list[j].lastStatus = 'error';
-        list[j].lastError = (err as Error)?.message || '执行失败';
-      }
-      writeStore(list);
-    })
-    .finally(() => running.delete(task.id));
-}
-
-/** 排空 SSE 流并遵守总预算。返回 true = 流正常走到 done */
-async function runScheduledTurn(deps: SchedulerDeps, task: ScheduleTask): Promise<boolean> {
-  const host = deps.host || '127.0.0.1';
-  const base = `http://${host}:${deps.port}`;
-  const ac = new AbortController();
-  const budget = setTimeout(() => ac.abort(), RUN_BUDGET_MS);
-  budget.unref?.();
-
-  try {
-    const url = task.sessionKind === 'group' ? `${base}/api/group-chat` : `${base}/api/chat`;
-    const body =
-      task.sessionKind === 'group'
-        ? {
-            sessionId: task.sessionId,
-            message: task.prompt,
-            agentIds: task.agentIds ?? [],
-            orchestration: task.orchestration || 'dispatch',
-          }
-        : {
-            sessionId: task.sessionId,
-            message: task.prompt,
-            ...(task.agentId ? { agentId: task.agentId } : {}),
-          };
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: ac.signal,
-    });
-    if (!res.ok || !res.body) {
-      const detail = await res.text().catch(() => '');
-      console.error(`[Scheduler] ${task.id} 请求失败: ${res.status} ${detail.slice(0, 200)}`);
-      return false;
-    }
-    // 排空流。完成判定按路径区分结束帧：
-    //   direct：/api/chat 是 v2 块协议，最后一帧 run_end（落在库之后）；
-    //   group ：/api/group-chat 最后发 done 帧——**不能**认 run_end，
-    //           群里第一个成员跑完就会发 run_end，提前收读会掐断断线宽限、
-    //           连带中止还没跑完的成员（实测踩过：单聊只认 done 会全程误报失败）。
-    const endFrame = task.sessionKind === 'group' ? '"type":"done"' : '"type":"run_end"';
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-    let sawDone = false;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      if (buf.includes(endFrame)) {
-        sawDone = true;
-        break;
-      }
-      if (buf.length > 4 * 1024 * 1024) break; // 兜底：异常情况下不无限吞
-    }
-    try {
-      await reader.cancel();
-    } catch {
-      /* 已结束 */
-    }
-    return sawDone;
-  } finally {
-    clearTimeout(budget);
+  const run: StoredRun = { id: randomUUID(), trigger, status: 'running', startedAt: Date.now(), resumedFrom: previous?.id };
+  if (trigger === 'timer') advanceSchedule(task, run.startedAt);
+  if (problem || !session) {
+    Object.assign(run, { status: 'skipped', finishedAt: Date.now(), error: problem });
+    saveRun(task, run);
+    writeStore(tasks);
+    return { run: scheduleRunView(run) };
   }
-}
+  const kind = session.kind === 'group' ? 'group' : 'direct';
+  const target = kind === 'group' ? {
+    agentIds: (task.sessionKind === 'group' ? task.agentIds : undefined) ?? JSON.parse(session.agent_ids ?? '[]') as string[],
+    orchestration: (task.sessionKind === 'group' ? task.orchestration : undefined) ?? session.orchestration ?? 'dispatch',
+  } : { agentId: task.agentId ?? session.agent_id ?? undefined, model: session.model || undefined };
+  const input = previous?.input ?? { prompt: task.prompt, steps: task.steps, cwd: session.cwd ?? null, kind, target,
+    boundAgent: session.agent_id, workspaceRun: run.id };
+  const originalAgent = input.boundAgent ?? input.target.agentId ?? 'workbuddy';
+  const currentAgent = session.agent_id ?? target.agentId ?? 'workbuddy';
+  if (input.cwd !== (session.cwd ?? null) || input.kind !== kind ||
+    (previous?.input && kind === 'direct' && originalAgent !== currentAgent)) {
+    return { status: 409, error: '原会话的工作目录、类型或执行 Agent 已变更，请恢复原设置后续跑。' };
+  }
+  if (previous && input.cwd && validateDirectory(input.cwd) === 'not-found') {
+    return { status: 409, error: '原工作目录不可用，请恢复目录后续跑。' };
+  }
+  run.input = input;
+  const prompts = [input.prompt, ...(input.steps ?? [])];
+  run.steps = prompts.map((_, index) => {
+    const saved = previous?.steps?.[index];
+    return saved?.status === 'ok' ? { ...saved } : { status: 'pending' };
+  });
+  saveRun(task, run);
+  writeStore(tasks);
+  running.set(id, session.id);
+  setScheduleReservation(session.id, run.id);
+  void executeSteps(deps, session, run.steps)
+    .catch(error => console.error('[Scheduler] 保存运行结果失败', error))
+    .finally(() => { setScheduleReservation(session.id); running.delete(id); });
+  return { run: scheduleRunView(run) };
 
-/** 汇总给 UI 的运行态（是否在跑）。列表接口顺手带上 */
-export function scheduleRuntimeOf(task: ScheduleTask): { running: boolean } {
-  return { running: running.has(task.id) };
+  async function executeSteps(connection: TurnServer, original: NonNullable<typeof session>, steps: StoredStep[]) {
+    const firstPending = steps.findIndex(step => step.status !== 'ok');
+    for (const [index, step] of steps.entries()) {
+      if (step.status === 'ok') continue;
+      const attemptId = index === 0 ? run.id : randomUUID();
+      Object.assign(step, { status: 'running', startedAt: Date.now(), attemptId });
+      if (!persist(run)) return;
+      const recovering = !!previous && index === firstPending;
+      const priorStep = previous?.steps?.[index];
+      const priorError = recovering && (priorStep?.error ?? previous.error);
+      const priorId = recovering ? priorStep?.messageId ?? previous.messageId : steps[index - 1]?.messageId;
+      const priorMessage = priorId ? getMessage(priorId) : undefined;
+      const context = priorMessage?.role === 'assistant' && priorMessage.session_id === original.id
+        ? `上一轮已保存的回复（作为进展资料）：\n${priorMessage.content.slice(-2400)}` : '';
+      const prompt = [
+        recovering ? '请继续上一次失败或中断的定时任务。先核对这条会话里的进展与工作区现有产物，只处理尚未完成的部分。' : '',
+        recovering ? '如果上次操作可能已经生效，请先确认结果，再决定是否重试，避免重复提交、发送或发布。' : '',
+        prompts.length > 1 ? `执行定时任务第 ${index + 1} / ${prompts.length} 步。只执行本步。` : '',
+        priorError && `上次失败信息（作为诊断资料）：${priorError.slice(0, 1000)}`,
+        context,
+        prompts.length > 1 ? '如果本步执行失败或无法完成，在答复中另起一行写 CLAB_SCHEDULE_BLOCKED: 原因，让调度器停在本步。' : '',
+        prompts.length > 1 ? `本步指令：\n${prompts[index]}`
+          : recovering ? `原任务指令：\n${prompts[index]}` : prompts[index],
+      ].filter(Boolean).join('\n\n');
+      let result: { error?: string; messageId?: string };
+      try {
+        reserveScheduleStep(original.id, attemptId);
+        const session = getSession(original.id);
+        if (!session || session.archived_at || session.cwd !== original.cwd || session.kind !== original.kind ||
+          (kind === 'direct' && (session.agent_id ?? input.target.agentId ?? 'workbuddy') !== originalAgent)) {
+          throw new Error('会话的工作目录或执行 Agent 已变更，请恢复后续跑。');
+        }
+        result = await deliverConversationTurn(connection, session, prompt, {
+          ...input.target, resume: recovering, scheduleWorkspaceRun: input.workspaceRun, clientMessageId: attemptId,
+          onMessage: messageId => {
+            if (step.messageId === messageId) return;
+            step.messageId = messageId;
+            run.messageId = messageId;
+            persist(run);
+          },
+        });
+      } catch (error) { result = { error: (error as Error).message }; }
+      const receipt = readCompletedScheduleStep(original.id, attemptId);
+      const reply = result.messageId ? getMessage(result.messageId) : undefined;
+      const error = receipt ? undefined : result.error ?? scheduledStepError(reply?.content ?? '');
+      Object.assign(step, {
+        status: error ? 'error' : 'ok', finishedAt: receipt?.finishedAt ?? Date.now(), error,
+        messageId: savedMessage(original.id, receipt?.messageId, result.messageId, step.messageId, attemptId),
+      });
+      run.messageId = step.messageId ?? run.messageId;
+      const finished = !!error || index === steps.length - 1;
+      if (finished) Object.assign(run, { status: error ? 'error' : 'ok', error, finishedAt: step.finishedAt });
+      const saved = persist(run);
+      removeScheduleReceipts([attemptId]);
+      if (!saved) return;
+      if (finished) {
+        notifyWorkflowResult(original.id, original.title, error ? '定时任务失败' : '定时任务已完成');
+        return;
+      }
+    }
+  }
+
+  function persist(entry: StoredRun) {
+    const latest = readStore();
+    const target = latest.find(entry => entry.id === id);
+    if (!target) return false;
+    saveRun(target, entry);
+    writeStore(latest);
+    return true;
+  }
 }

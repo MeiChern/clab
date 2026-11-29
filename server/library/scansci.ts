@@ -30,6 +30,7 @@ import {
 } from './store.js';
 import { extractPaperCitations } from './citations.js';
 import { writeRevisionSnapshot } from '../knowledge/revisions.js';
+import { cleanPaperText as cleanText, normalizePaperTitle } from '../knowledge/paper-title.js';
 
 type SqliteDb = DatabaseSync;
 
@@ -59,44 +60,6 @@ function columnsOf(db: SqliteDb, table: string): string[] {
   } catch {
     return [];
   }
-}
-
-/** 「第 1 页」「第52卷第12期」这类页码/期号标签都不可当标题 */
-const PAGE_TITLE_RE = /^第\s*\d+\s*页/;
-
-/**
- * 清洗 PDF 提取文本里的孤立代理字符（不成对的 U+D800–U+DFFF）。
- * 这类字符会让 SQLite/JSON/前端渲染在 UTF-8 编码时抛错（实测控制台直接崩），
- * 必须在入库前剔除。
- */
-function cleanText(input: string | null | undefined): string {
-  if (!input) return '';
-  return String(input)
-    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
-    .trim();
-}
-
-function basenameTitle(sourceUrl: string | null, docId: string): string {
-  const raw = sourceUrl || '';
-  const base = raw.split(/[\\/]/).pop() || '';
-  const noExt = base.replace(/\.[a-zA-Z0-9]{2,5}$/i, '');
-  // Zotero 存储文件名常是「作者 等 - 2018 - 真标题.pdf」。作者/年份是元数据，
-  // 不是标题；去掉它们既能改善列表，也能让文末引文按标题匹配回本地论文。
-  const withoutAuthorYear =
-    noExt.replace(/^.{1,160}?\s*[-–—]\s*(?:19|20)\d{2}\s*[-–—]\s*(.+)$/u, '$1') || noExt;
-  const cleaned = withoutAuthorYear
-    .replace(/^\d+[_-]+/, '')
-    .replace(/_+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleaned.length >= 6) return cleaned;
-  return docId.slice(0, 80);
-}
-
-function normalizeTitle(title: string | null, sourceUrl: string | null, docId: string): string {
-  const t = cleanText(title);
-  if (t && !PAGE_TITLE_RE.test(t) && t.length >= 6) return t;
-  return cleanText(basenameTitle(sourceUrl, docId));
 }
 
 function extractYear(...candidates: Array<string | null>): number | null {
@@ -278,7 +241,7 @@ export function importScansciPapers(): ScansciImportResult {
           }))
           .filter(s => s.text && s.text.trim());
 
-        const title = normalizeTitle(d.title, d.source_url, d.doc_id);
+        const title = normalizePaperTitle(d.title, d.source_url, d.doc_id);
         fileItems.push({
           paper: {
             paperId,

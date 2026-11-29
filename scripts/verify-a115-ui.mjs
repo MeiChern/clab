@@ -17,8 +17,8 @@
  *       （A116 反转：用户要求「选中回显态不要加粗，使用原字体」）。
  *   [4] 弹窗立体影        —— 第 7 条「弹窗设计立体透明阴影效果」。
  *       四层外影（逐层放宽、Y 偏移同向、全半透明）+ 两条 inset 厚度边。
- *   [5] 群头像三处联动    —— 第 2 条「为群聊增加更换头像的功能」。
- *       会话列表 / 群聊头部 / 通讯录三处读同一个 sessionFlags.avatar。
+ *   [5] 群头像联动    —— 第 2 条「为群聊增加更换头像的功能」。
+ *       会话列表和群聊头部读同一个 sessionFlags.avatar。
  *   [6] 用户资料保存      —— 第 3 条「更换自己头像和昵称」。
  *       失焦即存（PUT）、失败回滚、字段只认 nickname/avatar。
  *
@@ -455,8 +455,8 @@ console.log('\n[4] 弹窗：四层外影 + 两条厚度边');
   ok(/\.workflow-dialog \.t-dialog[\s\S]*?--tc-dialog-shadow/.test(css), 'WorkflowDialog 也有四层影覆盖（TDesign 内部结构）');
 }
 
-// ============= [5] 群头像三处联动 =============
-console.log('\n[5] 群头像：会话列表 / 群聊头部 / 通讯录读同一个值');
+// ============= [5] 群头像联动 =============
+console.log('\n[5] 群头像：会话列表和群聊头部读同一个值');
 {
   const flags = { [GID]: { avatar: 'panda' } };
   const { ctx, page } = await newPage({ groupFlags: flags });
@@ -493,29 +493,9 @@ console.log('\n[5] 群头像：会话列表 / 群聊头部 / 通讯录读同一�
   });
   ok(headerAvatar === 'panda', '群聊头部显示同一颗头像', String(headerAvatar));
 
-  // 通讯录：群行同源。⚠️ 三件事：
-  //   1) 通讯录默认停在 AGENT tab，群聊在第二个 tab，要先点「群聊」；
-  //   2) 群聊 tab 的列表不在 [data-contacts-list] 里（那只是 AGENT tab
-  //      的容器），群行在一个裸 <section> 下；
-  //   3) 会话栏的群行可能同时在 DOM 里。所以不限定容器，改成「把所有
-  //      含三剑客的行都找出来，逐颗断言」—— 多匹配一行也不会假失败。
-  await page.locator('button[aria-label="通讯录"]').click();
-  await page.waitForTimeout(800);
-  await page.locator('[role="tab"]').filter({ hasText: '群聊' }).click();
-  await page.waitForTimeout(600);
-  const contactsAvatar = await page.evaluate(() => {
-    const rows = [...document.querySelectorAll('.tc-list-item')].filter(r => /三剑客/.test(r.textContent || ''));
-    const avatars = rows.map(r => r.querySelector('[data-group-avatar]')?.getAttribute('data-group-avatar') ?? null);
-    return { count: rows.length, avatars };
-  });
-  ok(contactsAvatar.count >= 1 && contactsAvatar.avatars.every(a => a === 'panda'),
-    '通讯录群行显示同一颗头像', `${contactsAvatar.count} 行：${contactsAvatar.avatars.join(',')}`);
-
-  // 换头像：群设置里点预设 → 写 sessionFlags → 三处一起变。
+  // 换头像：群设置里点预设 → 写入 sessionFlags，更新头部和列表。
   // ⚠️ 12 个预设的格子默认收起（236px 的面板里平铺会占掉半屏），
   // 要先点「更换头像」展开，否则 [data-avatar-option] 不在 DOM 里。
-  await page.locator('.tc-list-item').filter({ hasText: '三剑客' }).last().click();
-  await page.waitForTimeout(900);
   await page.locator('button[aria-label="群聊设置"]').click();
   await page.waitForTimeout(500);
   await page.locator('[data-group-avatar-toggle]').click();

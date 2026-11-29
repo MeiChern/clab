@@ -1,22 +1,30 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
   File as FileIcon,
   Folder,
+  FolderOpen,
+  GitCompareArrows,
   Globe,
-  PanelRight,
+  Maximize2,
+  Minimize2,
+  PanelRightClose,
   RefreshCw,
   TerminalSquare,
 } from 'lucide-react';
+import { DetailEmptyState } from './DetailEmptyState';
 import { PanelHeader } from './PanelHeader';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { loadUrl } from '../browserPanel';
 import { takePendingWorkspaceUrl, WORKSPACE_OPEN_URL_EVENT } from '../answer/linkRouter';
 import { WorkspaceResizer } from './WorkspaceResizer';
 import { WorkspaceTerminal } from './WorkspaceTerminal';
+import { WorkspaceGit } from './WorkspaceGit';
 import { api } from '../api';
+import { useTranslation } from '../i18n';
+import type { OfficePreview } from '../../shared/office-preview';
 
 /**
  * A77：右侧工作区面板。三个标签：文件（P1）/ 浏览器（P2）/ 终端（P4）。
@@ -84,7 +92,7 @@ interface FsListResult {
 }
 
 /** A86：`/api/fs/read` 的返回。kind 决定用哪种渲染，前端不猜扩展名。 */
-type FsReadKind = 'text' | 'image' | 'binary' | 'too-large';
+type FsReadKind = 'text' | 'image' | 'office' | 'binary' | 'too-large';
 
 interface FsReadResult {
   path: string;
@@ -94,6 +102,7 @@ interface FsReadResult {
   content?: string;
   lines?: number;
   mime?: string;
+  office?: OfficePreview;
   /** kind === 'image' 时由后端给出，指向 `/api/fs/raw` */
   url?: string;
 }
@@ -103,6 +112,7 @@ interface PreviewState {
   data: FsReadResult | null;
   loading: boolean;
   error: string | null;
+  revision: number;
 }
 
 /**
@@ -197,11 +207,80 @@ const ChatMarkdown = lazy(() =>
   import('@tdesign-react/chat').then(m => ({ default: m.ChatMarkdown }))
 );
 
+const LOADING_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+function resolveMarkdownImage(file: string, source: string): string | null {
+  let value: string;
+  try { value = decodeURIComponent(source.split(/[?#]/, 1)[0]).replace(/\\/g, '/'); }
+  catch { return null; }
+  if (!value || /^(?:\/|[a-z][a-z\d+.-]*:)/i.test(value) || /[\u0000-\u001f]/.test(value)) return null;
+
+  const segments = file.replace(/\\/g, '/').split('/').slice(0, -1);
+  for (const part of value.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!segments.length) return null;
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  return segments.join('/') || null;
+}
+
+function WorkspaceMarkdown({ sessionId, path, content }: { sessionId: string; path: string; content: string }) {
+  const markdownRef = useRef<HTMLElement>(null);
+  const images = useMemo(() => ({ urls: new Map<string, string | null>(), controller: null as AbortController | null }), [sessionId, path]);
+  const options = useMemo(() => ({
+    callback: {
+      urlProcessor(source: string, kind: string) {
+        const local = kind === 'image' && resolveMarkdownImage(path, source);
+        if (!local) return source;
+        const placeholder = `${LOADING_IMAGE}#${encodeURIComponent(local)}`;
+        if (images.urls.has(local)) return images.urls.get(local) ?? placeholder;
+
+        images.urls.set(local, null);
+        const controller = images.controller ??= new AbortController();
+        const url = `/api/fs/raw?${new URLSearchParams({ sessionId, path: local })}`;
+        const showImage = (imageUrl: string) => {
+          images.urls.set(local, imageUrl);
+          // Cherry's async callback rebuilds from the editor buffer. In preview-only mode
+          // that buffer is empty, so update the corresponding rendered image in place.
+          markdownRef.current?.shadowRoot?.querySelectorAll('img').forEach(image => {
+            if (image.getAttribute('src') === placeholder) image.src = imageUrl;
+          });
+        };
+        void api.get(url, { signal: controller.signal }).then(async response => {
+          if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) throw new Error('Image unavailable');
+          const image = await response.blob();
+          if (controller.signal.aborted) return;
+          showImage(URL.createObjectURL(image));
+        }).catch(() => {
+          if (controller.signal.aborted) return;
+          showImage(source);
+        });
+        return placeholder;
+      },
+    },
+  }), [images, path, sessionId]);
+
+  useEffect(() => () => {
+    images.controller?.abort();
+    images.controller = null;
+    for (const url of images.urls.values()) if (url?.startsWith('blob:')) URL.revokeObjectURL(url);
+    images.urls.clear();
+  }, [images]);
+
+  return <ChatMarkdown ref={markdownRef} key={`${sessionId}:${path}`} content={content} options={options} />;
+}
+
 interface WorkspacePanelProps {
   sessionId: string;
   /** 会话绑定的工作目录；null / undefined = 未绑定，面板给出指引而不是退回进程目录 */
   cwd?: string | null;
   onClose: () => void;
+  focused?: boolean;
+  onToggleFocus?: () => void;
   /**
    * C2：窄窗抽屉模式。
    *
@@ -228,20 +307,21 @@ function formatSize(bytes: number | undefined): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: WorkspacePanelProps) {
+export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focused = false, onToggleFocus }: WorkspacePanelProps) {
+  const { t } = useTranslation();
+  const paneRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const focusLabel = t(focused ? 'chat.restoreWorkspace' : 'chat.focusWorkspace');
+  const FocusIcon = focused ? Minimize2 : Maximize2;
+  useEffect(() => {
+    if (drawer && !paneRef.current?.contains(document.activeElement)) closeRef.current?.focus({ preventScroll: true });
+  }, [drawer]);
   /** 相对 cwd 的路径，'' = 根目录 */
   const [rel, setRel] = useState('');
-  /**
-   * 当前标签。只有两个 —— **没有「终端」**：它还没做，摆一个点不动的标签
-   * 就是假控件（本项目反复在防的那件事）。
-   *
-   * 记住上次停在哪个标签：用户常常是「开着浏览器标签干活，中途去文件树
-   * 看一眼路径」，回来不该又回到文件标签 —— 那一下跳转比多一次点击更烦。
-   */
-  const [tab, setTab] = useState<'files' | 'browser' | 'terminal'>(() => {
+  const [tab, setTab] = useState<'files' | 'browser' | 'terminal' | 'git'>(() => {
     try {
       const saved = localStorage.getItem(TAB_KEY);
-      return saved === 'browser' || saved === 'terminal' ? saved : 'files';
+      return saved === 'browser' || saved === 'terminal' || saved === 'git' ? saved : 'files';
     } catch {
       return 'files';
     }
@@ -271,6 +351,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
       const url = takePendingWorkspaceUrl();
       if (!url) return;
       setTab('browser');
+      previewSeq.current++;
       setPreview(null);
       void loadUrl(url);
     };
@@ -284,6 +365,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
   // A86：换 cwd 同理 —— 预览的是上一个项目的文件，留在屏幕上就是错的。
   useEffect(() => {
     setRel('');
+    previewSeq.current++;
     setPreview(null);
   }, [sessionId, cwd]);
 
@@ -350,10 +432,12 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
    */
   const openPreview = async (entry: FsEntry) => {
     const seq = ++previewSeq.current;
-    setPreview({ entry, data: null, loading: true, error: null });
+    setPreview(previous => previous?.entry.path === entry.path
+      ? { ...previous, loading: true, error: null }
+      : { entry, data: null, loading: true, error: null, revision: seq });
     try {
       const qs = new URLSearchParams({ sessionId, path: entry.path });
-      const res = await api.get(`/api/fs/read?${qs.toString()}`);
+      const res = await api.get(`/api/fs/read?${qs.toString()}`, { cache: 'no-store' });
       const body = await res.json().catch(() => ({}));
       if (seq !== previewSeq.current) return;
       if (!res.ok) {
@@ -362,10 +446,11 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
           data: null,
           loading: false,
           error: typeof body?.error === 'string' ? body.error : `读取失败（${res.status}）`,
+          revision: seq,
         });
         return;
       }
-      setPreview({ entry, data: body as FsReadResult, loading: false, error: null });
+      setPreview({ entry, data: body as FsReadResult, loading: false, error: null, revision: seq });
     } catch (e) {
       if (seq !== previewSeq.current) return;
       setPreview({
@@ -373,6 +458,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
         data: null,
         loading: false,
         error: e instanceof Error ? e.message : '读取失败',
+        revision: seq,
       });
     }
   };
@@ -398,6 +484,8 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
   };
 
   const segments = rel ? rel.split('/').filter(Boolean) : [];
+  const refreshLabel = preview ? '刷新文件预览' : '刷新目录';
+  const refreshing = preview ? preview.loading : loading;
   const crumbs = segments.map((name, i) => ({
     name,
     path: segments.slice(0, i + 1).join('/'),
@@ -413,18 +501,20 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
 
   return (
     <aside
+      ref={paneRef}
       // relative：宽度手柄要绝对定位在左边缘上（见 WorkspaceResizer）
       // drawer：脱离列布局，贴右缘浮在聊天列上方
-      className={`flex min-h-0 shrink-0 flex-col${drawer ? ' absolute inset-y-0 right-0 z-30' : ' relative'}`}
+      className={`flex min-h-0 min-w-0 shrink-0 flex-col ${focused ? 'absolute inset-0 z-30' : drawer ? 'absolute inset-y-0 right-0 z-30' : 'relative'}`}
       // A105：给栏目一个稳定锚点（verify-surface 断言圆角用）。
       // 这两块都是匿名 div，靠结构选择器定位会在任何一次布局调整后失效。
       data-tc-column="workspace"
-      data-workspace-drawer={drawer ? 'true' : undefined}
+      data-workspace-drawer={drawer && !focused ? 'true' : undefined}
+      data-workspace-mode={focused ? 'focused' : drawer ? 'drawer' : 'docked'}
       style={{
         // 宽度走 CSS 变量：拖动时每帧改变量不触发 React 重渲染（文件树、
         // WebContentsView 宿主都在这棵树里）。没拖过时退回 300px 设计值。
         // C2：抽屉是固定 360px —— 盖在正文上的一层，拖宽只会把聊天挤掉。
-        width: drawer ? '360px' : 'var(--tc-workspace-width, 300px)',
+        width: focused ? '100%' : drawer ? 'min(360px, 100%)' : 'var(--tc-workspace-width, 300px)',
         // A103：微圆角。左缘原先是一条 1px `--tc-split` 边线 —— 现在它与
         // 聊天列之间有 6px 缝，边线连同圆角一起换成几何分隔，故移除。
         // A95：工作区用专用面（比对话区差一档）。此前这里写的是
@@ -435,68 +525,64 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
         // C2：抽屉浮在内容之上，需要投影把「层」讲清楚（与遮罩配套）。
         boxShadow: drawer ? 'var(--tc-shadow-drawer)' : undefined,
       }}
-      aria-label="工作区文件"
+      aria-label={t('chat.workspaceLabel')}
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || (!focused && !drawer)) return;
+        if ((event.target as HTMLElement).closest('input, textarea, [contenteditable="true"], .xterm')) return;
+        event.preventDefault();
+        if (focused) onToggleFocus?.();
+        else onClose();
+      }}
     >
       {/* A82：宽度拖拽手柄。绝对定位且往左探出 2px，不占布局宽度 —— 与
           左侧 SidebarResizer 同一条理由（占位会让面板和聊天区多一条缝）。
           C2：抽屉模式没有可拖的列宽，手柄一并去掉。 */}
-      {!drawer && <WorkspaceResizer />}
+      {!drawer && !focused && <WorkspaceResizer />}
       <PanelHeader
         compact
         level="column"
         surface="aside"
-        title="工作区"
-        badge={
-          <span className="flex min-w-0 items-center gap-1.5">
-            <span
-              className="truncate text-caption"
-              style={{ color: 'var(--td-text-color-secondary)' }}
-              title={cwd || undefined}
-            >
-              {folderName}
-            </span>
-            {tab === 'files' && (
-              /* A84：去掉 `--tc-hover-chrome` 灰底。它是「只读」这条状态读数，
-                 不是按钮；灰底会把它读成一枚可点的标签。 */
-              <span
-                className="shrink-0 rounded px-1 py-[1px] text-caption"
-                style={{ color: 'var(--td-text-color-placeholder)' }}
-              >
-                只读
-              </span>
-            )}
+        title={t('chat.workspaceLabel')}
+        badge={tab === 'files' && cwd ? (
+          <span className="shrink-0 text-caption text-[var(--td-text-color-placeholder)]">
+            只读
           </span>
-        }
+        ) : undefined}
         actions={
           <>
-            {/* 刷新只对文件标签有意义：浏览器标签有自己的刷新，且在工具栏里 */}
-            {tab === 'files' && (
+            {tab === 'files' && cwd && (
               <button
                 type="button"
-                onClick={() => void load(rel)}
-                title="刷新"
-                aria-label="刷新目录"
-                className="flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                style={{ color: 'var(--td-text-color-secondary)' }}
+                onClick={() => {
+                  if (refreshing) return;
+                  void (preview ? openPreview(preview.entry) : load(rel));
+                }}
+                title={refreshLabel}
+                aria-label={refreshLabel}
+                aria-busy={refreshing}
+                aria-disabled={refreshing}
+                className="tc-pane-button aria-disabled:opacity-50"
               >
-                <RefreshCw size={14} className={loading ? 'animate-spin' : undefined} />
+                <RefreshCw size={15} strokeWidth={1.75} aria-hidden="true" className={refreshing ? 'motion-safe:animate-spin' : undefined} />
               </button>
             )}
-            {/* A84（需求）：这里原来是「×」。用户的意思是——面板一展开，
-                聊天头部那枚「展开工作区」按钮就该搬到这个位置，由它自己
-                充当收起入口，且**不要 × 图标**。于是同一个图标（PanelRight）
-                在两种状态下只有一个落点：没收起时在聊天头部，收起了就在这儿。
-                图标语义连续（同一个「侧栏」符号），位置也连续（都在右上角）。 */}
+            {onToggleFocus && (
+              <button type="button" className="tc-pane-button" data-workspace-focus
+                aria-label={focusLabel} title={focusLabel} aria-pressed={focused} onClick={onToggleFocus}>
+                <FocusIcon size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
             <button
+              ref={closeRef}
               type="button"
               onClick={onClose}
-              title="收起工作区"
-              aria-label="收起工作区"
+              title={t('chat.collapseWorkspace')}
+              aria-label={t('chat.collapseWorkspace')}
+              aria-expanded="true"
               data-workspace-toggle="collapse"
-              className="flex h-7 w-7 items-center justify-center rounded-md bg-transparent transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{ color: 'var(--td-text-color-secondary)' }}
+              className="tc-pane-button"
             >
-              <PanelRight size={15} />
+              <PanelRightClose size={16} strokeWidth={1.75} aria-hidden="true" />
             </button>
           </>
         }
@@ -506,7 +592,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
           同高同线（PanelHeader compact 的 52px），往里加一排会把两栏的
           分隔线错开。 */}
       <div
-        className="flex h-9 shrink-0 items-center gap-1 px-2"
+        className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap px-2"
         style={{ borderBottom: '1px solid var(--tc-hairline)' }}
         role="tablist"
         aria-label="工作区标签"
@@ -525,6 +611,20 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
         >
           <Folder size={13} />
           文件
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'git'}
+          onClick={() => setTab('git')}
+          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-caption transition-colors"
+          style={{
+            backgroundColor: tab === 'git' ? 'var(--tc-hover-chrome)' : 'transparent',
+            color: tab === 'git' ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
+          }}
+        >
+          <GitCompareArrows size={13} />
+          改动
         </button>
         <button
           type="button"
@@ -567,18 +667,16 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
       ) : tab === 'terminal' ? (
         <WorkspaceTerminal cwd={cwd} />
       ) : !cwd ? (
-        <div
-          className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"
-          style={{ color: 'var(--td-text-color-secondary)' }}
-        >
-          <Folder size={22} style={{ color: 'var(--td-text-color-placeholder)' }} />
-          <p className="text-body">这个会话还没绑定工作目录</p>
-          <p className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            用标题栏的工作区徽标选一个目录，再回来看
-          </p>
-        </div>
+        <DetailEmptyState
+          message="这个会话还没绑定工作目录"
+          description="用标题栏的工作区徽标选一个目录，再回来看"
+        />
+      ) : tab === 'git' ? (
+        <WorkspaceGit key={sessionId + cwd} base={`/api/sessions/${encodeURIComponent(sessionId)}/workspace-git`}
+          onBranchChanged={() => { closePreview(); setRel(''); void load(''); }} />
       ) : preview ? (
         <FilePreview
+          sessionId={sessionId}
           state={preview}
           onClose={closePreview}
           onOpenExternal={() => void openExternal(preview.entry)}
@@ -650,9 +748,9 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
                 正在读取…
               </p>
             ) : data && (data.entries?.length ?? 0) === 0 ? (
-              <p className="px-3 py-4 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                这个目录是空的
-              </p>
+              <div className="flex min-h-full">
+                <DetailEmptyState message="这个目录是空的" />
+              </div>
             ) : (
               data?.entries.map(entry => {
                 const isDir = entry.type === 'dir';
@@ -701,7 +799,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
                         className="hidden h-6 w-6 shrink-0 items-center justify-center rounded group-hover:flex hover:bg-[var(--tc-active-chrome)]"
                         style={{ color: 'var(--td-text-color-secondary)' }}
                       >
-                        <Folder size={12} />
+                        <FolderOpen size={12} />
                       </button>
                     )}
                   </div>
@@ -739,11 +837,42 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false }: Work
  * 只有两个节点，行高一致就对齐了 —— 这个面板不需要「行选中」之类的交互，
  * 没有理由为它建一棵大 DOM。
  */
+function OfficeFilePreview({ office }: { office: OfficePreview }) {
+  const [active, setActive] = useState(0);
+  const section = office.sections[active];
+  const columns = Math.max(0, ...(section?.rows ?? []).map(row => row.length));
+
+  return <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-office-preview={office.kind}>
+    {office.sections.length > 1 && <div className="flex shrink-0 gap-1 overflow-x-auto px-3 py-2" aria-label={office.kind === 'spreadsheet' ? '工作表' : '幻灯片'}>
+      {office.sections.map(({ title }, index) => <button key={index} type="button" aria-pressed={active === index}
+        className={active === index ? 'tc-btn-brand shrink-0' : 'tc-btn-secondary shrink-0'} onClick={() => setActive(index)}>{title}</button>)}
+    </div>}
+    {office.limited && <p className="shrink-0 px-3 py-1 text-caption text-[var(--td-text-color-secondary)]">预览已截取部分内容。完整文件可用系统程序打开。</p>}
+    <div className="min-h-0 flex-1 overflow-auto p-3">
+      {!!section?.rows?.length && columns > 0 ? <table className="border-collapse text-caption">
+        <thead className="sticky top-0 bg-[var(--td-bg-color-container)]"><tr><th className="border border-[var(--tc-edge)]" />
+          {Array.from({ length: columns }, (_, column) => <th scope="col" key={column} className="border border-[var(--tc-edge)] px-3 py-1">
+            {column >= 26 ? 'A' : ''}{String.fromCharCode(65 + column % 26)}
+          </th>)}
+        </tr></thead>
+        <tbody>{section.rows.map((row, index) => <tr key={index}>
+          <th scope="row" className="border border-[var(--tc-edge)] px-2 py-1 text-[var(--td-text-color-secondary)]">{section.rowNumbers?.[index] ?? index + 1}</th>
+          {Array.from({ length: columns }, (_, column) => <td key={column} className="min-w-[5rem] max-w-[18rem] whitespace-pre-wrap break-words border border-[var(--tc-edge)] px-2 py-1 align-top">{row[column]}</td>)}
+        </tr>)}</tbody>
+      </table> : section?.lines?.length ? <article className="mx-auto max-w-[48rem] space-y-3 px-1 py-2 text-body">
+        {section.lines.map((text, index) => <p className="whitespace-pre-wrap break-words" key={index}>{text}</p>)}
+      </article> : <p className="text-caption text-[var(--td-text-color-secondary)]">这一页没有可预览的文字或单元格。</p>}
+    </div>
+  </div>;
+}
+
 function FilePreview({
+  sessionId,
   state,
   onClose,
   onOpenExternal,
 }: {
+  sessionId: string;
   state: PreviewState;
   onClose: () => void;
   onOpenExternal: () => void;
@@ -876,13 +1005,13 @@ function FilePreview({
         </button>
       </div>
 
-      {loading ? (
-        <p className="px-3 py-4 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
+      {loading && !data ? (
+        <p role="status" className="px-3 py-4 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
           正在读取…
         </p>
       ) : error ? (
         <div className="flex flex-col gap-2 px-3 py-4">
-          <p className="text-body" style={{ color: 'var(--td-error-color)' }}>
+          <p role="alert" className="text-body" style={{ color: 'var(--td-error-color)' }}>
             {error}
           </p>
           <button
@@ -908,7 +1037,7 @@ function FilePreview({
               </p>
             }
           >
-            <ChatMarkdown content={data.content ?? ''} />
+            <WorkspaceMarkdown key={state.revision} sessionId={sessionId} path={entry.path} content={data.content ?? ''} />
           </Suspense>
         </div>
       ) : data.kind === 'text' ? (
@@ -946,6 +1075,7 @@ function FilePreview({
                同源、不给弹窗、不给表单）；CSP 与剥 meta refresh 见
                buildSafeHtmlDocument。srcDoc 不经过网络，内容来自 /api/fs/read。 */
             <iframe
+              key={state.revision}
               className="min-h-0 w-full flex-1"
               style={{ border: 0, background: '#fff' }}
               title={`${entry.name} 预览`}
@@ -975,9 +1105,12 @@ function FilePreview({
             </div>
           )}
         </div>
+      ) : data.kind === 'office' && data.office ? (
+        <OfficeFilePreview key={state.revision} office={data.office} />
       ) : data.kind === 'image' ? (
         <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
           <img
+            key={state.revision}
             src={data.url}
             alt={entry.name}
             style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}

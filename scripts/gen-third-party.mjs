@@ -450,7 +450,7 @@ const lines = [
   '改为首次使用时从 npm 镜像按需下载；它们的「来源」字段如实标注，',
   '仍列出是因为清单宁多勿少（多列不违规，漏列才丢署名）。',
   '',
-  '不在此列的：vite / tailwindcss / electron-builder / tsx / playwright-core 等',
+  '不在此列的：vite / tailwindcss / electron-builder / tsx 等',
   '纯构建与测试工具 —— 它们只在开发机上运行，产物里没有它们的代码。',
   '',
   '另有一类容易漏的：某个包里自带一整套独立组件（有自己的 package.json 与',

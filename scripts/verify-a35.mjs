@@ -122,17 +122,21 @@ async function newPage() {
   await ctx.route('**/api/**', async route => {
     const req = route.request();
     const url = req.url();
+    const pathname = new URL(url).pathname;
     const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
     if (url.includes('/api/chat')) return route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'data: {"type":"done"}\n' });
     if (url.includes('/api/permission-response')) return json({ ok: true });
     if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
     if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: AGENTS });
+    if (/^\/api\/agents\/[^/]+\/models$/.test(pathname)) return json({ models: MODELS, selectable: true });
     if (/\/api\/models/.test(url)) return json({ models: MODELS });
-    if (/\/api\/sessions\/[^/]+$/.test(url)) {
-      const id = url.split('/api/sessions/')[1].split('?')[0];
+    if (/^\/api\/sessions\/[^/]+$/.test(pathname)) {
+      const id = pathname.split('/').at(-1);
       return json({ session: SESSIONS.find(s => s.id === id) ?? SESSIONS[0], messages: MESSAGES.filter(m => m.session_id === id) });
     }
-    if (/\/api\/sessions/.test(url)) return json({ sessions: SESSIONS });
+    if (pathname === '/api/sessions') return json({ sessions: SESSIONS });
+    if (pathname.endsWith('/forwards')) return json({ forwards: [] });
+    if (pathname === '/api/runs/active') return json({ runs: [], researchSessionIds: [] });
     return json({});
   });
   return { ctx, page };
@@ -263,7 +267,43 @@ console.log('\n[4] 模型 / 权限选择器：点击不描边');
 console.log('\n[5] 输入框附件：菜单 / chip / 清空');
 {
   const { ctx, page } = await newPage();
-  await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
+  await page.goto(base + '/chat/s1?glass=1', { waitUntil: 'networkidle' });
+  const composer = page.locator('[data-chat-composer]');
+  const cleanSurround = await composer.evaluate(wrapper => {
+    const surfaces = [wrapper, wrapper.querySelector('.tc-chat-composer')];
+    return surfaces.every(surface => {
+      if (!surface) return false;
+      const style = getComputedStyle(surface);
+      return style.backgroundColor === 'rgba(0, 0, 0, 0)' && style.backgroundImage === 'none' &&
+        style.backdropFilter === 'none' && ['::before', '::after'].every(pseudo => {
+          const layer = getComputedStyle(surface, pseudo);
+          return layer.content === 'none' || layer.content === 'normal';
+        });
+    });
+  });
+  ok(cleanSurround, '输入框外围直接使用聊天背景');
+  const scrollBottom = () => page.locator('[data-chat-scroll]').evaluate(el => el.getBoundingClientRect().bottom);
+  const composerTop = () => composer.evaluate(el => el.getBoundingClientRect().top);
+  ok(await scrollBottom() <= await composerTop() + 1, '消息滚动区在输入框上方结束');
+  const waitForLatest = () => page.waitForFunction(() => {
+    const scroll = document.querySelector('[data-chat-scroll]');
+    return scroll && scroll.scrollTop > 0 && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 1;
+  });
+  await page.locator('[data-msg-list]').evaluate(list => { list.style.minHeight = '1600px'; });
+  await waitForLatest();
+  await page.locator('[data-chat-scroll]').evaluate(scroll => { scroll.scrollTop = 0; });
+  const jump = page.getByRole('button', { name: '回到最新', exact: true });
+  const roundAndCentered = await jump.evaluate(button => {
+    const { left, width, height } = button.getBoundingClientRect();
+    const chat = button.parentElement.getBoundingClientRect();
+    const radius = parseFloat(getComputedStyle(button).borderTopLeftRadius);
+    return width === height && radius >= width / 2 && Math.abs(left + width / 2 - chat.left - chat.width / 2) <= 1 &&
+      !!button.querySelector('svg') && !button.textContent.trim();
+  });
+  ok(roundAndCentered, '回到最新是居中的圆形箭头按钮');
+  await jump.click();
+  await waitForLatest();
+  ok(await jump.count() === 0, '点击回到最新后贴底并隐藏按钮');
   await page.waitForTimeout(900);
 
   const toggle = page.locator('[data-attach-toggle]');
@@ -297,6 +337,8 @@ console.log('\n[5] 输入框附件：菜单 / chip / 清空');
   });
   ok(!!chips && chips.length === 1, '选中文件后出现 1 颗附件 chip', JSON.stringify(chips));
   if (chips && chips[0]) ok(chips[0].kind === 'file', 'chip 标了类型', chips[0].kind);
+  await waitForLatest();
+  ok(await scrollBottom() <= await composerTop() + 1, '添加附件后仍停在最新消息，输入框与滚动区相接');
 
   await page.locator('[data-attach-clear]').click();
   await page.waitForTimeout(200);
@@ -316,7 +358,7 @@ console.log('\n[5b] 附件随消息发出（端到端）');
 
   const ta = page.locator('textarea').first();
   await ta.fill('看下这个附件');
-  await page.waitForTimeout(150);
+  const request = page.waitForRequest(req => new URL(req.url()).pathname === '/api/chat' && req.method() === 'POST');
   await page
     .locator('t-chat-sender button, [class*="chat-input__actions"] button')
     .last()
@@ -329,43 +371,66 @@ console.log('\n[5b] 附件随消息发出（端到端）');
     return last ? last.innerText : null;
   });
   ok(!!sent && sent.includes('看下这个附件'), '用户气泡带着正文发出', String(sent).slice(0, 40));
-  ok(!!sent && /\[附件\]/.test(sent), '消息里带上 [附件] 段');
-  ok(!!sent && sent.includes('a35-attach.txt'), '附件路径进了消息（Agent 可直接读）', String(sent).slice(-60));
+  ok((await request).postDataJSON().message.includes('\n\n[附件]\n- a35-attach.txt'), '发给 Agent 的消息仍包含附件路径');
+  ok(await page.locator('[data-user-attachments]').getByText('a35-attach.txt').count() === 1, '发送后用文件卡片显示文件名');
   ok(await page.locator('[data-attachments]').count() === 0, '发送后附件条自动清空');
   await ctx.close();
 }
 
-// ============= [5c] A93：粘贴剪贴板图片 =============
-/**
- * 用户在输入区按 Ctrl+V 粘一张截图，应该直接变成附件 chip。
- *
- * 这里能守的是**事件层**：粘贴事件被输入区接管（`defaultPrevented`），
- * 且纯文字粘贴不拦。落盘那一半（`window.clab.savePastedImage` → 主进程写
- * 临时文件）在浏览器里没有 `window.clab`，只能走失败分支 —— 而失败分支
- * 恰恰也该断言：不能静默吞掉，必须给一句提示。
- *
- * 成功路径靠真 Electron 端到端验证（探针见 HANDOFF 的 A93 条目）：
- * 真主进程 + 真 preload + 真 IPC，断言「返回值是路径 / 文件真的存在 /
- * 字节一致 / chip 的 kind=image / chip 指向的文件存在」。
- */
+// ============= [5c] A93：浏览器粘贴剪贴板图片 =============
 console.log('\n[5c] A93：粘贴剪贴板图片');
 {
   const { ctx, page } = await newPage();
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aBb8AAAAASUVORK5CYII=';
+  const cachedName = `${'a'.repeat(32)}.png`;
+  const imagePath = join(ROOT, 'chat-attachments', cachedName);
+  const legacyName = 'paste-1795941369621-mjw1dd.png';
+  const bytes = Buffer.from(png, 'base64');
+  let fail = true;
+  let uploaded;
+  let saved;
+  await page.addInitScript(() => {
+    window.clab = { getApiToken: async () => 'fixture-auth', setTheme: () => {} };
+  });
+  await ctx.route('**/api/chat/attachment-image/*', async route => {
+    const filename = new URL(route.request().url()).pathname.split('/').at(-1);
+    if (route.request().headers()['x-clab-token'] !== 'fixture-auth' || ![cachedName, legacyName].includes(filename)) {
+      return route.fulfill({ status: 401 });
+    }
+    return route.fulfill({ contentType: 'image/png', body: bytes });
+  });
+  await ctx.route(url => url.pathname === '/api/chat', async route => {
+    const { clientMessageId, message } = route.request().postDataJSON();
+    saved = { id: clientMessageId, session_id: 's1', role: 'user', content: message, created_at: new Date().toISOString() };
+    return route.fulfill({ contentType: 'text/event-stream', body: 'data: {"type":"done"}\n\n' });
+  });
+  await ctx.route(url => url.pathname === '/api/sessions/s1', route => route.fulfill({ json: {
+    session: SESSIONS[0],
+    messages: [...MESSAGES.filter(m => m.session_id === 's1'), {
+      id: 'legacy-attachment', session_id: 's1', role: 'user', created_at: new Date().toISOString(),
+      content: `旧截图\n\n[附件]\n- C:\\Users\\Test\\AppData\\Local\\Temp\\clab-paste\\${legacyName}`,
+    }, ...(saved ? [saved] : [])],
+  } }));
+  await ctx.route('**/api/chat/pasted-image', async route => {
+    if (fail) return route.fulfill({ json: { path: null } });
+    uploaded = route.request().postDataBuffer();
+    return route.fulfill({ json: { path: imagePath } });
+  });
   await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
-  await page.waitForTimeout(900);
+  await page.locator('t-chat-sender').waitFor({ timeout: 8000 });
 
   /* paste 是 composed 事件，监听挂在 <t-chat-sender> 宿主上也能收到
      —— 但**合成事件必须自己带 `composed: true`**，否则它不会穿过
      shadow 边界，宿主上的监听器收不到，探针会误判成「没接管」。 */
   const pasteImage = () =>
-    page.evaluate(() => {
+    page.evaluate(png => {
       const el = document.querySelector('t-chat-sender');
       const dt = new DataTransfer();
-      dt.items.add(new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'shot.png', { type: 'image/png' }));
+      dt.items.add(new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], 'shot.png', { type: 'image/png' }));
       const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true, composed: true });
       el.dispatchEvent(ev);
       return ev.defaultPrevented;
-    });
+    }, png);
   const pasteText = () =>
     page.evaluate(() => {
       const el = document.querySelector('t-chat-sender');
@@ -378,14 +443,60 @@ console.log('\n[5c] A93：粘贴剪贴板图片');
 
   ok(await pasteImage(), '粘贴图片时输入区接管事件（不落到默认行为）');
 
-  /* 浏览器态没有 window.clab：必须给出可读提示，而不是「按了没反应」。
-     提示条 4 秒后自动消失，所以这里读完就立刻断言。 */
-  await page.waitForTimeout(300);
-  const note = await page.locator('[data-paste-note]').first().textContent().catch(() => null);
-  ok(!!note && note.trim().length > 0, '无桥接时给出提示（不静默失败）', note ? note.trim().slice(0, 40) : 'null');
+  const failedNotice = page.getByText('图片保存失败，请重新粘贴', { exact: true });
+  await failedNotice.waitFor({ timeout: 5000 });
+  ok(await failedNotice.isVisible(), '落盘失败时提示重试');
   ok(await page.locator('[data-attachments]').count() === 0, '落盘失败时不产生半截 chip');
-
   ok(!(await pasteText()), '粘贴纯文字不拦截（照常进 textarea）');
+
+  fail = false;
+  await pasteImage();
+  const preview = page.locator('[data-attachment-kind="image"] img');
+  await preview.waitFor({ timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('[data-attachment-kind="image"] img')?.naturalWidth > 0);
+  ok(uploaded?.equals(bytes), '浏览器完整上传剪贴板图片的字节');
+  ok(await preview.isVisible() && await page.locator('t-chat-sender [slot="inner-header"] img').count() === 1,
+    '粘贴后在输入卡内显示图片缩略图');
+  await page.locator('[data-attach-clear]').click();
+  await page.locator('[data-attachments]').waitFor({ state: 'hidden' });
+  await page.setInputFiles('[data-attach-input="file"]', { name: 'picked.png', mimeType: 'image/png', buffer: bytes });
+  const picked = page.locator('[data-attachment-kind="image"] img[alt="picked.png"]');
+  const imageViewer = page.locator('.t-image-viewer__modal-pic');
+  await picked.click();
+  await imageViewer.waitFor();
+  await page.keyboard.press('Escape');
+  await imageViewer.waitFor({ state: 'hidden' });
+  await page.locator('textarea').first().fill('请看这张截图');
+  const sent = page.waitForRequest(request => request.url().endsWith('/api/chat') && request.method() === 'POST');
+  await page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last().click({ timeout: 5000 });
+  const payload = (await sent).postDataJSON();
+  ok(Object.values(payload).some(value => typeof value === 'string' && value.includes(imagePath)),
+    '发送消息时包含原主机上的图片路径');
+  const inline = page.locator(`[data-message-id="${payload.clientMessageId}"]`);
+  const sentImage = inline.locator('[data-user-attachments] img');
+  await sentImage.waitFor();
+  await page.waitForFunction(id => document.querySelector(`[data-message-id="${id}"] [data-user-attachments] img`)?.naturalWidth > 0,
+    payload.clientMessageId);
+  ok((await inline.locator('.tc-bubble-user').innerText()) === '请看这张截图', '发送后显示图片和原文，气泡不显示附件路径');
+  await sentImage.click();
+  await imageViewer.waitFor();
+  await page.keyboard.press('Escape');
+  await imageViewer.waitFor({ state: 'hidden' });
+  await page.reload();
+  await sentImage.waitFor();
+  const legacyImage = page.locator('#msg-legacy-attachment [data-user-attachments] img');
+  await legacyImage.waitFor();
+  ok(await sentImage.isVisible() && await legacyImage.isVisible(),
+    '重新打开会话后可以看到新图和仍在磁盘上的旧截图');
+
+  await page.setInputFiles('[data-attach-input="file"]', { name: 'attachment-only.png', mimeType: 'image/png', buffer: bytes });
+  await page.locator('[data-send-ready]').waitFor();
+  const imageOnlySent = page.waitForRequest(req => new URL(req.url()).pathname === '/api/chat' && req.method() === 'POST');
+  await page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last().click();
+  const imageOnlyId = (await imageOnlySent).postDataJSON().clientMessageId;
+  const imageOnlyMessage = page.locator(`[data-message-id="${imageOnlyId}"]`);
+  await imageOnlyMessage.locator('[data-user-attachments] img').waitFor();
+  ok(await imageOnlyMessage.locator('.tc-bubble-user').count() === 0, '可以只发送图片，无需输入正文');
   await ctx.close();
 }
 
@@ -535,29 +646,12 @@ console.log('\n[8] 群设置：危险操作竖排且跟随内容滚动');
   await page.goto(base + '/chat/s2', { waitUntil: 'networkidle' });
   await page.waitForTimeout(1000);
 
-  // 成员栏的移出按钮要在**打开群设置之前**数：面板打开时成员栏让位
-  // （同一块右栏位置只放一个），关掉才回来。
-  //
-  // ⚠️ A72 起成员栏默认折叠，此时 `[data-remove-member]` 根本不在 DOM 里
-  // （折叠态只渲染 10px 悬停热区）。所以先点展开再数 —— 否则这里数到 0，
-  // 看起来像「移出按钮被删了」，其实只是面板没收开。
-  const expandBtn35 = page.locator('[aria-label="展开群成员"]');
-  if (await expandBtn35.count()) {
-    await expandBtn35.click();
-    await page.waitForTimeout(450); // 等展开动画结束
-  }
-  const panelRemove = await page.evaluate(
-    () => document.querySelectorAll('[data-remove-member]').length
-  );
-  ok(panelRemove >= 2, '右侧成员栏每位成员都有移出按钮', String(panelRemove));
-  const opacity = await page.evaluate(() => {
-    const el = document.querySelector('[data-remove-member]');
-    return el ? Number(getComputedStyle(el).opacity) : null;
-  });
-  ok(opacity !== null && opacity >= 0.4, '成员栏的移出按钮常驻可见（不再完全透明）', String(opacity));
-
   await page.locator('[data-chat-more]').first().click();
-  await page.waitForTimeout(500);
+  const remove = page.locator('[data-settings-remove-member]');
+  await remove.first().waitFor();
+  ok((await remove.count()) >= 2, '群设置每位成员都有移出入口');
+  const opacity = await remove.first().evaluate(el => Number(getComputedStyle(el).opacity));
+  ok(opacity >= 0.4, '群设置的移出按钮常驻可见', String(opacity));
 
   const layout = await page.evaluate(() => {
     const panel = document.querySelector('[data-group-settings] aside');
@@ -632,11 +726,6 @@ console.log('\n[8] 群设置：危险操作竖排且跟随内容滚动');
   });
   ok(scrolled !== null, '找到面板滚动容器');
   ok(exitVisible === true, '滚到底后「退出群聊」完整可见', String(exitVisible));
-
-  const settingsRemove = await page.evaluate(
-    () => document.querySelectorAll('[data-settings-remove-member]').length
-  );
-  ok(settingsRemove >= 2, '群设置里每位成员都有移出入口', String(settingsRemove));
 
   await page.screenshot({ path: join(OUT, 'a35-group-settings.png') });
   await ctx.close();

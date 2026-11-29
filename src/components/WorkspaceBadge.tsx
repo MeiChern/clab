@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, FolderOpen, ExternalLink, Folder, FolderPlus, RotateCcw, X } from 'lucide-react';
+import { ChevronDown, ExternalLink, Folder, FolderInput, FolderOpen, FolderPlus, RotateCcw, X } from 'lucide-react';
 import { MENU_ITEM_CLASS } from './menuItem';
 import { pickDirectory, revealInFolder, dirName, hasNativeDialogs, createWorkspace } from '../workspace';
 import { useTranslation } from '../i18n';
@@ -253,7 +253,7 @@ export function WorkspaceBadge({ cwd, onChange }: WorkspaceBadgeProps) {
           style={{ color: 'var(--td-text-color-primary)' }}
           data-workspace-switch
         >
-          <Folder size={14} />
+          <FolderInput size={14} />
           {t('workspace.switchDir')}
         </button>
         {/* A86：新建工作区。只在有原生对话框的环境里出现 —— 浏览器开发态点了

@@ -4,7 +4,7 @@ import { X } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
 import { StatusDot } from './StatusDot';
 import { AgentDetailSections } from './AgentDetailSections';
-import { agentStatusViewOf, availabilityLabelOf, type RegisteredAgent } from '../types';
+import { agentEntryAction, agentStatusViewOf, type RegisteredAgent } from '../types';
 import { useTranslation } from '../i18n';
 
 interface AgentDetailModalProps {
@@ -21,8 +21,6 @@ interface AgentDetailModalProps {
    */
   /** 发消息（主按钮）。与资料页 `AgentDetailPanel.onStartChat` 同一语义 */
   onStartChat?: (agentId: string) => void;
-  /** 真实检测（次级按钮）。与资料页 canary 手动触发同一语义 */
-  onVerify?: (agentId: string) => void;
   /** 查看完整资料（文字链）：跳通讯录资料页 */
   onViewProfile?: (agentId: string) => void;
 }
@@ -56,19 +54,13 @@ interface AgentDetailModalProps {
  *
  *   · 宽度 760 → 540：760 只装 3 行信息 + 3 个标签 + 1 行介绍，下半部
  *     40% 空白；540 与内容量匹配。
- *   · 头部状态与资料页同一口径：探测 ready 但从未真实检测（lastCanary
- *     为空）时显示灰色「未验证」徽标，不再写「在线」（D1-1 / 共性 4；
- *     判定与 AgentDetailSections 的基本信息行完全一致）。
- *   · 底部加操作区：左「查看完整资料」文字链 +「真实检测」次级，
- *     右「发消息」主按钮 —— 不再是只能关掉的纯只读弹窗。回调都没传时
- *     整条操作区不渲染。
+ *   · 状态和发消息入口与资料页一致。
  */
 export function AgentDetailModal({
   agent,
   open,
   onClose,
   onStartChat,
-  onVerify,
   onViewProfile,
 }: AgentDetailModalProps) {
   const { t } = useTranslation();
@@ -100,14 +92,8 @@ export function AgentDetailModal({
   if (!open || !agent) return null;
 
   const meta = agentStatusViewOf(agent);
-  const canChat = agent.status.availability === 'ready';
-  /**
-   * D1-1 / 共性 4：探测说 ready 但从未跑过真实检测 —— 状态降为「未验证」
-   * （灰），不写「在线」。与 AgentDetailSections 的「状态」行同一判定，
-   * 弹窗与资料页口径必须一致。
-   */
-  const unverifiedReady = canChat && !agent.status.lastCanary;
-  const hasActions = !!(onStartChat || onVerify || onViewProfile);
+  const canChat = agentEntryAction(agent, meta.key) === 'chat';
+  const hasActions = !!(onStartChat || onViewProfile);
 
   return createPortal(
     <div
@@ -136,7 +122,6 @@ export function AgentDetailModal({
             src={agent.logoUrl}
             color={agent.color}
             availability={agent.status.availability}
-            size={52}
           />
           <div className="min-w-0 flex-1">
             <h2
@@ -146,41 +131,15 @@ export function AgentDetailModal({
             >
               {agent.name}
             </h2>
-            {unverifiedReady ? (
-              <div className="mt-1 flex min-w-0 items-center gap-1.5 text-secondary">
-                <span
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-caption"
-                  style={{
-                    color: 'var(--td-text-color-secondary)',
-                    backgroundColor: 'var(--td-bg-color-component)',
-                  }}
-                  data-agent-detail-unverified
-                >
-                  <StatusDot
-                    color="var(--td-text-color-placeholder)"
-                    shape="hollow"
-                    size={6}
-                    statusLabel={t('agentDetail.unverified')}
-                  />
-                  {t('agentDetail.unverified')}
+            <div className="mt-1 flex items-center gap-1.5 text-secondary">
+              <StatusDot color={meta.dot} shape={meta.dotShape} size={6} statusLabel={meta.label} />
+              <span style={{ color: meta.color }}>{meta.labelKey ? t(meta.labelKey as never) : meta.label}</span>
+              {agent.vendor && (
+                <span className="truncate" style={{ color: 'var(--td-text-color-placeholder)' }}>
+                  · {agent.vendor}
                 </span>
-                {agent.vendor && (
-                  <span className="truncate" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                    · {agent.vendor}
-                  </span>
-                )}
-              </div>
-            ) : (
-              <div className="mt-1 flex items-center gap-1.5 text-secondary">
-                <StatusDot color={meta.dot} shape={meta.dotShape} size={6} statusLabel={meta.label} />
-                <span style={{ color: meta.color }}>{availabilityLabelOf(agent)}</span>
-                {agent.vendor && (
-                  <span className="truncate" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                    · {agent.vendor}
-                  </span>
-                )}
-              </div>
-            )}
+              )}
+            </div>
           </div>
           <button
             ref={closeRef}
@@ -201,9 +160,6 @@ export function AgentDetailModal({
           <AgentDetailSections agent={agent} />
         </div>
 
-        {/* 底部操作区（D2-3）：「查看完整资料」（文字链）+「真实检测」（次级）在左，
-            「发消息」（主）在右。三个回调都缺席时不渲染 —— 弹窗退回纯只读，
-            不摆看起来能点其实没反应的假控件（A141）。 */}
         {hasActions && (
           <div
             className="flex shrink-0 items-center gap-2.5 px-5 py-3.5"
@@ -219,16 +175,6 @@ export function AgentDetailModal({
                 data-agent-detail-profile
               >
                 {t('agentDetail.viewProfile')}
-              </button>
-            )}
-            {onVerify && (
-              <button
-                type="button"
-                onClick={() => onVerify(agent.id)}
-                className="tc-btn-secondary"
-                data-agent-detail-verify
-              >
-                {t('canary.run')}
               </button>
             )}
             {onStartChat && (

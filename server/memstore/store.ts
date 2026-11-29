@@ -66,6 +66,7 @@ export interface EvidenceInput {
   /** 论文证据（ScanSci span） */
   paperId?: string | null;
   spanId?: string | null;
+  importRef?: string;
   quote: string;
 }
 
@@ -81,6 +82,7 @@ export interface MemoryInput {
   evidence: EvidenceInput[];
   tags?: string[];
   status?: MemoryStatus;
+  recordedAt?: number;
 }
 
 let db: DatabaseSync | null = null;
@@ -223,7 +225,7 @@ function addVersion(memoryId: string, claim: string, status: string, by: string,
 
 function addEvidence(memoryId: string, ev: EvidenceInput): void {
   const isPaper = !!ev.paperId;
-  const convKey = ev.convKey || (isPaper ? `paper:${ev.paperId}` : '');
+  const convKey = ev.convKey || (isPaper ? `paper:${ev.paperId}` : ev.importRef ? `import:${ev.importRef}` : '');
   if (!convKey) return;
   memDb()
     .prepare(
@@ -238,7 +240,7 @@ function addEvidence(memoryId: string, ev: EvidenceInput): void {
       null,
       ev.paperId ?? null,
       ev.spanId ?? null,
-      isPaper ? 'paper' : 'conversation',
+      isPaper ? 'paper' : ev.convKey ? 'conversation' : 'import',
       Date.now()
     );
 }
@@ -250,16 +252,17 @@ export function createMemory(input: MemoryInput): MemoryRow | null {
   const normalized = normalizeClaim(claim);
   if (!normalized) return null;
   if (!input.evidence?.length) return null; // 不变式 1
+  const scopeKey = normalizeScopeKey(input.scope, input.scopeKey);
   // 完全重复（同 scope+type+normalized）直接跳过
   const dup = dbh
     .prepare(
-      'SELECT id FROM memory WHERE normalized_claim = ? AND scope = ? AND type = ? AND status IN (?,?) LIMIT 1'
+      'SELECT id FROM memory WHERE normalized_claim = ? AND scope = ? AND scope_key IS ? COLLATE NOCASE AND type = ? AND status IN (?,?) LIMIT 1'
     )
-    .get(normalized, input.scope, input.type, 'active', 'candidate') as { id?: string } | undefined;
+    .get(normalized, input.scope, scopeKey, input.type, 'active', 'candidate') as { id?: string } | undefined;
   if (dup?.id) return null;
 
   const id = randomUUID();
-  const now = Date.now();
+  const now = input.recordedAt ?? Date.now();
   dbh
     .prepare(
       `INSERT INTO memory(id, type, scope, scope_key, subject, claim, normalized_claim, confidence, status,
@@ -270,7 +273,7 @@ export function createMemory(input: MemoryInput): MemoryRow | null {
       id,
       input.type,
       input.scope,
-      normalizeScopeKey(input.scope, input.scopeKey ?? null),
+      scopeKey,
       input.subject ?? null,
       claim,
       normalized,
@@ -315,6 +318,20 @@ export function getEvidence(memoryId: string): Array<{
   }>;
 }
 
+// Older imports treated dated skill-install logs and raw handoff packets as memory entries.
+// Keep their records available as references and respect any subsequent manual review.
+const IMPORTED_REFERENCE = `author = 'local-migration'
+  AND (review_by IS NULL OR review_by = 'chatmem-legacy-approval') AND (
+    (status IN ('candidate', 'active') AND type = 'fact'
+      AND lower(coalesce(subject, '')) LIKE '% skill%'
+      AND (lower(subject) LIKE 'installed %' OR lower(subject) LIKE 'updated %')
+      AND lower(claim) GLOB 'on [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9],*')
+    OR (status = 'candidate' AND type = 'handoff' AND EXISTS (
+      SELECT 1 FROM meta WHERE k GLOB 'memory-import:chatmem:handoff:*' AND v = memory.id
+    ))
+  )`;
+const VISIBLE_MEMORY = `NOT (${IMPORTED_REFERENCE})`;
+
 export function listMemories(opts: {
   status?: MemoryStatus | 'all';
   scope?: MemoryScope;
@@ -322,9 +339,10 @@ export function listMemories(opts: {
   type?: MemoryType;
   q?: string;
   limit?: number;
+  referencesOnly?: boolean;
 }): MemoryRow[] {
   const dbh = memDb();
-  const where: string[] = [];
+  const where = [opts.referencesOnly ? `(${IMPORTED_REFERENCE})` : VISIBLE_MEMORY];
   const args: Array<string | number> = [];
   if (opts.status && opts.status !== 'all') {
     where.push('status = ?');
@@ -348,7 +366,7 @@ export function listMemories(opts: {
   }
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
   args.push(limit);
-  const sql = `SELECT * FROM memory ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+  const sql = `SELECT * FROM memory WHERE ${where.join(' AND ')}
                ORDER BY
                  CASE status WHEN 'conflicted' THEN 0 WHEN 'candidate' THEN 1 WHEN 'active' THEN 2 ELSE 3 END,
                  recorded_at DESC
@@ -405,16 +423,22 @@ export function supersedeMemory(
 ): { old: MemoryRow | null; created: MemoryRow | null } {
   const old = getMemory(oldId);
   if (!old) return { old: null, created: null };
-  const created = createMemory({ ...input, status: 'candidate' });
-  if (!created) return { old, created: null };
-  memDb()
-    .prepare(
-      "UPDATE memory SET status = 'superseded', valid_to = ?, superseded_by = ? WHERE id = ? AND status != 'superseded'"
-    )
-    .run(Date.now(), created.id, oldId);
-  memDb().prepare('UPDATE memory SET supersedes = ? WHERE id = ?').run(oldId, created.id);
-  addVersion(oldId, old.claim, 'superseded', by, `superseded by ${created.id}`);
-  return { old: getMemory(oldId), created };
+  const dbh = memDb();
+  dbh.exec('SAVEPOINT supersede_memory');
+  try {
+    const created = createMemory(input);
+    if (created) {
+      dbh.prepare("UPDATE memory SET status = 'superseded', valid_to = ?, superseded_by = ? WHERE id = ? AND status != 'superseded'")
+        .run(Date.now(), created.id, oldId);
+      dbh.prepare('UPDATE memory SET supersedes = ? WHERE id = ?').run(oldId, created.id);
+      addVersion(oldId, old.claim, 'superseded', by, `superseded by ${created.id}`);
+    }
+    dbh.exec('RELEASE supersede_memory');
+    return { old: created ? getMemory(oldId) : old, created };
+  } catch (error) {
+    dbh.exec('ROLLBACK TO supersede_memory; RELEASE supersede_memory');
+    throw error;
+  }
 }
 
 export interface ConflictRow {
@@ -483,21 +507,21 @@ export function memorySummary(): {
   lastReflect: string | null;
 } {
   const dbh = memDb();
-  const total = (dbh.prepare('SELECT COUNT(*) AS n FROM memory').get() as { n: number }).n;
+  const total = (dbh.prepare(`SELECT COUNT(*) AS n FROM memory WHERE ${VISIBLE_MEMORY}`).get() as { n: number }).n;
   const byStatus: Record<string, number> = {};
-  for (const r of dbh.prepare('SELECT status, COUNT(*) AS n FROM memory GROUP BY status').all() as Array<{
+  for (const r of dbh.prepare(`SELECT status, COUNT(*) AS n FROM memory WHERE ${VISIBLE_MEMORY} GROUP BY status`).all() as Array<{
     status: string;
     n: number;
   }>)
     byStatus[r.status] = r.n;
   const byType: Record<string, number> = {};
-  for (const r of dbh.prepare('SELECT type, COUNT(*) AS n FROM memory GROUP BY type').all() as Array<{
+  for (const r of dbh.prepare(`SELECT type, COUNT(*) AS n FROM memory WHERE ${VISIBLE_MEMORY} GROUP BY type`).all() as Array<{
     type: string;
     n: number;
   }>)
     byType[r.type] = r.n;
   const byScope: Record<string, number> = {};
-  for (const r of dbh.prepare('SELECT scope, COUNT(*) AS n FROM memory GROUP BY scope').all() as Array<{
+  for (const r of dbh.prepare(`SELECT scope, COUNT(*) AS n FROM memory WHERE ${VISIBLE_MEMORY} GROUP BY scope`).all() as Array<{
     scope: string;
     n: number;
   }>)
@@ -505,8 +529,8 @@ export function memorySummary(): {
   const pendingEvidence = (
     dbh
       .prepare(
-        `SELECT COUNT(*) AS n FROM memory m WHERE m.status IN ('active','candidate')
-         AND NOT EXISTS (SELECT 1 FROM evidence_link e WHERE e.memory_id = m.id)`
+        `SELECT COUNT(*) AS n FROM memory WHERE status IN ('active','candidate') AND ${VISIBLE_MEMORY}
+         AND NOT EXISTS (SELECT 1 FROM evidence_link e WHERE e.memory_id = memory.id)`
       )
       .get() as { n: number }
   ).n;
@@ -560,7 +584,7 @@ export function findSimilarActive(
   const rows = memDb()
     .prepare(
       `SELECT * FROM memory WHERE status = 'active' AND scope = ? AND type = ?
-       AND (scope_key IS ? OR scope_key = ?) LIMIT 200`
+       AND (scope_key IS ? OR scope_key = ?) AND ${VISIBLE_MEMORY} LIMIT 200`
     )
     .all(scope, type, normalizeScopeKey(scope, scopeKey), normalizeScopeKey(scope, scopeKey)) as unknown as MemoryRow[];
   const bigrams = (s: string): Set<string> => {

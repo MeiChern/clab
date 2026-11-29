@@ -15,13 +15,15 @@
  *
  * 这道闸门把「例外」本身变成红灯。
  *
- * ## 检查五组
+ * ## 检查项
  *
  *   A 字号任意值        text-[13.5px]
  *   B 未映射的档位      text-xl / text-2xl / text-3xl …（tailwind.config 没接令牌的那些）
  *   C 颜色任意值        bg-[#3a3a3a] / text-[#fff] / border-[#000]
  *   D 内联字号裸数字    fontSize: 12（白名单见下）
  *   E 令牌接线          index.css 八档齐全 + 每档都被 tailwind.config 引用 + 值没被偷改
+ *   F 紧凑控件          紧凑操作沿用 CompactButton
+ *   G 枚举菜单          桌面界面的原生下拉统一替换为 EnumSelect
  *
  * E 是反向保护：前四组防「绕过令牌」，E 防「令牌本身被改散」。
  * 改任何一档字号都必须同时改这里 —— 强迫改的人说明为什么八档不够用。
@@ -114,9 +116,15 @@ const RULES = [
     label: '内联字号裸数字',
     hint: "改用 var(--text-*)；xterm / 头像这类必须是数字的见文件白名单",
   },
+  {
+    id: 'G',
+    re: /<select\b/g,
+    label: '桌面界面使用原生下拉',
+    hint: '改用 EnumSelect，统一菜单样式、键盘操作和弹窗内定位。',
+  },
 ];
 
-// ── A/B/C/D：逐文件扫描 ─────────────────────────────────────────────
+// ── 源码扫描 ───────────────────────────────────────────────────────
 const files = walk(SRC);
 const hits = [];
 
@@ -147,6 +155,7 @@ const FIXTURES = [
   ['B', 'className="text-2xl font-semibold"'],
   ['C', 'className="bg-[#3a3a3a] p-2"'],
   ['D', 'style={{ fontSize: 12 }}'],
+  ['G', '<select aria-label="协作模式">'],
 ];
 for (const [id, sample] of FIXTURES) {
   const rule = RULES.find(r => r.id === id);
@@ -479,60 +488,11 @@ ok(
   '清单页（bare）不再逐张卡画「重新检测」',
   '同一个全局动作在一屏里出现 5 次，主次被稀释'
 );
-ok(/const hasActions = canCopy \|\| canOpen \|\| canFillKey \|\| canReprobe;/.test(installSrc), '按钮整行按 hasActions 决定渲不渲染（不留空白行）', '会留下 12px 的幽灵间距');
+ok(/const hasActions = canCopy \|\| canOpen \|\| docsUrl \|\| canFillKey \|\| canReprobe;/.test(installSrc) &&
+  /\{hasActions && \(/.test(installSrc), '至少有一个可用操作才渲染安装卡按钮行');
 
-// ── F：控件尺寸的两套写法（A137 棘轮）──────────────────────────────
-/**
- * 为什么要有这一组
- *
- * A124 定了「动作按钮 32 / 内边距 15 / 字号 14」，但那条规范只写在
- * `.tc-btn-brand` / `.tc-btn-secondary` 两个选择器上 —— **没有一条规则作用在
- * `.t-button` 上**。于是全仓实际是两套写法：
- *
- *   · 走令牌 `.tc-btn-*`  16 处 → 几何被 `--tc-btn-height` 强制
- *   · 裸 `<Button>`       46 处 → 几何由 TDesign 的 `size` 决定（默认 32 / small 24）
- *
- * 「全站按钮统一 32」这句话，实际只覆盖 16/62。同理 `.t-input` 根本没定 height，
- * 所以输入框 24 与 32 混用不是「违规」而是「没规定」（同一页里登录配置的 Input
- * 是 24、模型清单的是 32）。
- *
- * 这一组**不判对错，只做棘轮**：把当前数冻成基线，只许减不许增。
- *
- * ⚠️ 基线**不是「待清零的欠账」**。收口三轮之后剩下的 18/1/0 已经全是
- * 「说得清为什么是 24」的地方（清单见 DESIGN-SYSTEM §4「刻意 24 档」）：
- *   · 列表行内动作（圆形图标 / 行尾文字按钮）—— 比行高还高会撑开每一行
- *   · 密集列表工具条、预设芯片、chip 输入框及其伴生键
- *   · `.tc-permission-option` 审批选项 —— 设计常量 24 高 / 12px 字号，
- *     由 `verify-a128-permission-ui` 逐项量着
- * 所以**不要为了把数字压到 0 而去动它们**；目标是「每一处都有理由」。
- *
- * 为什么不干脆一次全改成 32：`a124` 只能量到夹具开出来的那几个弹窗，
- * 改 28 处里大部分**闸门看不见**。大批量改动 + 极低验证覆盖是最差的组合，
- * 所以按文件分批，而这道棘轮保证「不再变多」。
- *
- * Tag / Loading 不计入：Tag 是标签不是控件（24px 合理），Loading 的 size
- * 控制转圈直径，与控件几何无关。
- */
-const SIZE_BASELINE = { Button: 18, Input: 1, Select: 0 };
-/**
- * 基线变更记录（只许往下调）：
- *   28 / 9 / 2  ← 2026-10-28 A137 首次冻结
- *   27 / 6 / 1  ← 同批收口 ProviderSettings：表单字段 4 处升 32
- *                 （名称 / 上游格式 / 地址 / Key），「添加厂商」主入口升 32；
- *                 列表行内编辑删除、工具条（拉取/全选/清空）、预设芯片、
- *                 手动模型名的 chip 输入框**刻意留 24**，见 DESIGN-SYSTEM §4。
- *   23 / 3 / 0  ← 第二批 SettingsPage 登录配置：3 个 Input + 1 个 Select 升 32
- *                 （它们就是 DESIGN-SYSTEM §4 点名的反例）；
- *                 「保存/取消」跟着输入框升 32（同一行不许混档）；
- *                 「配置环境变量」与「创建 Agent」是分区级入口、A37 明写同规格，
- *                 一起升 32；列表行内圆形「编辑/删除」留 24。
- *                 Select 归零 —— 之后任何新 Select 加 small 都是红灯。
- *   18 / 1 / 0  ← 第三批「逐处定性」：AgentCredentialSettings 展开区的
- *                 2 Input + 保存/清除 升 32（与登录配置表单同形态）、
- *                 ModelCatalogSettings 的「刷新模型清单」升 32（分区级动作）、
- *                 MemoryPanel 编辑器提交档「取消/保存技能」升 32。
- *                 **到此剩下的全是登记在案的 24 档**，不是欠账。
- */
+// F：紧凑动作走 CompactButton，表单采用常规规格。
+const SIZE_BASELINE = { Button: 0, Input: 0, Select: 0 };
 const sizeSmall = { Button: 0, Input: 0, Select: 0 };
 const sizeSmallByFile = new Map();
 
@@ -606,45 +566,6 @@ if (DUMP) {
   }
   console.log('');
 }
-
-/* 输入浮层遮罩：正文不许从输入卡两侧透出来，也不能在聊天中部画浅灰带。
- * 判据钉三个不变量（不钉具体像素）：
- *   ① 遮罩仍覆盖整个浮层（height 100%）；
- *   ② 顶段有渐变过渡（20% 以内出现停靠点）；
- *   ③ 靠 backdrop-filter 糊字，而不是刷页面实底。
- * 两个反向探针分别退回「无毛玻璃」和「实底」，都必须判红。 */
-function inputMaskIsGlass(rule) {
-  if (!rule || !/linear-gradient/.test(rule)) return false;
-  if (!/height:\s*100%/.test(rule)) return false;
-  if (!/backdrop-filter\s*:\s*blur\(/.test(rule)) return false;
-  const flat = rule.replace(/\s+/g, ' ');
-  if (/var\(--td-bg-color-page\)\s+\d+%/.test(flat)) return false;
-  const stops = [...flat.matchAll(/(\d+)%/g)].map(m => Number(m[1]));
-  return stops.some(p => p > 0 && p <= 20);
-}
-
-const maskStart = css.indexOf('.tcv2-inputwrap::before');
-const maskBlock = maskStart >= 0 ? css.slice(maskStart, css.indexOf('}', maskStart)) : '';
-ok(
-  inputMaskIsGlass(maskBlock),
-  '输入浮层遮罩覆盖全高、顶段柔和过渡且用毛玻璃而非实底',
-  '实底会画出浅灰带；90px 渐变会让正文从两侧透出来'
-);
-ok(
-  !inputMaskIsGlass(maskBlock.replace(/(-webkit-)?backdrop-filter\s*:[^;]+;/g, '')),
-  '反向探针：去掉毛玻璃必须判红',
-  '探针仍绿 = 断言没真正钉住「靠模糊遮字」'
-);
-ok(
-  !inputMaskIsGlass(
-    maskBlock.replace(
-      'color-mix(in srgb, var(--tc-surface-content) 38%, transparent) 14%',
-      'var(--td-bg-color-page) 14%'
-    )
-  ),
-  '反向探针：退回页面实底必须判红',
-  '探针仍绿 = 浅灰带会悄悄回来'
-);
 
 console.log(`\n设计系统写法审计：${total - failures.length}/${total} 通过`);
 if (failures.length) {

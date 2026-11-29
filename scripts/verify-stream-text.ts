@@ -13,7 +13,8 @@ import './lib/temp-data-dir.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AsyncQueue } from '../server/agents/channel.js';
-import { SdkAdapter } from '../server/agents/adapters/sdk.js';
+import { mapSdkMessage, SdkAdapter, type TurnState } from '../server/agents/adapters/sdk.js';
+import { restoreSdkImages } from '../server/agents/adapters/sdkToolResults.js';
 import { mapClaudeSdkMessage } from '../server/agents/adapters/claude-sdk.js';
 import {
   createStreamTextState,
@@ -287,6 +288,40 @@ async function l2(): Promise<void> {
   );
 
   adapter.dispose();
+
+  const queue = new AsyncQueue<AgentEvent>();
+  const turn: TurnState = { currentToolId: null, openTools: [], started: Date.now() };
+  const context = ctx({ sessionId: 'workbuddy-image' });
+  const push = (message: Record<string, unknown>) => mapSdkMessage(message, context, queue, turn);
+  const entry = (id: string) => ({ 'codebuddy.ai/messageId': id });
+  const delta = (id: string, text: string) => push({ type: 'stream_event', _meta: entry(id),
+    event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text } } });
+  const assistant = (id: string, text: string) => push({ type: 'assistant', _meta: entry(id),
+    message: { content: [{ type: 'text', text }] } });
+  delta('entry-1', '已生成');
+  assistant('entry-1', '已生成图片');
+  assistant('entry-1', '已生成图片');
+  assistant('entry-2', '已生成图片');
+  delta('entry-2', '已生成');
+  delta('entry-2', '图片');
+  const uri = path.join(root, '生成的图片.png');
+  const imageResult = { type: 'image_gen_tool_result', status: 'completed', images: [{ localPath: uri }] };
+  const nested = { type: 'user', message: { content: [
+    { type: 'tool_result', tool_use_id: 'failed', is_error: true, content: [{ type: 'text', text: '工具失败' }] },
+    { type: 'tool_result', tool_use_id: 'generated', _meta: { rawResponse: imageResult } },
+  ] } };
+  push(nested);
+  push({ type: 'result' });
+  queue.close();
+  const events = await drain(queue);
+  say('2-10 WorkBuddy 按原生消息 ID 合并不同位置和顺序的正文', events.filter(e => e.type === 'text')
+    .map(e => e.content).join('') === '已生成图片已生成图片');
+  say('2-11 工具回传的错误与图片只处理一次', events.some(e => e.type === 'tool_result' && e.isError && e.toolId === 'failed')
+    && events.filter(e => e.type === 'artifact' && e.uri === uri).length === 1);
+  const archived = [{ type: 'raw', entries: [{ channel: 'sdk:user', payload: nested }] }];
+  const recovered = restoreSdkImages(archived, `已保存到 \`${uri}\``) as Array<{ uri?: string }>;
+  say('2-12 历史工具回传可恢复图片，已有 Markdown 图片不再添加', recovered.at(-1)?.uri === uri &&
+    restoreSdkImages(archived, `![图](<${uri}>)`) === archived);
 }
 
 // ============= L3：Claude SDK 映射（同一套去重） =============

@@ -1,4 +1,6 @@
+import { CompactButton } from './CompactButton';
 import { useState, useEffect, useCallback, type CSSProperties } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useOverflowY } from '../hooks/useOverflowY';
 import { emitEnvChanged } from '../lib/credentialEvents';
 import { 
@@ -12,13 +14,12 @@ import {
   Loading,
   Link,
   Tag,
-  Select,
   Switch
 } from 'tdesign-react';
-import { Bot, Sparkles, Code, FileText, Globe, Lightbulb, Monitor, Sun, Moon, KeyRound, X, Brain, ShieldAlert, Layers, Info, UserRound, Plus, PencilLine, Trash2, Check, CircleCheck, CircleX, RefreshCw, Power, Minimize2, HelpCircle, Network } from 'lucide-react';
+import { AppWindow, Bot, ChevronLeft, Sparkles, Code, FileText, Globe, Lightbulb, Monitor, Sun, Moon, KeyRound, X, Shield, Layers, Palette, Info, UserRound, Plus, PencilLine, Trash2, Check, CircleCheck, CircleX, RefreshCw, Power, Minimize2, HelpCircle, Network } from 'lucide-react';
 import { EnumSelect } from './EnumSelect';
-import '../settings-select.css';
-import { PanelHeader } from './PanelHeader';
+import { SettingDisclosure } from './SettingDisclosure';
+import { ImageSettings } from './ImageSettings';
 import { InfoHint } from './InfoHint';
 import { AgentCredentialSettings } from './AgentCredentialSettings';
 import { WorkbuddyProfileSettings } from './WorkbuddyProfileSettings';
@@ -39,7 +40,8 @@ import { MemoryPanel } from './MemoryPanel';
 import { PermissionRulesPanel } from './PermissionRulesPanel';
 import { ProfilePanel } from './ProfilePanel';
 import { CollaborationPanel } from './CollaborationPanel';
-import { LoginTerminalDialog } from './LoginTerminalDialog';
+import { RemoteAccessPanel } from './RemoteAccessPanel';
+import { WechatBinding } from './WechatBinding';
 import AboutPanel from './AboutPanel';
 import { CustomAgent, PermissionMode, ThemePreference, RegisteredAgent } from '../types';
 import {
@@ -63,9 +65,13 @@ import { api } from '../api';
 
 interface SettingsPageProps {
   agents: CustomAgent[];
+  registeredAgents: RegisteredAgent[];
+  hiddenAgents: RegisteredAgent[];
+  onViewAgent: (agentId: string) => void;
   onAdd: (agent: Omit<CustomAgent, 'id' | 'createdAt' | 'updatedAt'>) => CustomAgent;
   onUpdate: (id: string, updates: Partial<Omit<CustomAgent, 'id' | 'createdAt'>>) => void;
   onDelete: (id: string) => void;
+  remoteChatSessionId?: string;
   /** 当前主题偏好（跟随系统 / 浅色 / 深色） */
   themePreference: ThemePreference;
   onThemePreferenceChange: (next: ThemePreference) => void;
@@ -77,6 +83,7 @@ interface SettingsPageProps {
    * 保存没生效。由 App 传 `registry.load` 进来。
    */
   onCredentialsSaved?: () => void;
+  onStartAgentChat?: (agent: RegisteredAgent) => void;
   /**
    * 模型清单刷新成功后触发。
    *
@@ -91,9 +98,7 @@ interface SettingsPageProps {
   /**
    * A37：关闭设置弹窗。
    *
-   * 设置页从「整页路由」改成「覆盖在会话之上的弹窗」之后，出口就从
-   * PanelHeader 的返回键换成了右上角的关闭键 —— 弹窗必须有一个明确的
-   * 「我完事了」的按钮，不能只靠点遮罩（那是次要出口）。
+   * 设置弹窗右上角的关闭操作。
    */
   onClose?: () => void;
 }
@@ -145,6 +150,7 @@ type SettingsSectionKey =
   | 'appearance'
   | 'login'
   | 'models'
+  | 'image'
   | 'agents'
   | 'collab'
   | 'about';
@@ -164,21 +170,22 @@ const SETTINGS_SECTIONS: Array<{
     hintKey: 'settings.section.profileHint',
     Icon: UserRound,
   },
-  { key: 'memory', labelKey: 'settings.section.memory', hintKey: 'settings.section.memoryHint', Icon: Brain },
+  { key: 'memory', labelKey: 'settings.section.memory', hintKey: 'settings.section.memoryHint', Icon: Lightbulb },
   {
     key: 'permission',
     labelKey: 'settings.section.permission',
     hintKey: 'settings.section.permissionHint',
-    Icon: ShieldAlert,
+    Icon: Shield,
   },
   {
     key: 'appearance',
     labelKey: 'settings.section.appearance',
     hintKey: 'settings.section.appearanceHint',
-    Icon: Monitor,
+    Icon: Palette,
   },
   { key: 'login', labelKey: 'settings.section.login', hintKey: 'settings.section.loginHint', Icon: KeyRound },
   { key: 'models', labelKey: 'settings.section.models', hintKey: 'settings.section.modelsHint', Icon: Layers },
+  { key: 'image', labelKey: 'settings.section.image', hintKey: 'settings.section.imageHint', Icon: Sparkles },
   { key: 'agents', labelKey: 'settings.section.agents', hintKey: 'settings.section.agentsHint', Icon: Bot },
   { key: 'collab', labelKey: 'settings.section.collab', hintKey: 'settings.section.collabHint', Icon: Network },
   // 排最后：这是「偶尔来一次」的分区，不该抢占前六项的位置
@@ -311,17 +318,24 @@ function GroupDivider() {
 
 export function SettingsPage({
   agents, 
+  registeredAgents,
+  hiddenAgents,
+  onViewAgent,
   onAdd, 
   onUpdate, 
   onDelete,
+  remoteChatSessionId,
   themePreference,
   onThemePreferenceChange,
   onCredentialsSaved,
+  onStartAgentChat,
   onModelsRefreshed,
   onBack,
   onClose
 }: SettingsPageProps) {
   const { t } = useTranslation();
+  const [settingsParams, setSettingsParams] = useSearchParams();
+  const credentialTarget = settingsParams.get('agent');
   const [editingAgent, setEditingAgent] = useState<CustomAgent | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [formData, setFormData] = useState({
@@ -338,9 +352,6 @@ export function SettingsPage({
     isLoggedIn: false,
     checking: true,
   });
-
-  // T5-3：登录代管终端。非 null 时渲染对话框并自动拉起该 Agent 的登录命令。
-  const [loginTerminalAgent, setLoginTerminalAgent] = useState<RegisteredAgent | null>(null);
 
   /**
    * A137：右侧内容区装不下时底边渐隐。
@@ -454,8 +465,8 @@ export function SettingsPage({
    * 设置页，而不是一条莫名其妙报错。
    */
   useEffect(() => {
-    const target = new URLSearchParams(window.location.search).get('agent');
-    if (!target) return;
+    if (!credentialTarget) return;
+    const target = CSS.escape(credentialTarget);
     let tries = 0;
     let timer: number | undefined;
     const tryFind = () => {
@@ -472,29 +483,7 @@ export function SettingsPage({
     return () => {
       if (timer) window.clearTimeout(timer);
     };
-  }, []);
-
-  /**
-   * A73：从模型选择浮层的「添加模型」跳过来时，直接落到「模型清单」这一节。
-   *
-   * 入口是 `/settings?section=models`。设置页默认停在「外观」，
-   * 用户得自己在左侧六节里找 —— 那一下就把「快捷」丢光了。
-   *
-   * 与上面的 `?agent=` 是两件独立的事：一个切节，一个在节内定位某一行。
-   * 同时带两个参数时两条都会跑，互不干扰。
-   *
-   * 原先这里写死了 `if (sec !== 'models') return`，只有模型清单能吃这个参数。
-   * 现在改成按 SETTINGS_SECTIONS 白名单匹配 —— 任意分区都能被 URL 直达
-   * （关于页、权限门禁都需要这个能力），同时非法值仍会被忽略，
-   * 不会出现 `?section=xxx` 把面板切成空白。
-   */
-  useEffect(() => {
-    const sec = new URLSearchParams(window.location.search).get('section');
-    if (!sec) return;
-    if (SETTINGS_SECTIONS.some(item => item.key === sec)) {
-      setSection(sec as SettingsSectionKey);
-    }
-  }, []);
+  }, [credentialTarget]);
 
   const resetForm = () => {
     setFormData({
@@ -564,8 +553,10 @@ export function SettingsPage({
 
   const customAgents = agents.filter(a => a.id !== 'default');
 
-  // A28：当前所在分区。默认「我的资料」—— 用户要改的默认值就动这里。
-  const [section, setSection] = useState<SettingsSectionKey>('profile');
+  const section = SETTINGS_SECTIONS.find(item => item.key === settingsParams.get('section'))?.key ?? 'profile';
+  const setSection = (key: SettingsSectionKey) => {
+    if (key !== section) setSettingsParams(key === 'profile' ? {} : { section: key });
+  };
 
   /**
    * A138：切换分区时内容区回到顶部。
@@ -584,8 +575,240 @@ export function SettingsPage({
 
   // A129：通讯录「+ → 添加模型厂商」带 `provider=add` 过来时，厂商表单
   // 直接展开。不这么做的话，用户落在「登录配置」顶部还得自己往下找。
-  const [autoOpenProvider] = useState(
-    () => new URLSearchParams(window.location.search).get('provider') === 'add'
+  const autoOpenProvider = settingsParams.get('provider') === 'add';
+
+  const workbuddyContent = section === 'login' && (
+    <div className="space-y-4" data-workbuddy-credentials>
+      <div className="mb-2 flex items-center gap-3">
+        {loginStatus.checking ? (
+          <>
+            <Loading size="small" />
+            <span style={{ color: 'var(--td-text-color-secondary)' }}>
+              {t('settings.login.checking')}
+            </span>
+          </>
+        ) : loginStatus.isLoggedIn ? (
+          <>
+            <CircleCheck
+              size={20}
+              style={{ color: 'var(--td-success-color)' }}
+            />
+            <span style={{ color: 'var(--td-text-color-primary)' }}>
+              {t('settings.login.statusLine', { status: t('settings.login.detected') })}
+            </span>
+            <Tag size="small" variant="outline">
+              {loginStatus.method === 'env' ? t('settings.login.methodEnv') : t('settings.login.methodCli')}
+            </Tag>
+            {loginStatus.method === 'env' && loginStatus.apiKey && (
+              <span
+                className="text-sm font-mono"
+                style={{ color: 'var(--td-text-color-secondary)' }}
+              >
+                {loginStatus.apiKey}
+              </span>
+            )}
+          </>
+        ) : (
+          <>
+            <CircleX
+              size={20}
+              style={{ color: 'var(--td-text-color-placeholder)' }}
+            />
+            <span style={{ color: 'var(--td-text-color-secondary)' }}>
+              {t('settings.login.statusLine', { status: t('settings.login.notLoggedIn') })}
+            </span>
+          </>
+        )}
+      </div>
+      {/* 环境变量配置 */}
+      <div className="mb-6">
+        {/* A115（需求「设置页的菜单文字高亮、提高对比度」）：
+            子标题原来是 secondary(#737373)，压在 #f5f5f5 上约 3.6:1，
+            比正文虚一档。提到 primary，与分区标题同一刻度。 */}
+        <h3
+          className="text-sm font-medium mb-3"
+          style={{ color: 'var(--td-text-color-primary)' }}
+        >
+          {t('settings.login.method1')}
+        </h3>
+
+        {showEnvConfig ? (
+          <div className="space-y-3">
+            {/* A137：这 4 个字段是**表单**（带 label、两列网格、要往里填东西），
+                走 32 档；原来 24，与同屏「模型清单」的 32 输入框并排时像没做完。
+                下面「保存/取消」是它们的伴生按钮，跟着输入框走同一档 ——
+                同一行里 32 输入 + 24 按钮是最容易被看成 bug 的组合。
+                列表行内的圆形「编辑/删除」不动（那是行内动作，24 是对的）。 */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label
+                  className="text-xs block mb-1"
+                  style={{ color: 'var(--td-text-color-placeholder)' }}
+                >
+                  CODEBUDDY_API_KEY
+                </label>
+                <Input
+                  type="password"
+                  value={envConfig.apiKey}
+                  onChange={(v) => setEnvConfig(prev => ({ ...prev, apiKey: v as string }))}
+                  placeholder={t('settings.login.apiKeyPlaceholder')}
+                />
+              </div>
+              <div>
+                <label
+                  className="text-xs block mb-1"
+                  style={{ color: 'var(--td-text-color-placeholder)' }}
+                >
+                  CODEBUDDY_AUTH_TOKEN
+                </label>
+                <Input
+                  type="password"
+                  value={envConfig.authToken}
+                  onChange={(v) => setEnvConfig(prev => ({ ...prev, authToken: v as string }))}
+                  placeholder={t('settings.login.authTokenPlaceholder')}
+                />
+              </div>
+              <div>
+                <label
+                  className="text-xs block mb-1"
+                  style={{ color: 'var(--td-text-color-placeholder)' }}
+                >
+                  CODEBUDDY_INTERNET_ENVIRONMENT
+                </label>
+                <EnumSelect<'' | 'internal' | 'iOA'> label="CODEBUDDY_INTERNET_ENVIRONMENT" size="field"
+                  value={envConfig.internetEnv}
+                  onChange={internetEnv => setEnvConfig(prev => ({ ...prev, internetEnv }))}
+                  options={[
+                    { label: t('settings.login.internetEnvPlaceholder'), value: '' },
+                    { label: 'internal', value: 'internal' },
+                    { label: 'iOA', value: 'iOA' },
+                  ]}
+                />
+              </div>
+              <div>
+                <label
+                  className="text-xs block mb-1"
+                  style={{ color: 'var(--td-text-color-placeholder)' }}
+                >
+                  CODEBUDDY_BASE_URL
+                </label>
+                <Input
+                  value={envConfig.baseUrl}
+                  onChange={(v) => setEnvConfig(prev => ({ ...prev, baseUrl: v as string }))}
+                  placeholder={t('settings.login.baseUrlPlaceholder')}
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                theme="primary"
+                onClick={saveEnvConfig}
+                loading={savingEnv}
+              >
+                {t('settings.login.save')}
+              </Button>
+              <Button
+                variant="text"
+                onClick={() => {
+                  setShowEnvConfig(false);
+                  setEnvConfig({ apiKey: '', authToken: '', internetEnv: '', baseUrl: '' });
+                }}
+              >
+                {t('settings.common.cancel')}
+              </Button>
+              <span
+                className="text-xs"
+                style={{ color: 'var(--td-text-color-placeholder)' }}
+              >
+                {t('settings.login.processOnly')}
+              </span>
+            </div>
+          </div>
+        ) : (
+          <Button
+            variant="outline"
+            onClick={() => setShowEnvConfig(true)}
+          >
+            {t('settings.login.configureEnv')}
+          </Button>
+        )}
+      </div>
+
+      {/* CLI 登录（T5-3：加「打开登录终端」主按钮；文档链接降为次级文字链） */}
+      <div>
+        {/* A115：同「环境变量」，子标题提到 primary 提高对比度 */}
+        <h3
+          className="text-sm font-medium mb-3"
+          style={{ color: 'var(--td-text-color-primary)' }}
+        >
+          {t('settings.login.method2')}
+        </h3>
+        <div className="flex items-center gap-3">
+          <code
+            className="px-3 py-1.5 rounded text-sm"
+            style={{
+              backgroundColor: 'var(--td-bg-color-component)',
+              color: 'var(--td-text-color-primary)'
+            }}
+          >
+            codebuddy
+          </code>
+          <Link
+            href="https://www.codebuddy.ai/docs/zh/cli/settings"
+            target="_blank"
+            theme="default"
+            size="small"
+          >
+            {t('settings.login.viewDocs')}
+          </Link>
+        </div>
+        <div className="mt-3">
+          {/* T5-3 修正（2026-11-19 用户实测）：WorkBuddy 无已核实的 CLI 登录命令
+             （login 表仅收录 opencode）——对它开登录终端会回退 spawn opencode ENOENT，
+             且浏览器 OAuth 完成后 CLI keyblob 并不刷新（实测 keyblob 停留在 11-09）。
+             WorkBuddy 的登录路径 = 桌面客户端登录态共享，改为指引文案。 */}
+          <div
+            className="text-xs leading-relaxed"
+            style={{ color: 'var(--td-text-color-secondary)' }}
+            data-wb-login-guide
+          >
+            {t('settings.login.workbuddyGuide')}
+          </div>
+        </div>
+      </div>
+
+      {loginStatus.error && !loginStatus.isLoggedIn && (
+        <div
+          className="text-xs mt-4"
+          style={{ color: 'var(--td-text-color-placeholder)' }}
+        >
+          {loginStatus.error}
+        </div>
+      )}
+
+      {/* ── WorkBuddy 产品版本（A211）────────────────────────────
+          官方把国内版 / 国际版安装程序合并后，活跃数据根会在
+          .workbuddy 与 .workbuddy-ai 之间换；应用仍读旧目录就是 401，
+          而「在桌面端重新登录」只刷新新目录，构成无效循环。
+          它是排查登录问题的第一站，也是恢复话术指向的落点。
+          T5-1：归入组一「WorkBuddy 登录」。 */}
+      <div className="mt-8" data-workbuddy-profile-section>
+        <h3
+          className="mb-3 flex items-center gap-1.5 text-sm font-medium"
+          style={{ color: 'var(--td-text-color-primary)' }}
+        >
+          {t('settings.wbProfile.title')}
+          <InfoHint
+            label={t('settings.wbProfile.hintLabel')}
+            text={t('settings.wbProfile.hint')}
+          />
+        </h3>
+        <WorkbuddyProfileSettings onChanged={() => {
+          onCredentialsSaved?.();
+          void checkLoginStatus();
+        }} />
+      </div>
+    </div>
   );
 
   return (
@@ -593,57 +816,23 @@ export function SettingsPage({
       className="flex min-w-0 flex-1 flex-col"
       style={{ backgroundColor: 'var(--tc-surface-content)' }}
     >
-      {/* 标题栏统一由 PanelHeader 提供，与通讯录、会话头部同一套规范。
-          此前这里是自己写的 h1 + text-2xl（24px），比别处大 50%，
-          且没有 header 容器与底边线，是全应用最显眼的标题栏不一致。 */}
-      <PanelHeader
-        title={t('settings.title')}
-        // A116（反馈）：「设置页的红框位置上下占了太多空间，请缩小」。
-        // dense 把垂直留白 20px→12px、整栏 88px→60px。设置是浮层，
-        // 没有「与旁边一栏标题对齐」的约束，可以单独压。
-        dense
-        // A37：**不再传副标题**。需求「取消组件内的小字」——
-        // 分区副标题（「主题、界面透明度、鼠标光斑」）与左侧导航里那行小字
-        // 是同一句话说了两遍，而且它描述的正是下面三个分区按钮的内容，
-        // 属于「导航能自解释」的重复信息。
-        onBack={onBack}
-        backLabel={t('settings.back')}
-        // 双行标题栏：操作区跟标题行对齐，不跟着整条 84px 居中
-        // （否则 × 会落在「设置」下方约 10px，看着像没对齐）。
-        actionsAlign="title"
-        actions={
-          onClose ? (
-            <button
-              type="button"
-              onClick={onClose}
-              className="flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{
-                color: 'var(--td-text-color-secondary)',
-                // A114（反馈）：「设置页右上角的关闭按钮往右上角适当调整，
-                // 现在的位置不协调」。实测原位置是距弹窗顶 22px、右侧 25px ——
-                // 它跟着 `actionsAlign="title"` 与「设置」标题行对齐，结果是
-                // 悬在标题旁边、离 16px 圆角还有一段距离：既不像「角落里的
-                // 关闭键」，也没和任何东西真正对齐。
-                // 弹窗圆角 16px，把按钮收进 (14, 16) 就落在圆角弧线的顺势位置。
-                // 用 transform 而不是改 PanelHeader 的 padding：那个组件还有
-                // 通讯录、会话头部两个消费方，它们的布局不该被设置弹窗带走。
-                //
-                // A116：标题栏压到 60px 后，上边距从 20px 变成 12px，原来
-                // 那 -8px 会把按钮顶到距弹窗顶 3px —— 直接骑在 16px 圆角的
-                // 弧线上。所以纵向位移改成 0，让按钮回到「距顶 11px」这个
-                // A114 实测过的位置；横向 9px 不变（那一维没动）。
-                transform: 'translate(9px, 0)',
-              }}
-              aria-label={t('settings.close')}
-              data-settings-close
-            >
-              <X size={16} />
+      <h1 className="sr-only">{t('settings.title')}</h1>
+      {(onBack || onClose) && (
+        <header className="flex shrink-0 items-center gap-2 px-4 pt-3">
+          {onBack && (
+            <button type="button" className="tc-icon-btn h-7 w-7 text-[var(--td-text-color-secondary)]" aria-label={t('settings.back')} onClick={onBack}>
+              <ChevronLeft size={16} aria-hidden="true" />
             </button>
-          ) : undefined
-        }
-      />
+          )}
+          {onClose && (
+            <button type="button" className="tc-icon-btn ml-auto h-7 w-7 text-[var(--td-text-color-secondary)]" aria-label={t('settings.close')} onClick={onClose} data-settings-close>
+              <X size={16} aria-hidden="true" />
+            </button>
+          )}
+        </header>
+      )}
 
-      <div className="flex min-h-0 flex-1">
+      <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
         {/* 左侧分区导航。宽屏才占位，窄屏换成下面那条横向滚动条 ——
             mp 宽度下再切一条竖栏会把内容挤成一拃宽。 */}
         <nav
@@ -689,9 +878,10 @@ export function SettingsPage({
 
         {/* 窄屏：分区变成横向滚动的药丸。只显示标签不显示 hint ——
             一屏要放三个，hint 会把每个药丸撑到两行。 */}
-        <div
-          className="scrollbar-none flex shrink-0 gap-2 overflow-x-auto border-b px-4 py-2 sm:hidden"
+        <nav
+          className="scrollbar-none flex min-w-0 shrink-0 items-center gap-2 overflow-x-auto border-b px-4 py-2 sm:hidden"
           style={{ borderColor: 'var(--tc-divider)' }}
+          aria-label={t('settings.sections')}
         >
           {SETTINGS_SECTIONS.map(({ key, labelKey, Icon }) => {
             const active = section === key;
@@ -701,7 +891,7 @@ export function SettingsPage({
                 type="button"
                 onClick={() => setSection(key)}
                 aria-current={active ? 'page' : undefined}
-                className="flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-secondary transition-colors"
+                className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-secondary transition-colors"
                 style={{
                   backgroundColor: active ? 'var(--td-brand-color-light)' : 'var(--td-bg-color-component)',
                   // A115：与宽屏那条导航同一套对比度口径（见上面对未选中项的说明）。
@@ -719,14 +909,14 @@ export function SettingsPage({
               </button>
             );
           })}
-        </div>
+        </nav>
 
         {/* 底部留白比顶部大一档：参考图的滚动区在裁切位置看不到底边，
             但「最后一行不贴边」是硬要求 —— 24px 在深色下仍会让末行文字
             贴着弹窗圆角，故取下 32 / 上 24。 */}
         <div
           ref={panelScrollRef}
-          className="tc-scroll-fade min-w-0 flex-1 overflow-y-auto px-4 pb-8 pt-6 sm:px-6"
+          className="tc-scroll-fade min-h-0 min-w-0 flex-1 overflow-y-auto px-4 pb-8 pt-6 sm:px-6"
           data-fade={panelOverflowing ? '1' : undefined}
         >
           <div className="w-full space-y-8" data-settings-panel={section}>
@@ -737,6 +927,7 @@ export function SettingsPage({
             注入 systemPrompt —— 所以这里的保存是一次 PUT，不是纯本地 state。
             头像只在本机界面上用，但和昵称放一起改，用户少一个入口。 */}
         {section === 'profile' && <ProfilePanel />}
+        {section === 'image' && <ImageSettings />}
 
         {/* ── 记忆（A38）────────────────────────────────────────
             导航里排第一，但**默认落点仍是外观**：一是指定默认分区会让
@@ -859,272 +1050,20 @@ export function SettingsPage({
         </div>
         )}
 
-        {/* ── 登录配置 ────────────────────────────────────────────
-            T1-1：内容区大标题取消。T5-1（P0）：去掉「方式 N」编号，改两组
-            「WorkBuddy 登录 / 其他 Agent 凭据」，组间通栏分割线 + 组标题。
-            T5-6：标题右侧不再单设「刷新」—— 登录态在进分区时自动检查，
-            WorkBuddy 产品版本区自带的「重新检测」负责手动复检。 */}
         {section === 'login' && (
         <div>
-          {/* T5-1 组一：WorkBuddy 登录 */}
-          <h2 className="tc-section-title">{t('settings.login.groupWorkbuddy')}</h2>
-
-          {/* 当前状态（T5-2：状态行带上对象名「WorkBuddy」，不再是一句悬空的「未登录」） */}
-          <div className="mb-2 flex items-center gap-3">
-            {loginStatus.checking ? (
-              <>
-                <Loading size="small" />
-                <span style={{ color: 'var(--td-text-color-secondary)' }}>
-                  {t('settings.login.checking')}
-                </span>
-              </>
-            ) : loginStatus.isLoggedIn ? (
-              <>
-                <CircleCheck
-                  size={20}
-                  style={{ color: 'var(--td-success-color)' }}
-                />
-                <span style={{ color: 'var(--td-text-color-primary)' }}>
-                  {t('settings.login.statusLine', { status: t('settings.login.detected') })}
-                </span>
-                <Tag size="small" variant="outline">
-                  {loginStatus.method === 'env' ? t('settings.login.methodEnv') : t('settings.login.methodCli')}
-                </Tag>
-                {loginStatus.method === 'env' && loginStatus.apiKey && (
-                  <span
-                    className="text-sm font-mono"
-                    style={{ color: 'var(--td-text-color-secondary)' }}
-                  >
-                    {loginStatus.apiKey}
-                  </span>
-                )}
-              </>
-            ) : (
-              <>
-                <CircleX
-                  size={20}
-                  style={{ color: 'var(--td-text-color-placeholder)' }}
-                />
-                <span style={{ color: 'var(--td-text-color-secondary)' }}>
-                  {t('settings.login.statusLine', { status: t('settings.login.notLoggedIn') })}
-                </span>
-              </>
-            )}
-          </div>
-          {/* T5-2：其余 Agent 的登录态各有凭据行，这里只留一行摘要指向下方凭据组 */}
-          <p className="tc-hint mb-6" data-login-others-summary>
-            {t('settings.login.othersSummary')}
-          </p>
-
-          {/* 环境变量配置 */}
-          <div className="mb-6">
-            {/* A115（需求「设置页的菜单文字高亮、提高对比度」）：
-                子标题原来是 secondary(#737373)，压在 #f5f5f5 上约 3.6:1，
-                比正文虚一档。提到 primary，与分区标题同一刻度。 */}
-            <h3
-              className="text-sm font-medium mb-3"
-              style={{ color: 'var(--td-text-color-primary)' }}
-            >
-              {t('settings.login.method1')}
-            </h3>
-
-            {showEnvConfig ? (
-              <div className="space-y-3">
-                {/* A137：这 4 个字段是**表单**（带 label、两列网格、要往里填东西），
-                    走 32 档；原来 24，与同屏「模型清单」的 32 输入框并排时像没做完。
-                    下面「保存/取消」是它们的伴生按钮，跟着输入框走同一档 ——
-                    同一行里 32 输入 + 24 按钮是最容易被看成 bug 的组合。
-                    列表行内的圆形「编辑/删除」不动（那是行内动作，24 是对的）。 */}
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label
-                      className="text-xs block mb-1"
-                      style={{ color: 'var(--td-text-color-placeholder)' }}
-                    >
-                      CODEBUDDY_API_KEY
-                    </label>
-                    <Input
-                      type="password"
-                      value={envConfig.apiKey}
-                      onChange={(v) => setEnvConfig(prev => ({ ...prev, apiKey: v as string }))}
-                      placeholder={t('settings.login.apiKeyPlaceholder')}
-                    />
-                  </div>
-                  <div>
-                    <label
-                      className="text-xs block mb-1"
-                      style={{ color: 'var(--td-text-color-placeholder)' }}
-                    >
-                      CODEBUDDY_AUTH_TOKEN
-                    </label>
-                    <Input
-                      type="password"
-                      value={envConfig.authToken}
-                      onChange={(v) => setEnvConfig(prev => ({ ...prev, authToken: v as string }))}
-                      placeholder={t('settings.login.authTokenPlaceholder')}
-                    />
-                  </div>
-                  <div>
-                    <label
-                      className="text-xs block mb-1"
-                      style={{ color: 'var(--td-text-color-placeholder)' }}
-                    >
-                      CODEBUDDY_INTERNET_ENVIRONMENT
-                    </label>
-                    <Select
-                      value={envConfig.internetEnv}
-                      onChange={(v) => setEnvConfig(prev => ({ ...prev, internetEnv: v as any }))}
-                      placeholder={t('settings.login.internetEnvPlaceholder')}
-                      clearable
-                      options={[
-                        { label: 'internal', value: 'internal' },
-                        { label: 'iOA', value: 'iOA' },
-                      ]}
-                    />
-                  </div>
-                  <div>
-                    <label
-                      className="text-xs block mb-1"
-                      style={{ color: 'var(--td-text-color-placeholder)' }}
-                    >
-                      CODEBUDDY_BASE_URL
-                    </label>
-                    <Input
-                      value={envConfig.baseUrl}
-                      onChange={(v) => setEnvConfig(prev => ({ ...prev, baseUrl: v as string }))}
-                      placeholder={t('settings.login.baseUrlPlaceholder')}
-                    />
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    theme="primary"
-                    onClick={saveEnvConfig}
-                    loading={savingEnv}
-                  >
-                    {t('settings.login.save')}
-                  </Button>
-                  <Button
-                    variant="text"
-                    onClick={() => {
-                      setShowEnvConfig(false);
-                      setEnvConfig({ apiKey: '', authToken: '', internetEnv: '', baseUrl: '' });
-                    }}
-                  >
-                    {t('settings.common.cancel')}
-                  </Button>
-                  <span
-                    className="text-xs"
-                    style={{ color: 'var(--td-text-color-placeholder)' }}
-                  >
-                    {t('settings.login.processOnly')}
-                  </span>
-                </div>
-              </div>
-            ) : (
-              <Button
-                variant="outline"
-                onClick={() => setShowEnvConfig(true)}
-              >
-                {t('settings.login.configureEnv')}
-              </Button>
-            )}
-          </div>
-
-          {/* CLI 登录（T5-3：加「打开登录终端」主按钮；文档链接降为次级文字链） */}
-          <div>
-            {/* A115：同「环境变量」，子标题提到 primary 提高对比度 */}
-            <h3
-              className="text-sm font-medium mb-3"
-              style={{ color: 'var(--td-text-color-primary)' }}
-            >
-              {t('settings.login.method2')}
-            </h3>
-            <div className="flex items-center gap-3">
-              <code
-                className="px-3 py-1.5 rounded text-sm"
-                style={{
-                  backgroundColor: 'var(--td-bg-color-component)',
-                  color: 'var(--td-text-color-primary)'
-                }}
-              >
-                codebuddy
-              </code>
-              <Link
-                href="https://www.codebuddy.ai/docs/zh/cli/settings"
-                target="_blank"
-                theme="default"
-                size="small"
-              >
-                {t('settings.login.viewDocs')}
-              </Link>
-            </div>
-            <div className="mt-3">
-              {/* T5-3 修正（2026-11-19 用户实测）：WorkBuddy 无已核实的 CLI 登录命令
-                 （login 表仅收录 opencode）——对它开登录终端会回退 spawn opencode ENOENT，
-                 且浏览器 OAuth 完成后 CLI keyblob 并不刷新（实测 keyblob 停留在 11-09）。
-                 WorkBuddy 的登录路径 = 桌面客户端登录态共享，改为指引文案。 */}
-              <div
-                className="text-xs leading-relaxed"
-                style={{ color: 'var(--td-text-color-secondary)' }}
-                data-wb-login-guide
-              >
-                {t('settings.login.workbuddyGuide')}
-              </div>
-            </div>
-          </div>
-
-          {loginStatus.error && !loginStatus.isLoggedIn && (
-            <div
-              className="text-xs mt-4"
-              style={{ color: 'var(--td-text-color-placeholder)' }}
-            >
-              {loginStatus.error}
-            </div>
-          )}
-
-          {/* ── WorkBuddy 产品版本（A211）────────────────────────────
-              官方把国内版 / 国际版安装程序合并后，活跃数据根会在
-              .workbuddy 与 .workbuddy-ai 之间换；应用仍读旧目录就是 401，
-              而「在桌面端重新登录」只刷新新目录，构成无效循环。
-              它是排查登录问题的第一站，也是恢复话术指向的落点。
-              T5-1：归入组一「WorkBuddy 登录」。 */}
-          <div className="mt-8" data-workbuddy-profile-section>
-            <h3
-              className="mb-3 flex items-center gap-1.5 text-sm font-medium"
-              style={{ color: 'var(--td-text-color-primary)' }}
-            >
-              {t('settings.wbProfile.title')}
-              <InfoHint
-                label={t('settings.wbProfile.hintLabel')}
-                text={t('settings.wbProfile.hint')}
-              />
-            </h3>
-            <WorkbuddyProfileSettings onChanged={onCredentialsSaved} />
-          </div>
-
-          <GroupDivider />
-
-          {/* T5-1 组二：其他 Agent 凭据 */}
-          <h2 className="tc-section-title">{t('settings.login.groupOthers')}</h2>
-
-          {/* ── Agent API Key（A30）─────────────────────────────────
-              上面两节管的是 WorkBuddy（CodeBuddy SDK）。豆包 / Gemini / Kimi
-              走的是各自的 Key，之前**只能靠进程环境变量** —— 打包版用户
-              根本没有「设置环境变量」这个动作，于是名册上永远是「未登录」。
-              这一节把那条路补上：填完即落盘、即重探。 */}
-          <div className="mt-6" data-agent-credentials-section>
-            <h3
-              className="mb-3 flex items-center gap-1.5 text-sm font-medium"
-              style={{ color: 'var(--td-text-color-primary)' }}
-            >
-              {t('settings.login.method3')}
-              <InfoHint
-                label={t('settings.login.method3HintLabel')}
-                text={t('settings.login.method3Hint')}
-              />
-            </h3>
-            <AgentCredentialSettings onSaved={onCredentialsSaved} />
+          <div data-agent-credentials-section>
+            <h2 className="tc-section-title mb-3">{t('settings.login.agentCredentials')}</h2>
+            <AgentCredentialSettings
+              agents={registeredAgents}
+              hiddenAgents={hiddenAgents}
+              onViewAgent={onViewAgent}
+              onSaved={onCredentialsSaved}
+              onStartChat={onStartAgentChat}
+              workbuddyStatus={loginStatus.checking ? t('settings.login.checking')
+                : t(loginStatus.isLoggedIn ? 'settings.login.detected' : 'settings.login.notLoggedIn')}
+              workbuddyContent={workbuddyContent}
+            />
           </div>
 
           {/* ── 自定义模型厂商（A129）────────────────────────────────
@@ -1144,18 +1083,6 @@ export function SettingsPage({
             </h3>
             <ProviderSettings onChanged={onCredentialsSaved} autoOpen={autoOpenProvider} />
           </div>
-
-          {/* T5-3：登录代管终端。进程退出后服务端自动复检，这里再刷一次
-              顶部的 WorkBuddy 登录状态行，让「未登录 → 已登录」立刻可见。 */}
-          {loginTerminalAgent && (
-            <LoginTerminalDialog
-              agent={loginTerminalAgent}
-              onClose={() => {
-                setLoginTerminalAgent(null);
-                void checkLoginStatus();
-              }}
-            />
-          )}
         </div>
         )}
 
@@ -1248,43 +1175,13 @@ export function SettingsPage({
                       </Form.FormItem>
                       
                       <Form.FormItem label={t('settings.agents.permissionLabel')}>
-                        <Select
+                        <EnumSelect<PermissionMode> label={t('settings.agents.permissionLabel')} size="field" showHints
                           value={formData.permissionMode}
-                          onChange={(v) => setFormData(prev => ({ ...prev, permissionMode: v as PermissionMode }))}
-                          style={{ width: '100%' }}
-                        >
-                          {PERMISSION_MODES.map(mode => (
-                            <Select.Option
-                              key={mode.value}
-                              value={mode.value}
-                              label={t(mode.labelKey)}
-                              data-permission-mode={mode.value}
-                            >
-                              <div className="flex flex-col py-1">
-                                <span
-                                  className="text-sm"
-                                  style={{
-                                    color: mode.danger
-                                      ? 'var(--tc-status-danger)'
-                                      : 'var(--td-text-color-primary)',
-                                  }}
-                                >
-                                  {t(mode.labelKey)}
-                                </span>
-                                <span
-                                  className="text-xs"
-                                  style={{
-                                    color: mode.danger
-                                      ? 'var(--tc-status-danger)'
-                                      : 'var(--td-text-color-placeholder)',
-                                  }}
-                                >
-                                  {t(mode.descKey)}
-                                </span>
-                              </div>
-                            </Select.Option>
-                          ))}
-                        </Select>
+                          onChange={permissionMode => setFormData(prev => ({ ...prev, permissionMode }))}
+                          options={PERMISSION_MODES.map(mode => ({
+                            value: mode.value, label: t(mode.labelKey), hint: t(mode.descKey), tone: mode.danger ? 'danger' : undefined,
+                          }))}
+                          optionAttrs={value => ({ 'data-permission-mode': value })} />
                       </Form.FormItem>
                       
                       <Form.FormItem label={t('settings.agents.systemPromptLabel')} requiredMark>
@@ -1417,10 +1314,9 @@ export function SettingsPage({
                                 </div>
                                 <div className="flex gap-1">
                                   <Tooltip content={t('settings.agents.editTooltip')}>
-                                    <Button 
+                                    <CompactButton 
                                       variant="text" 
-                                      shape="circle" 
-                                      size="small"
+                                      shape="circle"
                                       icon={<PencilLine />}
                                       onClick={() => handleEdit(agent)}
                                     />
@@ -1430,10 +1326,9 @@ export function SettingsPage({
                                     onConfirm={() => handleDelete(agent.id)}
                                   >
                                     <Tooltip content={t('settings.agents.deleteTooltip')}>
-                                      <Button 
+                                      <CompactButton 
                                         variant="text" 
-                                        shape="circle" 
-                                        size="small"
+                                        shape="circle"
                                         icon={<Trash2 />}
                                       />
                                     </Tooltip>
@@ -1457,7 +1352,15 @@ export function SettingsPage({
             遥测模块已整体删除，这一页不再有统计开关 —— 没有可关的东西，
             给一个灰着的开关反而是误导。
             放在最后：用户平时不会来，但报 issue 前会被指引到这里。 */}
-        {section === 'collab' && <CollaborationPanel />}
+        {section === 'collab' && <>
+          <section className="border-b border-[var(--tc-edge)] pb-4 mb-4">
+            <WechatBinding />
+          </section>
+          <RemoteAccessPanel sessionId={remoteChatSessionId} />
+          <SettingDisclosure className="clab-setting-surface" label="Agent 互联设置">
+            <div className="mt-3"><CollaborationPanel /></div>
+          </SettingDisclosure>
+        </>}
 
         {section === 'about' && <AboutPanel />}
           </div>
@@ -1576,7 +1479,7 @@ const LINK_OPEN_OPTIONS: Array<{
     value: 'in-app',
     labelKey: 'settings.linkOpen.inApp',
     hintKey: 'settings.linkOpen.inAppHint',
-    Icon: Layers,
+    Icon: AppWindow,
   },
 ];
 
@@ -2405,6 +2308,8 @@ function RemoteApprovalSection() {
   const [urlTail, setUrlTail] = useState<string | null>(null);
   const [editingUrl, setEditingUrl] = useState(false);
   const [externalBaseUrl, setExternalBaseUrl] = useState('');
+  const [workflowNotifications, setWorkflowNotifications] = useState(false);
+  const [workflowBaseUrl, setWorkflowBaseUrl] = useState('');
   const [enabled, setEnabled] = useState(false);
   const [approvalBase, setApprovalBase] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -2420,6 +2325,8 @@ function RemoteApprovalSection() {
         setHasUrl(d.hasUrl === true);
         setUrlTail(typeof d.urlTail === 'string' && d.urlTail ? d.urlTail : null);
         setExternalBaseUrl(d.externalBaseUrl ?? '');
+        setWorkflowNotifications(d.workflowNotifications === true);
+        setWorkflowBaseUrl(d.workflowBaseUrl ?? '');
         setEnabled(d.enabled === true);
         setApprovalBase(d.approvalBase ?? null);
       })
@@ -2439,6 +2346,8 @@ function RemoteApprovalSection() {
           // 留空 = 不改已保存的地址（改渠道/开关时不必重贴密钥 URL）
           ...(url.trim() ? { url: url.trim() } : {}),
           externalBaseUrl: externalBaseUrl.trim(),
+          workflowNotifications,
+          workflowBaseUrl: workflowBaseUrl.trim(),
           enabled: nextEnabled ?? enabled,
         }),
       });
@@ -2583,6 +2492,18 @@ function RemoteApprovalSection() {
         </p>
       </div>
 
+      <div className="mb-3 space-y-2">
+        <label className="flex items-center gap-2 text-body">
+          <input type="checkbox" checked={workflowNotifications}
+            onChange={event => setWorkflowNotifications(event.currentTarget.checked)} />
+          发送定时任务和项目任务进度更新
+        </label>
+        {workflowNotifications && <label className="block text-caption">
+          手机续聊站点地址
+          <input className="tc-input mt-1 block w-full px-3 py-2" value={workflowBaseUrl}
+            placeholder="https://clab.example.com" onChange={event => setWorkflowBaseUrl(event.currentTarget.value)} />
+        </label>}
+      </div>
       <div className="flex items-center gap-2">
         <Button
           variant="outline"
@@ -2592,6 +2513,10 @@ function RemoteApprovalSection() {
           data-remote-toggle
         >
           {enabled ? t('settings.remote.disable') : t('settings.remote.enable')}
+        </Button>
+        <Button variant="outline" className="tc-btn-secondary" disabled={saving}
+          onClick={() => void save().then(ok => { if (ok) MessagePlugin.success('通知设置已保存'); })}>
+          保存通知设置
         </Button>
         <Button variant="outline" className="tc-btn-secondary" onClick={test} disabled={testing} data-remote-test>
           {t('settings.remote.test')}

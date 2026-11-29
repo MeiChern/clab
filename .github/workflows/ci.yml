@@ -62,3 +62,6 @@ jobs:
 
       - name: 模型目录与 Agent 定义一致性
         run: npm run verify:model-catalog
+
+      - name: Codex 运行组件与状态回归
+        run: npm run verify:a157-codex-sdk

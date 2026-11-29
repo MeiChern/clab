@@ -1,55 +1,28 @@
-/**
- * 单聊过程流（2026-11-22 改版）——以用户提供的 HTML 参考页（单聊过程流 · 电脑版）
- * 为唯一蓝本整体重做。旧 AgentTrace v2 方案同日封存：本组件不借鉴其结构、
- * 类名与交互，全部类名走 `pf-*` 新命名空间。
- *
- * ## 参考页的架构（一轮 = 一条流）
- *
- *   处理中 / 已处理 X 秒          ← 整轮唯一时钟
- *   ▓▓▓▓░░░░░░  阶段条 + 图例    ← 按耗时比例分段；图例独立可折叠（用户拍板）
- *   ● 正在执行 xxx · 3.2s        ← 唯一状态胶囊（aria-live；实时秒 = startedAt→now）
- *   改了 1 个文件 · 成功 · 重试 1 次 │ N 步 │ 执行中 ⌄   ← 摘要线（步骤折叠开关）
- *   ┊ 深度思考 / 执行 / 旁白      ← 步骤流，中途旁白在流内，不拆段
- *   答案正文（流式）              ← 答案在流末尾，不折进摘要线
- *
- * ## 与参考页的刻意差异（真实数据 vs 演示数据）
- *
- *   · 参考页的事件是逐条带时间的模拟流；真实块只有 startedAt/endedAt，
- *     「上一步/下一步/回放滑杆/倍速」是演示器机制，不搬。
- *   · 答案用 AnswerMarkdown 渲染（真实回复是 markdown，参考页是纯文本）。
- *   · 桌面右侧过程面板 / 移动端吸顶条 / 底部悬浮胶囊是参考页的投影层，
- *     本期先落主流程，投影层待主流程定版后另起一批。
- *   · 「结果未回传」的诚实口径保留（A125/A206 的产品要求，参考页未覆盖）。
- *
- * ## 数据层（不是旧 UI 方案的一部分，继续沿用）
- *
- * 完成判定 src/trace/fold.ts（真实结束事件 > 后续事件兜底 > 未回传）；
- * 阶段分组 shared/trace.ts groupPhases（分类/合并/fix 归属）；
- * 摘要与重试口径 summarizeTrace。
- */
-
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Brain, FileText, Search, Globe, Pencil, FilePlus, FlaskConical, Terminal, Bot, Plug, ShieldAlert, MessageSquare, type LucideIcon } from 'lucide-react';
-import { mergeAdjacentDuplicateTextBlocks, type Block } from '../../shared/blocks';
+/** 会话内的过程摘要、可展开的实际步骤和答案正文。 */
+import { useEffect, useId, useMemo, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
+import { mergeAdjacentDuplicateTextBlocks, type Block, type TextBlock } from '../../shared/blocks';
 import {
   baseName,
   buildDiffHunks,
   formatHandledDurationText,
   formatStepDuration,
-  groupPhases,
   summarizeTrace,
+  EDIT_TOOL_NAMES,
+  WRITE_TOOL_NAMES,
   type DiffHunk,
-  type FlowPhase,
   type TraceDiff,
   type TraceItem,
 } from '../../shared/trace';
-import { buildTraceRows, isNarration, stepRows } from '../trace/rows';
+import { buildTraceRows, commandPreview, isNarration, stepRows, type TraceRow } from '../trace/rows';
+import type { StepCompletion } from '../trace/fold';
+import { describeToolStep } from '../trace/stepSummary';
 import { useTranslation, type MessageKey } from '../i18n';
-import { AnswerMarkdown } from './AnswerMarkdown';
+import { AnswerMarkdown, TraceMarkdown } from './AnswerMarkdown';
 import '../trace/processFlow.css';
 import { flowIcon, isWaitingTool } from '../trace/icons';
 
-/** 轨迹动词（shared/trace 的中文常量产出）→ i18n 键。胶囊里「已读取」特判为进行态「读取」。 */
+/** 轨迹动词（shared/trace 的中文常量产出）→ i18n 键。 */
 const VERB_KEY: Record<string, MessageKey> = {
   '写入': 'chat.trace.verb.write',
   '编辑': 'chat.trace.verb.edit',
@@ -66,19 +39,7 @@ const VERB_KEY: Record<string, MessageKey> = {
 };
 
 const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set(['bash', 'shell', 'execute']);
-const EDIT_TOOL_NAMES: ReadonlySet<string> = new Set(['edit', 'editfile', 'multiedit', 'str_replace_editor']);
-const WRITE_TOOL_NAMES: ReadonlySet<string> = new Set(['write', 'writefile', 'create_file']);
 
-/** 阶段图例（含「失败」色标）。独立成行、可折叠——2026-11-21 用户拍板，随改版沿用。 */
-const PHASE_LEGEND_ORDER: ReadonlyArray<{ kind: string; key: MessageKey }> = [
-  { kind: 'understand', key: 'chat.trace.phase.understand' },
-  { kind: 'change', key: 'chat.trace.phase.change' },
-  { kind: 'verify', key: 'chat.trace.phase.verify' },
-  { kind: 'failed', key: 'chat.trace.failed' },
-  { kind: 'fix', key: 'chat.trace.phase.fix' },
-];
-
-const LEGEND_PREF_KEY = 'clab.trace.phaseLegend';
 /** 详情/思考正文的展示上限（真实输出远长于演示页，不设上限会把流撑爆） */
 const DETAIL_LINE_LIMIT = 160;
 const THINK_NOTE_LIMIT = 2000;
@@ -87,10 +48,15 @@ const THINK_NOTE_LIMIT = 2000;
 function targetOf(item: { path?: string; toolName: string; block?: { input?: Record<string, unknown> }; target: string }): string {
   if (item.path) return baseName(item.path);
   const input = item.block?.input;
+  if (SHELL_TOOL_NAMES.has(item.toolName)) {
+    const description = typeof input?.description === 'string' ? input.description.trim() : '';
+    if (description) return description.split(/\r?\n/, 1)[0];
+    if (typeof input?.command === 'string' && input.command.trim()) return commandPreview(input.command);
+  }
   if (input) {
-    for (const k of ['command', 'query', 'url', 'pattern', 'skill']) {
+    for (const k of ['query', 'url', 'pattern', 'skill']) {
       const v = input[k];
-      if (typeof v === 'string' && v.trim()) return v.trim().split('\n')[0].slice(0, 80);
+      if (typeof v === 'string' && v.trim()) return v.trim().split(/\r?\n/, 1)[0];
     }
   }
   return item.target || '';
@@ -144,12 +110,41 @@ export interface ProcessFlowProps {
   /** AnswerMarkdown 的透传参数（与旧答案区同一渲染器，真实回复是 markdown） */
   cwd?: string;
   at?: string;
+  sessionId?: string | null;
+  messageId?: string;
 }
 
 type RowState = 'running' | 'done' | 'error' | 'interrupted' | 'wait';
 
-export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at }: ProcessFlowProps) {
+type TimelineEntry = { kind: 'text'; id: string; text: string; answer?: boolean } | {
+  kind: 'activity'; id: string; items: (TraceItem & { completion?: StepCompletion })[];
+  summary: ReturnType<typeof summarizeTrace>;
+};
+
+function timelineOf(rows: readonly TraceRow[]): TimelineEntry[] {
+  const timeline: TimelineEntry[] = [];
+  let items: TraceItem[] = [];
+  const flush = () => {
+    if (items.length) timeline.push({ kind: 'activity', id: items[0].id, items, summary: summarizeTrace(items) });
+    items = [];
+  };
+  for (const row of rows) {
+    if (!isNarration(row)) {
+      items.push(row, ...row.nested);
+      continue;
+    }
+    flush();
+    const previous = timeline[timeline.length - 1];
+    if (previous?.kind === 'text') previous.text += `\n\n${row.text}`;
+    else timeline.push({ ...row });
+  }
+  flush();
+  return timeline;
+}
+
+export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at, sessionId, messageId }: ProcessFlowProps) {
   const { t, locale } = useTranslation();
+  const timelineId = useId();
 
   // 后端去重漏网的老数据 / 跨形状重复仍可能在库里留下两份相邻正文；
   // 渲染前合掉，界面只展示一份。落库数据不动，历史可追溯。
@@ -160,42 +155,23 @@ export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at }
   visibleBlocks.forEach((b, i) => {
     if (b.type === 'tool' || b.type === 'thinking') lastProcIdx = i;
   });
-  const answerText = visibleBlocks
-    .filter((b, i) => b.type === 'text' && i > lastProcIdx)
-    .map(b => (b.type === 'text' ? b.text : ''))
-    .join('');
-  const hasAnswer = answerText.trim().length > 0;
+  const answerBlocks = visibleBlocks.slice(lastProcIdx + 1).filter((b): b is TextBlock => b.type === 'text');
+  const answerText = answerBlocks.map(b => b.text).join('');
+  const answerId = answerBlocks.find(b => b.text.trim())?.id;
+  const hasAnswer = answerId !== undefined;
 
   const flowBlocks = useMemo(
     () => visibleBlocks.slice(0, lastProcIdx + 1),
     [visibleBlocks, lastProcIdx]
   );
   const rows = useMemo(
-    () => buildTraceRows(flowBlocks, { streaming: !!isStreaming, contentStarted: true }),
-    [flowBlocks, isStreaming]
+    () => buildTraceRows(flowBlocks, { streaming: isStreaming, contentStarted: hasAnswer }),
+    [flowBlocks, isStreaming, hasAnswer]
   );
-  /**
-   * 参考页形态：思考是步骤流里的**兄弟行**（紧跟它的工具行之后），不缩进、
-   * 不隐藏。buildTrace 会把工具后的思考挂进 item.nested（数据层语义），
-   * 渲染前在这里拉平——渲染顺序 = 工具行 → 它的思考行。
-   * 嵌套思考在 fold.ts 里已完成状态判定（runtime 对象带 completion），
-   * 声明类型是 TraceItem，FlowRow 也只消费 TraceItem 上的字段。
-   */
-  const flatRows = useMemo(() => {
-    const out: Array<{ kind: 'narration'; id: string; text: string } | { kind: 'row'; item: TraceItem }> = [];
-    for (const row of rows) {
-      if (isNarration(row)) {
-        out.push({ kind: 'narration', id: row.id, text: row.text });
-        continue;
-      }
-      out.push({ kind: 'row', item: row });
-      for (const n of row.nested) out.push({ kind: 'row', item: n });
-    }
-    return out;
-  }, [rows]);
+  const progress = useMemo(() => timelineOf(rows), [rows]);
   const steps = useMemo(() => stepRows(rows), [rows]);
 
-  /** 每秒一跳：时钟与胶囊的实时秒现算（Date.now() 现取，不累计漂移） */
+  /** 每秒刷新一次墙钟。 */
   const [, setTick] = useState(0);
   useEffect(() => {
     if (!isStreaming) return;
@@ -226,57 +202,7 @@ export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at }
       })
     : null;
 
-  // ── 阶段条（几何与旧纯函数同源；老数据无时间戳 → 等宽兜底） ─────────
-  const phases: FlowPhase[] = useMemo(() => groupPhases(steps), [steps]);
-  const phaseSegments = (() => {
-    const timed = phases.some(p => (p.startMs ?? 0) > 0);
-    if (!timed) {
-      const totalSteps = phases.reduce((s, p) => s + p.steps, 0) || 1;
-      let acc = 0;
-      return phases.map(p => {
-        const width = (p.steps / totalSteps) * 100;
-        const seg = { ...p, left: acc, width, live: false };
-        acc += width;
-        return seg;
-      });
-    }
-    const starts = phases.filter(p => (p.startMs ?? 0) > 0).map(p => p.startMs!) as number[];
-    const winStart = Math.min(...starts);
-    const maxEnd = Math.max(...phases.map(p => p.endMs ?? 0), winStart);
-    const hasOpen = phases.some(p => p.endMs === undefined);
-    const winEnd = hasOpen && isStreaming ? Date.now() : Math.max(maxEnd, winStart);
-    const span = Math.max(winEnd - winStart, 1);
-    return phases.map(p => {
-      const s = p.startMs ?? winStart;
-      const e = p.endMs ?? winEnd;
-      const left = Math.min(((s - winStart) / span) * 100, 98.5);
-      const width = Math.min(Math.max(((e - s) / span) * 100, 1.5), 100 - left);
-      return { ...p, left, width, live: isStreaming && p.endMs === undefined };
-    });
-  })();
-
-  /** 图例开合：本地偏好（默认展开 = 参考页形态），跨消息共享 */
-  const [legendOpen, setLegendOpen] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(LEGEND_PREF_KEY) !== '0';
-    } catch {
-      return true;
-    }
-  });
-  const toggleLegend = () => {
-    setLegendOpen(prev => {
-      const next = !prev;
-      try {
-        localStorage.setItem(LEGEND_PREF_KEY, next ? '1' : '0');
-      } catch {
-        /* 存不下就算了：本次会话内仍然生效 */
-      }
-      return next;
-    });
-  };
-
-  // ── 状态胶囊（参考页 pill：任何时刻只有一个） ─────────────────────
-  const runningTool = [...steps].reverse().find(i => i.kind === 'tool' && i.status === 'running');
+  const runningTool = isStreaming ? [...steps].reverse().find(i => i.kind === 'tool' && i.status === 'running') : undefined;
   const runningThink = steps.some(i => i.kind === 'thinking' && i.status === 'running');
   const summary = useMemo(() => summarizeTrace(steps), [steps]);
   const unreturned = steps.length > 0 && (() => {
@@ -288,90 +214,27 @@ export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at }
     return false;
   })();
 
-  const pill = (() => {
-    if (isStreaming && runningTool) {
-      const verbRaw = runningTool.verb;
-      const verbKey = verbRaw === '已读取' ? 'chat.trace.verb.read' : VERB_KEY[verbRaw];
-      const verb = verbKey ? t(verbKey) : verbRaw;
-      const target = targetOf(runningTool);
-      const startedAt = runningTool.block?.startedAt ?? 0;
-      const liveMs = startedAt > 0 ? Date.now() - startedAt : 0;
-      const secs = formatStepDuration(liveMs);
-      const prefix = t('chat.trace.pill.doingPrefix');
-      return {
-        state: 'tool' as const,
-        tone: 'running' as const,
-        text: `${prefix}${verb}${target ? ` ${target}` : ''}${secs ? ` · ${secs}` : ''}`,
-      };
+  const state = isStreaming
+    ? runningTool ? 'tool' : hasAnswer ? 'answering' : runningThink ? 'thinking' : 'waiting'
+    : unreturned ? 'unreturned' : summary.outcome === 'error' ? 'failed' : summary.retries ? 'retried' : 'done';
+  const liveAction = (() => {
+    if (runningTool?.block) {
+      if (isWaitingTool('tool', runningTool.toolName)) return t('chat.trace.awaiting');
+      const command = runningTool.block.input?.command;
+      const step = describeToolStep(runningTool.block, typeof command === 'string' ? command : '', t);
+      return t('chat.flow.runningStep', { step });
     }
-    if (isStreaming && hasAnswer) {
-      return { state: 'answering' as const, tone: 'running' as const, text: t('chat.trace.pill.answering') };
-    }
-    if (isStreaming && runningThink) {
-      return { state: 'thinking' as const, tone: 'running' as const, text: t('chat.trace.thinkingLive') };
-    }
-    if (isStreaming) {
-      return { state: 'waiting' as const, tone: 'running' as const, text: t('chat.flow.waitingNext') };
-    }
-    // 回合结束：如实给结论
-    if (unreturned) {
-      return { state: 'unreturned' as const, tone: 'interrupted' as const, text: t('chat.trace.noResult') };
-    }
-    if (summary.outcome === 'error') {
-      return {
-        state: 'failed' as const,
-        tone: 'error' as const,
-        text: clockText
-          ? `${t('chat.trace.outcome.error')} · ${t('chat.trace.pill.elapsed', { n: formatHandledDurationText(clockMs ?? 0, locale ?? 'zh') ?? '' })}`
-          : t('chat.trace.outcome.error'),
-      };
-    }
-    const retried = summary.retries > 0;
-    const doneWord = retried
-      ? t('chat.trace.outcome.okRetried', { n: summary.retries })
-      : t('chat.trace.pill.done');
-    return {
-      state: retried ? ('retried' as const) : ('done' as const),
-      tone: 'ok' as const,
-      text: clockText
-        ? `${doneWord} · ${t('chat.trace.pill.elapsed', { n: formatHandledDurationText(clockMs ?? 0, locale ?? 'zh') ?? '' })}`
-        : doneWord,
-    };
+    if (state === 'answering') return t('chat.trace.pill.answering');
+    if (state === 'thinking') return t('chat.trace.thinkingLive');
+    return t('chat.flow.waitingNext');
   })();
 
-  // ── 摘要线（参考页 tc-steps-bar：结果语义 + 步数 + 折叠开关 + 总 diff） ──
-  const toolCount = steps.filter(i => i.kind === 'tool').length;
-  const hasThinking = steps.some(i => i.kind === 'thinking');
-  const verbsText =
-    summary.verbs.slice(0, 3).join(t('chat.trace.listSeparator')) +
-    (summary.verbs.length > 3 ? t('chat.trace.more') : '');
-  const head = summary.editedFiles.length
-    ? t('chat.trace.summary.edited', { n: summary.editedFiles.length })
-    : summary.files.length
-      ? t('chat.trace.summary.read', { n: summary.files.length })
-      : summary.verbs.length
-        ? t('chat.trace.summary.verbs', { verbs: verbsText })
-        : t('chat.trace.thinking');
-  const outcomeWord =
-    summary.outcome === 'running'
-      ? t('chat.trace.outcome.running')
-      : summary.outcome === 'error'
-        ? t('chat.trace.outcome.error')
-        : summary.outcome === 'interrupted'
-          ? t('chat.trace.outcome.interrupted')
-          : summary.retries > 0
-            ? t('chat.trace.outcome.okRetried', { n: summary.retries })
-            : t('chat.trace.outcome.ok');
-  const summaryText = head ? `${head} · ${outcomeWord}` : outcomeWord;
+  const [manualFold, setManualFold] = useState<Record<string, boolean>>({});
 
-  /** 折叠：答案出现即自动收（参考页 folded = !!ans），手动点摘要线可覆盖 */
-  const [manualFold, setManualFold] = useState<boolean | null>(null);
-  const folded = manualFold !== null ? manualFold : hasAnswer;
-  const toggleFold = () => setManualFold(!folded);
-
-  /** 行明细开合（参考页 opened[]；运行中的工具只要有输出就自动露尾） */
+  /** 每一步的明细独立展开。 */
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(new Set());
-  const toggleRow = (id: string) => {
+  const toggleRow = (activityId: string, id: string) => {
+    if (!openIds.has(id)) setManualFold(previous => ({ ...previous, [activityId]: false }));
     setOpenIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -382,125 +245,75 @@ export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at }
 
   if (steps.length === 0 && !hasAnswer) return null;
 
-  const showTotalDiff = summary.diff.added > 0 || summary.diff.removed > 0;
-  const stepCount = toolCount + (hasThinking ? 1 : 0);
+  const lastActivity = progress.reduce<string | undefined>((last, item) => item.kind === 'activity' ? item.id : last, undefined);
+  const timeline: TimelineEntry[] = answerId !== undefined
+    ? [...progress, { kind: 'text', id: answerId, text: answerText, answer: true }]
+    : progress;
 
   return (
     <div
       className="pf"
       data-flow
       data-flow-state={isStreaming ? 'running' : 'done'}
-      data-flow-pill={pill.state}
+      data-flow-pill={state}
     >
-      {/* 整轮时钟：唯一的计时口径（旧「已工作」收纳线随 v2 封存） */}
-      {clockText && (
-        <div className="pf-hdr" data-flow-clock={clockMs ?? undefined}>
-          {clockText}
-        </div>
-      )}
-
-      {/* 阶段条 + 可折叠图例 */}
-      {phases.length > 0 && (
-        <>
-          <div className="pf-bar-row">
-            <div className="pf-bar" aria-hidden="true">
-              {phaseSegments.map((p, i) => (
-                <i
-                  key={`${p.kind}:${i}`}
-                  className={`is-${p.kind}${p.failed ? ' is-failed' : ''}${p.live ? ' is-live' : ''}`}
-                  data-phase-segment={p.kind}
-                  data-phase-failed={p.failed ? '1' : undefined}
-                  style={{ left: `${p.left}%`, width: `${p.width}%` }}
-                />
-              ))}
-            </div>
-            <button
-              type="button"
-              className="pf-toggle"
-              data-phase-toggle
-              aria-expanded={legendOpen}
-              aria-label={t('chat.trace.phase.legend')}
-              title={t('chat.trace.phase.legend')}
-              onClick={toggleLegend}
-            >
-              <ChevronRight size={13} className={`pf-chev${legendOpen ? ' open' : ''}`} aria-hidden="true" />
-            </button>
+      {timeline.map(entry => {
+        if (entry.kind === 'text') return (
+          <div className="pf-prose tc-answer min-w-0 max-w-full break-words" key={entry.id}
+            data-flow-answer={entry.answer || undefined} data-flow-narration={!entry.answer || undefined}>
+            <AnswerMarkdown text={entry.text} streaming={isStreaming && !!entry.answer} cwd={cwd} at={at} sessionId={sessionId}
+              messageId={isStreaming ? undefined : messageId} />
+            {isStreaming && entry.answer && <span className="pf-caret" aria-hidden="true" />}
           </div>
-          {legendOpen && (
-            <div className="pf-legend" data-phase-legend>
-              {PHASE_LEGEND_ORDER.map(it => (
-                <span key={it.kind} className="pf-legend-item">
-                  <i className={`is-${it.kind}`} aria-hidden="true" />
-                  {t(it.key)}
+        );
+        const isLast = entry.id === lastActivity;
+        const active = isStreaming && isLast && !hasAnswer;
+        const folded = manualFold[entry.id] ?? !active;
+        const clockIsTitle = active && !folded && !!clockText;
+        const stepsId = `${timelineId}-${entry.id}`;
+        const activity = entry.summary;
+        const count = entry.items.filter(item => item.kind === 'tool').length;
+        const commands = entry.items.filter(item => item.kind === 'tool' && SHELL_TOOL_NAMES.has(item.toolName)).length;
+        const stepCount = count + Number(entry.items.some(item => item.kind === 'thinking'));
+        const title = [
+          activity.editedFiles.length ? t('chat.trace.summary.edited', { n: activity.editedFiles.length }) : '',
+          commands ? t('chat.flow.commandsRan', { n: commands }) : '',
+          !activity.editedFiles.length && !commands && activity.files.length
+            ? t('chat.trace.summary.read', { n: activity.files.length }) : '',
+        ].filter(Boolean).join(' · ') || (count ? t('chat.flow.activity') : t('chat.trace.thinking'));
+        const missing = activity.outcome === 'interrupted' || entry.items.some(item => item.completion === 'missing');
+        const outcome = missing ? t('chat.trace.noResult') : activity.outcome === 'error'
+          ? t('chat.trace.outcome.error') : activity.retries > 0 ? t('chat.trace.outcome.okRetried', { n: activity.retries }) : '';
+        const diff = activity.diff;
+
+        return (
+          <div className="pf-activity" key={entry.id}>
+            <button type="button" className="pf-steps-bar" data-flow-summary aria-expanded={!folded}
+              aria-controls={folded ? undefined : stepsId}
+              onClick={() => setManualFold(previous => ({ ...previous, [entry.id]: !folded }))}>
+              <ChevronRight size={13} className={`pf-chev${!folded ? ' open' : ''}`} aria-hidden="true" />
+              <span className="pf-trace-summary" aria-live={active && folded ? 'polite' : undefined}
+                data-flow-clock={clockIsTitle ? clockMs ?? undefined : undefined}>
+                {active ? (folded ? liveAction : clockText ?? t('chat.trace.executing')) : title}
+              </span>
+              {!active && outcome && <span className="pf-trace-summary">{outcome}</span>}
+              {isLast && clockText && !clockIsTitle && <span className="pf-time" data-flow-clock={clockMs ?? undefined}>{clockText}</span>}
+              {folded && stepCount > 0 && stepCount !== commands && <span className="pf-count">{t('chat.trace.stepsCount', { n: stepCount })}</span>}
+              {(diff.added > 0 || diff.removed > 0) && (
+                <span className="pf-diff" data-flow-diff-total={`+${diff.added} -${diff.removed}`}>
+                  <span className="pf-diff-add">+{diff.added}</span>
+                  <span className="pf-diff-del">-{diff.removed}</span>
                 </span>
+              )}
+            </button>
+            {!folded && <div className="pf-steps" id={stepsId} data-flow-steps>
+              {entry.items.map(item => (
+                <FlowRow key={item.id} item={item} open={openIds.has(item.id)} onToggle={() => toggleRow(entry.id, item.id)} />
               ))}
-            </div>
-          )}
-        </>
-      )}
-
-      {/* 摘要线 = 步骤区的折叠开关（参考页形态） */}
-      <div
-        className="pf-steps-bar"
-        data-flow-summary
-        role="button"
-        tabIndex={0}
-        aria-expanded={!folded}
-        onClick={toggleFold}
-        onKeyDown={e => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            toggleFold();
-          }
-        }}
-      >
-        <ChevronRight size={13} className={`pf-chev${!folded ? ' open' : ''}`} aria-hidden="true" />
-        <span className="pf-trace-summary">{summaryText}</span>
-        {folded && (
-          <span className="pf-foldtag" data-flow-foldtag>
-            {isStreaming ? t('chat.trace.running') : manualFold === null ? t('chat.trace.folded') : ''}
-          </span>
-        )}
-        {stepCount > 0 && <span className="pf-count">{t('chat.trace.stepsCount', { n: stepCount })}</span>}
-        {showTotalDiff && (
-          <span className="pf-diff" data-flow-diff-total={`+${summary.diff.added} -${summary.diff.removed}`}>
-            <span className="pf-diff-add">+{summary.diff.added}</span>
-            <span className="pf-diff-del">-{summary.diff.removed}</span>
-          </span>
-        )}
-      </div>
-
-      {/* 步骤流：思考 / 工具 / 旁白同一平面（折叠时隐藏，答案永远可见） */}
-      {!folded && (
-        <div className="pf-steps" data-flow-steps>
-          {flatRows.map(fr =>
-            fr.kind === 'narration' ? (
-              <p key={fr.id} className="pf-narration" data-flow-narration>
-                {fr.text}
-              </p>
-            ) : (
-              <FlowRow
-                key={fr.item.id}
-                item={fr.item}
-                open={openIds.has(fr.item.id)}
-                onToggle={() => toggleRow(fr.item.id)}
-              />
-            )
-          )}
-        </div>
-      )}
-
-      {/* 答案在流内（参考页 .ans），不折进摘要线。
-          排版沿用全站答案类（.tc-answer）：markdown 的字号/行高/断行规则
-          与纯文本回答同一套——答案排版不属于被推翻的流程方案。 */}
-      <div className="pf-ans" data-flow-answer>
-        {answerText ? (
-          <div className="tc-answer min-w-0 max-w-full break-words">
-            <AnswerMarkdown text={answerText} streaming={!!isStreaming} cwd={cwd} at={at} />
-            {isStreaming && <span className="pf-caret" aria-hidden="true" />}
+            </div>}
           </div>
-        ) : null}
-      </div>
+        );
+      })}
     </div>
   );
 }
@@ -512,7 +325,7 @@ function FlowRow({
   open,
   onToggle,
 }: {
-  item: TraceItem;
+  item: TraceItem & { completion?: StepCompletion };
   open: boolean;
   onToggle: () => void;
 }) {
@@ -527,7 +340,7 @@ function FlowRow({
       ? 'running'
       : item.status === 'error'
         ? 'error'
-        : item.status === 'interrupted'
+      : item.status === 'interrupted' || item.completion === 'missing'
           ? 'interrupted'
           : 'done';
   const running = state === 'running';
@@ -541,7 +354,6 @@ function FlowRow({
       ? t(VERB_KEY[item.verb])
       : item.verb;
 
-  const mono = !isThink && SHELL_TOOL_NAMES.has(item.toolName);
   const target = isThink ? '' : targetOf(item);
   const hunks =
     !isThink && (EDIT_TOOL_NAMES.has(item.toolName) || WRITE_TOOL_NAMES.has(item.toolName))
@@ -554,18 +366,12 @@ function FlowRow({
         : ''
       : '';
   const output = !isThink ? item.block?.output ?? '' : '';
-  const otherInput =
-    !isThink && hunks == null && !cmd
-      ? targetOf(item)
-      : '';
+  const path = !isThink ? item.path : undefined;
 
-  const hasDetail = isThink
-    ? !!(item.thinking?.text && !item.thinking.redacted)
-    : hunks != null || !!cmd || !!output;
-  // 可点击 = 有明细；思考行只要有正文就可点开（已隐去的没有正文，点了也没反应 → 不可点）
-  const clickable = hasDetail || (isThink && !redacted && !!item.thinking?.text);
-  // 参考页口径：展开看明细；运行中的工具只要有输出就自动露尾
-  const detailVisible = hasDetail && (open || (running && !!output));
+  const clickable = isThink ? !!(item.thinking?.text && !redacted) : !!item.block;
+  const detailVisible = clickable && open;
+  const detailId = useId();
+  const StepHead = clickable ? 'button' : 'div';
 
   let meta = '';
   if (redacted) {
@@ -581,19 +387,19 @@ function FlowRow({
     } else {
       meta = formatStepDuration(item.durationMs) ?? '';
     }
-  } else if (running) {
-    meta = t('chat.trace.running');
+  } else if (waiting) {
+    meta = t('chat.trace.awaiting');
   } else if (state === 'error') {
     const dur = formatStepDuration(item.durationMs);
     meta = dur ? `${t('chat.trace.failed')} · ${dur}` : t('chat.trace.failed');
   } else if (state === 'interrupted') {
     meta = t('chat.trace.noResult');
   } else {
-    meta = formatStepDuration(item.durationMs) ?? '';
+    meta = running ? t('chat.trace.running') : formatStepDuration(item.durationMs) ?? '';
   }
 
   const thinkText = isThink ? item.thinking?.text ?? '' : '';
-  const thinkNoteVisible = isThink && (running || open) && !!thinkText && !redacted;
+  const thinkNoteVisible = isThink && open && !!thinkText && !redacted;
   // A126：summary = 厂商只给了摘要，必须标注——否则用户以为看到了完整思维链
   const isSummary = isThink && item.thinking?.format === 'summary';
 
@@ -606,23 +412,13 @@ function FlowRow({
       data-flow-verb={isThink ? undefined : item.verb}
     >
       <Icon className="pf-ico" size={14} strokeWidth={1.75} aria-hidden="true" />
-      <div
+      <StepHead
+        type={clickable ? 'button' : undefined}
         className="pf-step-head"
         data-clickable={clickable ? '1' : undefined}
-        role={clickable ? 'button' : undefined}
-        tabIndex={clickable ? 0 : undefined}
         aria-expanded={clickable ? open : undefined}
+        aria-controls={detailVisible ? detailId : undefined}
         onClick={clickable ? onToggle : undefined}
-        onKeyDown={
-          clickable
-            ? e => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  onToggle();
-                }
-              }
-            : undefined
-        }
       >
         <span className="pf-verb">{redacted ? t('chat.trace.redacted') : verb}</span>
         {isSummary && (
@@ -630,27 +426,31 @@ function FlowRow({
             {t('chat.trace.summaryBadge')}
           </span>
         )}
-        {target && <span className={`pf-target${mono ? ' mono' : ''}`}>{target}</span>}
+        {target && <span className="pf-target" title={target}>{target}</span>}
         {item.diff && <DiffTag diff={item.diff} />}
         {meta && <span className="pf-meta">{meta}</span>}
-      </div>
+        {clickable && <ChevronRight size={13} className="pf-disclosure" aria-hidden="true" />}
+      </StepHead>
       {detailVisible && !isThink && (
-        <div className="pf-detail" data-flow-detail>
-          {hunks
-            ? renderDetailLines(detailOfEdit(hunks))
-            : (
-              <>
-                {cmd && <div className="pf-detail-cmd">$ {cmd.slice(0, 500)}</div>}
-                {renderOutputLines(output)}
-              </>
-            )}
+        <div id={detailId} className="pf-detail" data-flow-detail>
+          {(cmd || path) && (
+            <section className="pf-tool-part">
+              <h4>{t('chat.trace.input')}</h4>
+              <pre data-flow-command={cmd ? '' : undefined} tabIndex={0}>{cmd || path}</pre>
+            </section>
+          )}
+          {hunks && <div className="pf-tool-part">{renderDetailLines(detailOfEdit(hunks))}</div>}
+          <section className="pf-tool-part">
+            <h4>{t('chat.trace.output')}</h4>
+            {output ? <pre data-flow-output tabIndex={0}>{output}</pre>
+              : <p>{t(running ? 'chat.trace.outputting' : 'chat.flow.step.noOutput')}</p>}
+            {item.block?.outputTruncated && <p>{t('chat.flow.outputTruncated')}</p>}
+          </section>
         </div>
       )}
       {thinkNoteVisible && (
-        <div className="pf-think-note" data-flow-think-note>
-          {thinkText.length > THINK_NOTE_LIMIT
-            ? `${thinkText.slice(0, THINK_NOTE_LIMIT)}…`
-            : thinkText}
+        <div id={detailId} className="pf-think-note" data-flow-think-note>
+          <TraceMarkdown text={thinkText.length > THINK_NOTE_LIMIT ? `${thinkText.slice(0, THINK_NOTE_LIMIT)}…` : thinkText} />
         </div>
       )}
     </div>
@@ -669,23 +469,6 @@ function renderDetailLines(lines: { kind: 'add' | 'del' | 'ctx'; text: string }[
         </span>
       ))}
       {hidden > 0 && <span className="pf-line-more">…其余 {hidden} 行未显示</span>}
-    </>
-  );
-}
-
-function renderOutputLines(output: string) {
-  if (!output) return null;
-  const lines = output.replace(/\s+$/, '').split('\n');
-  const tail = lines.slice(-40);
-  return (
-    <>
-      {lines.length > 40 && <span className="pf-line-more">…（仅显示最后 40 行）</span>}
-      {tail.map((l, i) => (
-        <span key={i} className={`pf-line${/^(✗|error|Error|ERROR|失败)/.test(l.trim()) ? ' is-del' : ''}`}>
-          {l}
-          {'\n'}
-        </span>
-      ))}
     </>
   );
 }

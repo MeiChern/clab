@@ -76,7 +76,8 @@ const isHttpUrl = (v: unknown): v is string =>
 export function useAgentLogin(
   agentId: string | undefined,
   fallbackUrl: string | undefined,
-  onSettled?: (ok: boolean) => void
+  onSettled?: (ok: boolean) => void,
+  canStartWithoutUrl = false,
 ): AgentLoginController {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<LoginPhase>('idle');
@@ -213,7 +214,8 @@ export function useAgentLogin(
     []
   );
 
-  const canOpen = Boolean(liveUrl) || (phase === 'idle' && Boolean(fallbackUrl));
+  const canOpen = Boolean(liveUrl) || (phase === 'idle' && Boolean(fallbackUrl)) ||
+    (canStartWithoutUrl && (phase === 'idle' || phase === 'failed' || phase === 'timed-out'));
 
   const openLogin = useCallback(() => {
     // 有活链接直接开（点击手势内，同步一次）。
@@ -232,8 +234,9 @@ export function useAgentLogin(
       pendingOpenRef.current = false;
       const fallback = phaseRef.current === 'idle' ? fallbackUrl : undefined;
       if (fallback) openLive(fallback);
+      else if (canStartWithoutUrl) apply({ state: 'failed' });
     });
-  }, [ensurePolling, fallbackUrl, openLive, start]);
+  }, [apply, canStartWithoutUrl, ensurePolling, fallbackUrl, openLive, start]);
 
   const key = LABEL_KEY[phase];
   return {

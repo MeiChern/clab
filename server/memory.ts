@@ -258,7 +258,7 @@ export interface MemoryHit {
  * 这个默认值是刻意的：设置页的检索框没有「当前项目」的概念，
  * 让它把别人的项目记忆也搜出来会让人以为记忆串了。
  */
-export function searchMemory(query: string, limit = 10, cwd?: string | null): MemoryHit[] {
+export function searchMemory(query: string, limit = 10, cwd?: string | null, includeSkills = true): MemoryHit[] {
   ensureSchema();
   const terms = String(query)
     .split(/\s+/)
@@ -281,11 +281,12 @@ export function searchMemory(query: string, limit = 10, cwd?: string | null): Me
   const where = scope
     ? `${FTS_TABLE} MATCH ? AND (scope = '' OR scope = ?)`
     : `${FTS_TABLE} MATCH ? AND scope = ''`;
+  const kindFilter = includeSkills ? '' : " AND kind <> 'skill'";
   const params: Array<string | number> = scope ? [match, scope.key, limit] : [match, limit];
   const rows = db
     .prepare(
       `SELECT key, kind, title, scope, snippet(${FTS_TABLE}, 5, '…', '…', '…', 14) AS snippet
-       FROM ${FTS_TABLE} WHERE ${where} ORDER BY rank LIMIT ?`
+       FROM ${FTS_TABLE} WHERE ${where}${kindFilter} ORDER BY rank LIMIT ?`
     )
     .all(...params) as unknown as MemoryHit[];
   return rows;

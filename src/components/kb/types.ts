@@ -2,6 +2,34 @@
 
 export type KbScope = 'session' | 'workspace' | 'project' | 'all';
 
+export type NativeKbSource = 'materials' | 'papers';
+export interface KnowledgeBinding {
+  id: string;
+  kind: string;
+  label: string;
+  path: string;
+  documents: number;
+  indexedAt: string | null;
+  indexing?: boolean;
+  warningCount?: number;
+  warnings?: string[];
+  group: NativeKbSource;
+}
+
+export interface NativeKbSearchResult {
+  hits: Array<{
+    source: NativeKbSource;
+    sourceId: string;
+    sourceLabel: string;
+    id: string;
+    pickToken?: string;
+    title: string;
+    snippet: string;
+    locator?: string;
+  }>;
+  warnings: string[];
+}
+
 export type KbDisabledReason = 'user' | 'auto_failure';
 
 export interface KbScopePolicy {
@@ -13,7 +41,7 @@ export interface KbScopePolicy {
 export interface KbToolAgent {
   id: string;
   name: string;
-  /** 该通道是否具备 MCP 工具面；false 时只享受首轮自动注入 */
+  /** 该通道是否支持在用户要求检索的回合中追加工具查询 */
   supported: boolean;
   enabled: boolean;
 }
@@ -53,6 +81,7 @@ export interface KbStatus {
 /** `POST /api/kb/search` 的单条命中。 */
 export interface KbHit {
   citationId: string;
+  pickToken?: string;
   sessionId: string;
   agentId: string | null;
   authorAgentId: string | null;

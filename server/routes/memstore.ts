@@ -17,6 +17,9 @@
  */
 
 import type { Express } from 'express';
+import { ASSISTANT_MEMORY_LIMIT } from '../../shared/assistant-session.js';
+import { assistantMemoryScope } from '../assistant-memory.js';
+import { redactForStorage } from '../kb/redact.js';
 import {
   approveMemory,
   getEvidence,
@@ -53,8 +56,9 @@ export function registerMemstoreRoutes(app: Express): void {
       const scope = typeof req.query.scope === 'string' ? (req.query.scope as MemoryScope) : undefined;
       const type = typeof req.query.type === 'string' ? (req.query.type as MemoryType) : undefined;
       const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const scopeKey = typeof req.query.scopeKey === 'string' ? req.query.scopeKey : undefined;
       const limit = Number(req.query.limit) || 100;
-      res.json({ memories: listMemories({ status, scope, type, q, limit }) });
+      res.json({ memories: listMemories({ status, scope, scopeKey, type, q, limit }) });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -177,27 +181,42 @@ export function registerMemstoreRoutes(app: Express): void {
 
   app.post('/api/memstore/:id/supersede', (req, res) => {
     try {
-      const claim = typeof req.body?.claim === 'string' ? req.body.claim : '';
+      const claim = typeof req.body?.claim === 'string' ? req.body.claim.trim() : '';
       const evidenceText = typeof req.body?.evidence === 'string' ? req.body.evidence : '';
       const convKey = typeof req.body?.convKey === 'string' ? req.body.convKey : '';
-      if (!claim.trim()) return res.status(400).json({ error: '缺少新断言 claim' });
-      if (!convKey) return res.status(400).json({ error: '缺少证据来源 convKey' });
+      if (!claim) return res.status(400).json({ error: '请输入修改后的记忆。' });
       const old = getMemory(req.params.id ?? '');
       if (!old) return res.status(404).json({ error: '记忆不存在' });
+      const assistantEdit = !convKey && old.scope === assistantMemoryScope.scope && old.scope_key === assistantMemoryScope.scopeKey;
+      if (!convKey && !assistantEdit) return res.status(400).json({ error: '缺少证据来源 convKey' });
+      if (assistantEdit) {
+        if (old.status !== 'active') return res.status(409).json({ error: '这条记忆已更新或停用，请刷新后再试。' });
+        if (claim.length > ASSISTANT_MEMORY_LIMIT) return res.status(400).json({ error: `一条记忆最多 ${ASSISTANT_MEMORY_LIMIT} 个字。` });
+        if (redactForStorage(claim).redactedCount) return res.status(400).json({ error: '请去掉凭据信息再保存。' });
+        if (old.claim === claim) return res.json({ ok: true, old, created: old });
+      }
+      const evidence = assistantEdit ? [
+        ...getEvidence(old.id).filter(item => !item.conv_key.startsWith('manual:')).map(item => ({
+          convKey: item.conv_key, msgSeq: item.msg_seq, quote: item.quote, paperId: item.paper_id, spanId: item.span_id,
+        })),
+        { convKey: 'manual:assistant-memory-edit', quote: claim },
+      ] : [{ convKey, quote: evidenceText || claim }];
       const r = supersedeMemory(
         old.id,
         {
           type: old.type,
           scope: old.scope,
           scopeKey: old.scope_key,
-          claim: claim.trim(),
-          confidence: 0.7,
+          claim,
+          confidence: assistantEdit ? 1 : 0.7,
           author: 'user',
           volatility: (old.volatility as 'stable' | 'slow' | 'fast') ?? 'slow',
-          evidence: [{ convKey, quote: evidenceText || claim.trim() }],
+          evidence,
+          status: assistantEdit ? 'active' : 'candidate',
         },
         'user'
       );
+      if (assistantEdit && !r.created) return res.status(409).json({ error: '已有相同的记忆，原条目仍在使用。' });
       res.json({ ok: !!r.created, old: r.old, created: r.created });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -219,7 +238,8 @@ export function registerMemstoreRoutes(app: Express): void {
   app.post('/api/memstore/reflect', (req, res) => {
     try {
       const convKey = typeof req.body?.convKey === 'string' ? req.body.convKey : undefined;
-      const summary = reflect({ convKey });
+      const project = typeof req.body?.project === 'string' ? req.body.project : undefined;
+      const summary = reflect({ convKey, project });
       res.json({ ok: true, summary });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });

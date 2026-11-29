@@ -16,6 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { dataDirPath } from '../paths.js';
+import { CONVERSATION_AGENT_ALIASES, conversationAgent, conversationProjectKey, UNASSIGNED_CONVERSATION_PROJECT } from '../../shared/conversation-agent.js';
 
 export interface LibraryConversation {
   conv_key: string;
@@ -27,6 +28,8 @@ export interface LibraryConversation {
   message_count: number;
   created_at: number | null;
   updated_at: number | null;
+  archived?: number;
+  pinned?: number;
 }
 
 export interface LibraryMessage {
@@ -95,6 +98,9 @@ CREATE TABLE IF NOT EXISTS msg (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_conv ON msg(conv_key);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS deleted_conversation (
+  conv_key TEXT PRIMARY KEY
+);
 `;
 
 /**
@@ -252,7 +258,7 @@ function open(): DatabaseSync {
   }
   db = new DatabaseSync(path.join(dataDirPath, 'library.db'));
   try {
-    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
   } catch {
     /* ignore */
   }
@@ -260,6 +266,9 @@ function open(): DatabaseSync {
   db.exec(PAPER_SCHEMA);
   migratePaperVecComposite(db);
   ensureColumn(db, 'msg', 'segments', 'segments TEXT');
+  ensureColumn(db, 'conv', 'archived', 'archived INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'conv', 'pinned', 'pinned INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'conv', 'user_title', 'user_title TEXT');
   // 2026-11-27：引文/参考文献与版本元数据（老库原地升级，不重建论文）。
   ensureColumn(db, 'paper', 'source_version', 'source_version TEXT');
   ensureColumn(db, 'paper', 'content_hash', 'content_hash TEXT');
@@ -311,65 +320,120 @@ export function libraryDb(): DatabaseSync {
   return open();
 }
 
+const CONVERSATION_COLUMNS = 'conv_key, source, source_id, COALESCE(user_title, title) AS title, project_dir, agent, message_count, created_at, updated_at, archived, pinned';
+
+export function getConversationMeta(key: string): LibraryConversation | undefined {
+  return open().prepare(`SELECT ${CONVERSATION_COLUMNS} FROM conv WHERE conv_key = ?`).get(key) as unknown as LibraryConversation | undefined;
+}
+
+export function updateLibraryConversation(key: string, patch: { title?: string; archived?: boolean; pinned?: boolean }): LibraryConversation | undefined {
+  const d = open();
+  d.prepare(`UPDATE conv SET user_title = COALESCE(?, user_title), archived = COALESCE(?, archived),
+    pinned = COALESCE(?, pinned) WHERE conv_key = ?`).run(
+    patch.title ?? null, patch.archived === undefined ? null : Number(patch.archived),
+    patch.pinned === undefined ? null : Number(patch.pinned), key,
+  );
+  return getConversationMeta(key);
+}
+
+export function isDeletedLibraryConversation(key: string): boolean {
+  return !!open().prepare('SELECT 1 FROM deleted_conversation WHERE conv_key = ?').get(key);
+}
+
+function removeLibraryMessages(d: DatabaseSync, key: string): void {
+  if (d.prepare("SELECT 1 FROM sqlite_master WHERE name = 'msg_fts'").get()) {
+    // The index stores message contents without conversation IDs. Keep entries shared by surviving conversations.
+    d.prepare(`WITH removed AS (SELECT DISTINCT content FROM msg WHERE conv_key = ?)
+      DELETE FROM msg_fts WHERE content IN (
+        SELECT content FROM removed
+        EXCEPT SELECT content FROM msg WHERE conv_key <> ? AND content IN (SELECT content FROM removed)
+      )`).run(key, key);
+  }
+  d.prepare('DELETE FROM msg WHERE conv_key = ?').run(key);
+}
+
+export function deleteLibraryConversation(key: string): boolean {
+  const d = open();
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    if (!d.prepare('SELECT 1 FROM conv WHERE conv_key = ?').get(key)) {
+      d.exec('COMMIT');
+      return false;
+    }
+    d.prepare('INSERT OR IGNORE INTO deleted_conversation(conv_key) VALUES (?)').run(key);
+    removeLibraryMessages(d, key);
+    d.prepare('DELETE FROM conv WHERE conv_key = ?').run(key);
+    d.exec('COMMIT');
+    return true;
+  } catch (error) {
+    d.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 /** 整会话写入（先删后插）。msg 列表按 seq 排序。 */
 export function upsertConversation(conv: LibraryConversation, messages: LibraryMessage[]): void {
   const d = open();
-  d.prepare(
-    `INSERT INTO conv(conv_key, source, source_id, title, project_dir, agent, message_count, created_at, updated_at)
-     VALUES(?,?,?,?,?,?,?,?,?)
-     ON CONFLICT(conv_key) DO UPDATE SET
-       source=excluded.source, source_id=excluded.source_id, title=excluded.title,
-       project_dir=excluded.project_dir, agent=excluded.agent, message_count=excluded.message_count,
-       created_at=excluded.created_at, updated_at=excluded.updated_at`
-  ).run(
-    conv.conv_key,
-    conv.source,
-    conv.source_id,
-    conv.title,
-    conv.project_dir,
-    conv.agent,
-    messages.length,
-    conv.created_at,
-    conv.updated_at
-  );
-  d.prepare('DELETE FROM msg WHERE conv_key = ?').run(conv.conv_key);
+  d.exec('SAVEPOINT library_conversation');
   try {
-    d.prepare('DELETE FROM msg_fts WHERE content IN (SELECT content FROM msg WHERE conv_key = ?)').run(
-      conv.conv_key
-    );
-  } catch {
-    /* fts 可能不存在 */
-  }
-  const ins = d.prepare(
-    'INSERT INTO msg(conv_key, seq, role, author, content, ts, segments) VALUES(?,?,?,?,?,?,?)'
-  );
-  let ftsOk = true;
-  const insFts = (() => {
-    try {
-      return d.prepare('INSERT INTO msg_fts(content) VALUES(?)');
-    } catch {
-      ftsOk = false;
-      return null;
+    if (isDeletedLibraryConversation(conv.conv_key)) {
+      d.exec('RELEASE library_conversation');
+      return;
     }
-  })();
-  for (let i = 0; i < messages.length; i += 1) {
-    const m = messages[i]!;
-    ins.run(
+    d.prepare(
+      `INSERT INTO conv(conv_key, source, source_id, title, project_dir, agent, message_count, created_at, updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(conv_key) DO UPDATE SET
+         source=excluded.source, source_id=excluded.source_id, title=excluded.title,
+         project_dir=excluded.project_dir, agent=excluded.agent, message_count=excluded.message_count,
+         created_at=excluded.created_at, updated_at=excluded.updated_at`
+    ).run(
       conv.conv_key,
-      i,
-      m.role,
-      m.author,
-      m.content,
-      m.ts,
-      m.segments && m.segments.length ? JSON.stringify(m.segments) : null
+      conv.source,
+      conv.source_id,
+      conv.title,
+      conv.project_dir,
+      conv.agent,
+      messages.length,
+      conv.created_at,
+      conv.updated_at
     );
-    if (ftsOk && insFts) {
+    if (d.prepare('SELECT 1 FROM msg WHERE conv_key = ? LIMIT 1').get(conv.conv_key)) removeLibraryMessages(d, conv.conv_key);
+    const ins = d.prepare(
+      'INSERT INTO msg(conv_key, seq, role, author, content, ts, segments) VALUES(?,?,?,?,?,?,?)'
+    );
+    let ftsOk = true;
+    const insFts = (() => {
       try {
-        insFts.run(m.content);
+        return d.prepare('INSERT INTO msg_fts(content) VALUES(?)');
       } catch {
-        /* ignore individual failures */
+        ftsOk = false;
+        return null;
+      }
+    })();
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i]!;
+      ins.run(
+        conv.conv_key,
+        i,
+        m.role,
+        m.author,
+        m.content,
+        m.ts,
+        m.segments && m.segments.length ? JSON.stringify(m.segments) : null
+      );
+      if (ftsOk && insFts) {
+        try {
+          insFts.run(m.content);
+        } catch {
+          /* ignore individual failures */
+        }
       }
     }
+    d.exec('RELEASE library_conversation');
+  } catch (error) {
+    d.exec('ROLLBACK TO library_conversation; RELEASE library_conversation');
+    throw error;
   }
 }
 
@@ -409,54 +473,115 @@ export function pruneConversations(source: string, keepSourceIds: string[]): num
   return removed;
 }
 
-export function listConversations(opts: {
+const projectPathExpression = "rtrim(replace(trim(project_dir), char(92), '/'), '/')";
+const projectGroupKey = `CASE WHEN ${projectPathExpression} GLOB '[A-Za-z]:*' OR ${projectPathExpression} LIKE '//%'
+  THEN lower(${projectPathExpression}) ELSE ${projectPathExpression} END`;
+
+const rawAgent = "lower(trim(coalesce(nullif(trim(agent), ''), source, '')))";
+const agentGroupKey = `CASE ${rawAgent} ${Object.entries(CONVERSATION_AGENT_ALIASES).map(([raw, canonical]) => `WHEN '${raw}' THEN '${canonical}'`).join(' ')} WHEN 'chatmem' THEN 'unknown' WHEN 'own' THEN 'unknown' WHEN 'app' THEN 'unknown' WHEN '' THEN 'unknown' ELSE ${rawAgent} END`;
+
+interface ConversationFilters {
   source?: string;
+  agent?: string;
+  external?: boolean;
   project?: string;
+  liveSessionIds?: readonly string[];
+  archived?: boolean;
+}
+
+function conversationFilters(opts: ConversationFilters) {
+  const where: string[] = [];
+  const args: Array<string | number> = [];
+  if (opts.source) { where.push('source = ?'); args.push(opts.source); }
+  if (opts.agent) { where.push(`${agentGroupKey} = ?`); args.push(conversationAgent(opts.agent)); }
+  if (opts.external) where.push("source <> 'own'");
+  if (opts.archived !== undefined) {
+    where.push('archived = ?');
+    args.push(Number(opts.archived));
+  }
+  if (opts.liveSessionIds?.length) {
+    where.push("NOT (source = 'own' AND source_id IN (SELECT value FROM json_each(?)))");
+    args.push(JSON.stringify(opts.liveSessionIds));
+  }
+  if (opts.project === UNASSIGNED_CONVERSATION_PROJECT) where.push("coalesce(trim(project_dir), '') = ''");
+  else if (opts.project) {
+    where.push(`${projectGroupKey} = ?`);
+    args.push(conversationProjectKey(opts.project));
+  }
+  return { where, args };
+}
+
+export function listConversationProjects(liveSessionIds?: readonly string[], archived?: boolean): Array<{
+  project_dir: string; count: number; last_active_at: number | null; agents: string[];
+}> {
+  const { where, args } = conversationFilters({ liveSessionIds, archived });
+  where.push("coalesce(trim(project_dir), '') <> ''");
+  const rows = open().prepare(
+    `SELECT min(trim(project_dir)) AS project_dir, COUNT(*) AS count, MAX(updated_at) AS last_active_at,
+       json_group_array(DISTINCT ${agentGroupKey}) AS agent_keys
+     FROM conv WHERE ${where.join(' AND ')}
+     GROUP BY ${projectGroupKey} ORDER BY count DESC, project_dir`
+  ).all(...args) as unknown as Array<{
+    project_dir: string; count: number; last_active_at: number | null; agent_keys: string;
+  }>;
+  return rows.map(({ agent_keys, ...project }) => ({ ...project, agents: JSON.parse(agent_keys) as string[] }));
+}
+
+export function listConversations(opts: ConversationFilters & {
   q?: string;
+  searchMessages?: boolean;
   limit?: number;
   offset?: number;
 }): LibraryConversation[] {
   const d = open();
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
   const offset = Math.max(opts.offset ?? 0, 0);
-  const where: string[] = [];
-  const args: Array<string | number> = [];
-  if (opts.source) {
-    where.push('source = ?');
-    args.push(opts.source);
-  }
-  if (opts.project) {
-    where.push('project_dir = ?');
-    args.push(opts.project);
-  }
+  const { where, args } = conversationFilters(opts);
   if (opts.q && opts.q.trim()) {
-    where.push('(title LIKE ? OR project_dir LIKE ?)');
-    const like = `%${opts.q.trim()}%`;
+    const query = opts.q.trim();
+    const like = `%${query}%`;
+    const messageMatch = opts.searchMessages
+      ? ' OR EXISTS (SELECT 1 FROM msg WHERE msg.conv_key = conv.conv_key AND instr(lower(content), lower(?)) > 0)'
+      : '';
+    where.push(`(COALESCE(user_title, title) LIKE ? OR project_dir LIKE ?${messageMatch})`);
     args.push(like, like);
+    if (opts.searchMessages) args.push(query);
   }
-  const sql = `SELECT conv_key, source, source_id, title, project_dir, agent, message_count, created_at, updated_at
+  const pinOrder = opts.archived === false ? 'pinned DESC, ' : '';
+  const sql = `SELECT ${CONVERSATION_COLUMNS}
                FROM conv ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-               ORDER BY COALESCE(updated_at, 0) DESC LIMIT ? OFFSET ?`;
+               ORDER BY ${pinOrder}COALESCE(updated_at, 0) DESC, conv_key LIMIT ? OFFSET ?`;
   args.push(limit, offset);
   return d.prepare(sql).all(...args) as unknown as LibraryConversation[];
 }
 
-export function getConversation(convKey: string): {
+type ConversationPageRequest = { limit: number; before?: number; from?: number; includeTurns?: boolean };
+type ConversationTurn = { seq: number; question: string; answer: string };
+
+export function getConversation(convKey: string, request?: ConversationPageRequest): {
   conv: LibraryConversation | null;
   messages: LibraryMessage[];
+  page?: { olderBefore: number | null; newerFrom: number | null; turns?: ConversationTurn[] };
 } {
   const d = open();
-  const conv =
-    (d
-      .prepare(
-        `SELECT conv_key, source, source_id, title, project_dir, agent, message_count, created_at, updated_at
-         FROM conv WHERE conv_key = ?`
-      )
-      .get(convKey) as unknown as LibraryConversation | undefined) ?? null;
+  const conv = getConversationMeta(convKey) ?? null;
   if (!conv) return { conv: null, messages: [] };
-  const rows = d
-    .prepare('SELECT seq, role, author, content, ts, segments FROM msg WHERE conv_key = ? ORDER BY seq ASC')
-    .all(convKey) as unknown as Array<{
+  const selection = 'SELECT seq, role, author, content, ts, segments FROM msg WHERE conv_key = ?';
+  let sql = selection + ' ORDER BY seq ASC';
+  const args: Array<string | number> = [convKey];
+  if (request) {
+    if (request.from !== undefined) {
+      sql = selection + ' AND seq >= ? ORDER BY seq ASC LIMIT ?';
+      args.push(request.from, request.limit);
+    } else if (request.before !== undefined) {
+      sql = selection + ' AND seq < ? ORDER BY seq DESC LIMIT ?';
+      args.push(request.before, request.limit);
+    } else {
+      sql = selection + ' ORDER BY seq DESC LIMIT ?';
+      args.push(request.limit);
+    }
+  }
+  const rows = d.prepare(sql).all(...args) as unknown as Array<{
     seq: number;
     role: string;
     author: string | null;
@@ -464,6 +589,7 @@ export function getConversation(convKey: string): {
     ts: number | null;
     segments: string | null;
   }>;
+  if (request && request.from === undefined) rows.reverse();
   const messages: LibraryMessage[] = rows.map(r => {
     let segments: LibrarySegment[] | null = null;
     if (r.segments) {
@@ -476,25 +602,52 @@ export function getConversation(convKey: string): {
     }
     return { seq: r.seq, role: r.role, author: r.author, content: r.content, ts: r.ts, segments };
   });
-  return { conv, messages };
+  if (!request) return { conv, messages };
+
+  const first = messages[0]?.seq;
+  const last = messages.at(-1)?.seq;
+  const page: NonNullable<ReturnType<typeof getConversation>['page']> = {
+    olderBefore: first !== undefined && d.prepare('SELECT 1 FROM msg WHERE conv_key = ? AND seq < ? LIMIT 1').get(convKey, first)
+      ? first : null,
+    newerFrom: last !== undefined && d.prepare('SELECT 1 FROM msg WHERE conv_key = ? AND seq > ? LIMIT 1').get(convKey, last)
+      ? last + 1 : null,
+  };
+  if (request.includeTurns) {
+    const previews = d.prepare(
+      "SELECT seq, role, substr(content, 1, 480) AS preview FROM msg WHERE conv_key = ? AND role IN ('user', 'assistant') ORDER BY seq ASC"
+    ).all(convKey) as unknown as Array<{ seq: number; role: string; preview: string }>;
+    const turns: ConversationTurn[] = [];
+    for (const row of previews) {
+      if (row.role === 'user') {
+        turns.push({ seq: row.seq, question: row.preview, answer: '' });
+      } else {
+        const turn = turns.at(-1);
+        if (turn && !turn.answer && row.preview.trim()) turn.answer = row.preview;
+      }
+    }
+    page.turns = turns;
+  }
+  return { conv, messages, page };
 }
 
-export function searchLibrary(q: string, limit = 30): LibrarySearchHit[] {
+export function searchLibrary(q: string, limit = 30, filters: ConversationFilters = {}): LibrarySearchHit[] {
   const d = open();
   const query = String(q ?? '').trim();
   if (!query) return [];
   const cap = Math.min(Math.max(limit, 1), 100);
+  const { where: dimensions, args: dimensionArgs } = conversationFilters(filters);
+  const scopeSql = dimensions.length ? ` AND ${dimensions.join(' AND ')}` : '';
 
   const likeSearch = (needle: string): LibrarySearchHit[] =>
     d
       .prepare(
-        `SELECT c.conv_key, c.title, c.source, c.project_dir, c.agent, c.updated_at,
+        `SELECT c.conv_key, COALESCE(c.user_title, c.title) AS title, c.source, c.project_dir, c.agent, c.updated_at,
                 substr(m.content, max(1, instr(m.content, ?) - 40), 200) AS snippet
          FROM msg m JOIN conv c ON c.conv_key = m.conv_key
-         WHERE m.content LIKE '%' || ? || '%'
+         WHERE m.content LIKE '%' || ? || '%'${scopeSql}
          ORDER BY COALESCE(c.updated_at,0) DESC LIMIT ?`
       )
-      .all(needle, needle, cap) as unknown as LibrarySearchHit[];
+      .all(needle, needle, ...dimensionArgs, cap) as unknown as LibrarySearchHit[];
 
   const dedupe = (rows: LibrarySearchHit[]): LibrarySearchHit[] => {
     const seen = new Set<string>();
@@ -513,16 +666,16 @@ export function searchLibrary(q: string, limit = 30): LibrarySearchHit[] {
     try {
       const rows = d
         .prepare(
-          `SELECT c.conv_key, c.title, c.source, c.project_dir, c.agent, c.updated_at,
+          `SELECT c.conv_key, COALESCE(c.user_title, c.title) AS title, c.source, c.project_dir, c.agent, c.updated_at,
                   snippet(msg_fts, 0, '[', ']', '…', 16) AS snippet
            FROM msg_fts
            JOIN msg m ON m.content = msg_fts.content
            JOIN conv c ON c.conv_key = m.conv_key
-           WHERE msg_fts MATCH ?
+           WHERE msg_fts MATCH ?${scopeSql}
            GROUP BY c.conv_key
            ORDER BY COALESCE(c.updated_at,0) DESC LIMIT ?`
         )
-        .all(query, cap) as unknown as LibrarySearchHit[];
+        .all(query, ...dimensionArgs, cap) as unknown as LibrarySearchHit[];
       if (rows.length) return rows;
     } catch {
       /* fallthrough */
@@ -539,7 +692,7 @@ export function searchLibrary(q: string, limit = 30): LibrarySearchHit[] {
     .map(t => t.trim())
     .filter(t => Array.from(t).length >= 2);
   if (words.length >= 2) {
-    let sql = `SELECT c.conv_key, c.title, c.source, c.project_dir, c.agent, c.updated_at,
+    let sql = `SELECT c.conv_key, COALESCE(c.user_title, c.title) AS title, c.source, c.project_dir, c.agent, c.updated_at,
                       substr(m.content, 1, 200) AS snippet
                FROM msg m JOIN conv c ON c.conv_key = m.conv_key WHERE `;
     const where: string[] = [];
@@ -550,8 +703,8 @@ export function searchLibrary(q: string, limit = 30): LibrarySearchHit[] {
     }
     try {
       const rows = d
-        .prepare(`${sql + where.join(' AND ')} ORDER BY COALESCE(c.updated_at,0) DESC LIMIT ?`)
-        .all(...args, cap) as unknown as LibrarySearchHit[];
+        .prepare(`${sql + where.join(' AND ')}${scopeSql} ORDER BY COALESCE(c.updated_at,0) DESC LIMIT ?`)
+        .all(...args, ...dimensionArgs, cap) as unknown as LibrarySearchHit[];
       if (rows.length) return dedupe(rows);
     } catch {
       /* ignore */
@@ -569,12 +722,12 @@ export function searchLibrary(q: string, limit = 30): LibrarySearchHit[] {
         const where = picked.map(() => "m.content LIKE '%' || ? || '%'").join(' AND ');
         const rows = d
           .prepare(
-            `SELECT c.conv_key, c.title, c.source, c.project_dir, c.agent, c.updated_at,
+            `SELECT c.conv_key, COALESCE(c.user_title, c.title) AS title, c.source, c.project_dir, c.agent, c.updated_at,
                     substr(m.content, 1, 200) AS snippet
-             FROM msg m JOIN conv c ON c.conv_key = m.conv_key WHERE ${where}
+             FROM msg m JOIN conv c ON c.conv_key = m.conv_key WHERE ${where}${scopeSql}
              ORDER BY COALESCE(c.updated_at,0) DESC LIMIT ?`
           )
-          .all(...picked, cap) as unknown as LibrarySearchHit[];
+          .all(...picked, ...dimensionArgs, cap) as unknown as LibrarySearchHit[];
         if (rows.length) return dedupe(rows);
       } catch {
         /* ignore */
@@ -585,9 +738,10 @@ export function searchLibrary(q: string, limit = 30): LibrarySearchHit[] {
   return [];
 }
 
-export function libraryStats(): {
+export function libraryStats(archived?: boolean): {
   total: number;
   bySource: Array<{ source: string; count: number }>;
+  byAgent: Array<{ agent: string; count: number }>;
   projects: Array<{ project_dir: string; count: number }>;
   papers: number;
   spans: number;
@@ -595,17 +749,15 @@ export function libraryStats(): {
   citations: number;
 } {
   const d = open();
-  const total = (d.prepare('SELECT COUNT(*) AS n FROM conv').get() as { n: number }).n;
+  const { where, args } = conversationFilters({ archived });
+  const scope = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const total = (d.prepare(`SELECT COUNT(*) AS n FROM conv ${scope}`).get(...args) as { n: number }).n;
   const bySource = d
-    .prepare('SELECT source, COUNT(*) AS count FROM conv GROUP BY source ORDER BY count DESC')
-    .all() as unknown as Array<{ source: string; count: number }>;
-  const projects = d
-    .prepare(
-      `SELECT project_dir, COUNT(*) AS count FROM conv
-       WHERE project_dir IS NOT NULL AND project_dir != ''
-       GROUP BY project_dir ORDER BY count DESC LIMIT 50`
-    )
-    .all() as unknown as Array<{ project_dir: string; count: number }>;
+    .prepare(`SELECT source, COUNT(*) AS count FROM conv ${scope} GROUP BY source ORDER BY count DESC`)
+    .all(...args) as unknown as Array<{ source: string; count: number }>;
+  const byAgent = d.prepare(`SELECT ${agentGroupKey} AS agent, COUNT(*) AS count FROM conv ${scope} GROUP BY 1 ORDER BY count DESC`)
+    .all(...args) as unknown as Array<{ agent: string; count: number }>;
+  const projects = listConversationProjects(undefined, archived).map(({ project_dir, count }) => ({ project_dir, count }));
   let papers = 0;
   let spans = 0;
   let references = 0;
@@ -624,7 +776,7 @@ export function libraryStats(): {
     references = 0;
     citations = 0;
   }
-  return { total, bySource, projects, papers, spans, references, citations };
+  return { total, bySource, byAgent, projects, papers, spans, references, citations };
 }
 
 export function getMeta(key: string): string | null {

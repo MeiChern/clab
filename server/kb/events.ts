@@ -9,12 +9,7 @@
  */
 
 export type KbPersistEvent =
-  /** 新消息追加：增量切尾 */
-  | { type: 'messages-upserted'; sessionId: string; messageIds: string[] }
-  /** 既有消息被改写：整段重建 */
-  | { type: 'message-updated'; sessionId: string }
-  /** 单条消息被删除：整段重建 */
-  | { type: 'message-deleted'; sessionId: string }
+  | { type: 'message-updated' | 'message-deleted'; sessionId: string; messageId: string }
   /** 会话消息被清空：直接删该会话切片 */
   | { type: 'messages-deleted'; sessionId: string }
   | { type: 'session-deleted'; sessionId: string }

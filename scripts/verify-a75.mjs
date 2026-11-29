@@ -19,7 +19,7 @@
  *   [1] 令牌阶梯：hover < selected < pressed，且两个别名指向同一档
  *   [2] 悬停：五个不同来源的悬停底色必须完全相同
  *   [3] 选中：五个不同来源的选中底色必须完全相同，且 ≠ 悬停
- *   [4] 芯片四态：空闲/悬停/展开/关闭，三颗芯片逐态同值
+ *   [4] 芯片四态：统一后的模型控件和权限控件逐态同值
  */
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
@@ -42,13 +42,18 @@ const MIME = {
 const AGENTS = [
   { id: 'qoder', name: 'Qoder', vendor: 'Alibaba', kind: 'acp', icon: 'qoder', color: '#2BA471', description: 'Qoder', capabilities: ['chat'], status: { availability: 'ready', version: '0.9.1' } },
 ];
-/** 两个模型：第一个带档位表（思考强度下拉才会渲染），第二个不带。 */
+/** 第一个模型有推理档位，第二个没有。 */
 const MODELS = [
   {
     modelId: 'm1', name: 'Qwen3.8-Flash', providerName: 'Z.AI', multiplier: '0.0x',
     reasoning: { levels: [{ value: 'low', label: '低', description: '快' }, { value: 'high', label: '高', description: '慢' }], defaultLevel: 'low' },
   },
   { modelId: 'm2', name: 'GLM-5.3', providerName: 'Z.AI', multiplier: '0.34x' },
+  ...Array.from({ length: 25 }, (_, index) => ({
+    modelId: `extra-${index + 1}`,
+    name: `Extra model ${index + 1}`,
+    providerName: 'Z.AI',
+  })),
 ];
 const NOW = new Date().toISOString();
 const SESSIONS = [
@@ -108,7 +113,6 @@ page.on('pageerror', e => errors.push(String(e)));
 const FOOT = 't-chat-sender [slot="footer-prefix"]';
 const CHIP = {
   model: `${FOOT} [data-model-trigger]`,
-  reasoning: `${FOOT} [data-reasoning-select] .t-input`,
   permission: `${FOOT} [data-permission-mode-select] .t-input`,
 };
 
@@ -161,11 +165,11 @@ ok(tok.aliasHover === tok.hover, '--tc-hover-chrome 就是 hover 档（不留第
 ok(tok.aliasSelected === tok.selected, '--td-brand-color-light 就是 selected 档', `${tok.aliasSelected}`);
 
 // ── [2][4] 芯片四态 ────────────────────────────────────────────
-console.log('\n[2] 三颗芯片：空闲 / 悬停 / 展开 / 关闭');
+console.log('\n[2] 输入框控件：空闲 / 悬停 / 展开 / 关闭');
 await park();
 const chipIdle = {};
 for (const [k, s] of Object.entries(CHIP)) chipIdle[k] = await bgOf(s);
-ok(Object.values(chipIdle).every(v => v === 'rgba(0, 0, 0, 0)'), '空闲态三颗都是透明', JSON.stringify(chipIdle));
+ok(Object.values(chipIdle).every(v => v === 'rgba(0, 0, 0, 0)'), '空闲态都是透明', JSON.stringify(chipIdle));
 
 const chipHover = {};
 for (const [k, s] of Object.entries(CHIP)) {
@@ -174,7 +178,7 @@ for (const [k, s] of Object.entries(CHIP)) {
   chipHover[k] = await bgOf(s);
   await park();
 }
-ok(new Set(Object.values(chipHover)).size === 1, '悬停态三颗同值', JSON.stringify(chipHover));
+ok(new Set(Object.values(chipHover)).size === 1, '悬停态同值', JSON.stringify(chipHover));
 ok(norm(Object.values(chipHover)[0]) === norm(tok.hover), '悬停值 = hover 档', `${Object.values(chipHover)[0]}`);
 
 const chipOpen = {};
@@ -189,10 +193,10 @@ for (const [k, s] of Object.entries(CHIP)) {
   await park();
   chipClosed[k] = await bgOf(s);
 }
-ok(new Set(Object.values(chipOpen)).size === 1, '展开态三颗同值（鼠标移开触发器后仍保持）', JSON.stringify(chipOpen));
+ok(new Set(Object.values(chipOpen)).size === 1, '展开态同值（鼠标移开触发器后仍保持）', JSON.stringify(chipOpen));
 ok(norm(Object.values(chipOpen)[0]) === norm(tok.hover), '展开值 = hover 档', `${Object.values(chipOpen)[0]}`);
-ok(new Set(Object.values(chipClosed)).size === 1, '关闭后三颗同值', JSON.stringify(chipClosed));
-ok(Object.values(chipClosed)[0] === 'rgba(0, 0, 0, 0)', 'Esc 关闭后三颗都回落到透明', JSON.stringify(chipClosed));
+ok(new Set(Object.values(chipClosed)).size === 1, '关闭后同值', JSON.stringify(chipClosed));
+ok(Object.values(chipClosed)[0] === 'rgba(0, 0, 0, 0)', 'Esc 关闭后都回落到透明', JSON.stringify(chipClosed));
 
 // ── [3] 悬停：五个来源必须同色 ────────────────────────────────
 console.log('\n[3] 悬停填充：五个不同来源');
@@ -247,6 +251,7 @@ await park();
 
 // 3d 模型弹窗的行
 await page.locator(CHIP.model).click();
+await page.locator('[data-open-model-list]').click();
 await page.waitForTimeout(450);
 const modelRows = await page.evaluate(() =>
   [...document.querySelectorAll('[data-model-row]')].map((e, i) => ({ i, sel: e.getAttribute('data-model-row') === '1' }))
@@ -261,6 +266,7 @@ const modelSelBg = await page.evaluate(() => {
   const el = document.querySelector('[data-model-row="1"]');
   return el ? getComputedStyle(el).backgroundColor : null;
 });
+await page.keyboard.press('Escape');
 await page.keyboard.press('Escape');
 await park();
 
@@ -281,18 +287,14 @@ for (const [k, v] of Object.entries(hoverSamples)) {
 }
 ok(Object.keys(hoverSamples).length >= 4, '悬停采样点够多（≥4 处）', `n=${Object.keys(hoverSamples).length}`);
 
-// ── [4] 选中：五个来源必须同色 ────────────────────────────────
-console.log('\n[4] 选中回显：五个不同来源');
+// ── [4] 选中 ───────────────────────────────────────────────
+console.log('\n[4] 选中回显');
 const selSamples = {
   '会话行(当前)': await bgNth('.tc-list-item', 0),
   '权限下拉(选中)': permSelBg,
   '模型弹窗(选中)': modelSelBg,
 };
-const navActive = await page.evaluate(() => {
-  const b = document.querySelector('nav button[aria-current="page"]');
-  return b ? getComputedStyle(b).backgroundColor : null;
-});
-selSamples['导航(当前)'] = navActive;
+selSamples['导航(当前)'] = await bgOf('[data-nav-rail] button[aria-current="page"]');
 
 await page.goto(base + '/settings', { waitUntil: 'networkidle' });
 await page.waitForTimeout(1200);
@@ -307,13 +309,111 @@ for (const [k, v] of Object.entries(selSamples)) {
 }
 ok(
   Object.values(selSamples).every(v => v === Object.values(selSamples)[0]),
-  '所有选中态两两相等（这就是用户要的「填充色一致」）',
+  '普通控件的选中底色一致',
   `${new Set(Object.values(selSamples)).size} 种取值`
 );
 ok(norm(Object.values(selSamples)[0]) !== norm(tok.hover), '选中 ≠ 悬停（否则看不出选中）', `${Object.values(selSamples)[0]} vs ${tok.hover}`);
 
-// ── [5] 控制台 ────────────────────────────────────────────────
-console.log('\n[5] 控制台');
+console.log('\n[5] 合并入口，分别调整推理强度和选择模型');
+await page.goto(base + '/chat/s1');
+const trigger = page.locator(CHIP.model);
+const popup = page.locator('[data-model-popup]');
+const slider = popup.locator('[data-reasoning-slider]');
+const modelList = popup.locator('[data-model-popup-list]');
+const effortLabel = popup.locator('[data-effort-label]');
+await trigger.click();
+ok(await slider.isVisible() && await modelList.count() === 0, '打开先显示紧凑的强度面板');
+ok(await slider.getAttribute('aria-valuetext') === '默认', '默认档位正确回显');
+const effortPatch = value => page.waitForRequest(req => req.method() === 'PATCH' &&
+  req.url().endsWith('/api/sessions/s1') && req.postDataJSON()?.reasoningEffort === value);
+const setHigh = effortPatch('high');
+await slider.press('End');
+await setHigh;
+ok(await effortLabel.textContent() === '高', '可用键盘设置推理强度');
+ok((await trigger.innerText()).includes('Qwen3.8-Flash') && await trigger.locator('[data-model-effort]').textContent() === '高',
+  '输入框同时显示模型名和档位');
+const resetToDefault = effortPatch(null);
+await popup.locator('[data-reset-effort]').click();
+await resetToDefault;
+ok(await effortLabel.textContent() === '默认', '可以恢复默认强度');
+const setHighAgain = effortPatch('high');
+const sliderBox = await slider.boundingBox();
+const sliderY = sliderBox.y + sliderBox.height / 2;
+await page.mouse.move(sliderBox.x + 8, sliderY);
+await page.mouse.down();
+await page.mouse.move(sliderBox.x + sliderBox.width * .85, sliderY, { steps: 8 });
+ok(await effortLabel.textContent() === '高' && await trigger.locator('[data-model-effort]').textContent() === '默认',
+  '拖动时预览档位，松手前保持会话原有强度');
+const effortSlider = popup.locator('.clab-effort-slider');
+const rail = effortSlider.locator('.clab-effort-slider__track');
+const fill = effortSlider.locator('.clab-effort-slider__fill');
+ok((await rail.boundingBox()).height === 24 && await fill.evaluate(el => getComputedStyle(el).backgroundColor) === 'rgb(102, 8, 116)',
+  '轨道厚 24px，已选段复用 Clab 清华紫');
+const progress = () => effortSlider.evaluate(el => Number.parseFloat(el.style.getPropertyValue('--effort-position')));
+const duringDrag = await progress();
+ok(duringDrag > 75 && duringDrag < 100, '滑块跟随指针，档位预览与滑块位置独立', String(duringDrag));
+const sheen = effortSlider.locator('.clab-effort-slider__sheen');
+ok(await sheen.evaluate(el => el.getAnimations().some(animation => animation.playState === 'running')), '拖动时轨道流光播放');
+await page.mouse.up();
+await setHighAgain;
+ok(await progress() === 100, '松手后吸附到最近档位');
+ok(await popup.evaluate(el => el.scrollWidth <= el.clientWidth), '滑块到最右端时浮层没有横向滚动条');
+await page.emulateMedia({ reducedMotion: 'reduce' });
+ok(await sheen.evaluate(el => getComputedStyle(el).display === 'none') &&
+  await effortLabel.textContent() === '高', '减少动态效果时保留档位反馈');
+await page.emulateMedia({ reducedMotion: 'no-preference' });
+await popup.locator('[data-open-model-list]').click();
+ok(await modelList.isVisible() && await slider.count() === 0, '点模型名切换到独立列表');
+ok(await popup.locator('[data-model-row]').count() === MODELS.length, '显示完整目录');
+const lastModel = modelList.locator('[data-model-id="extra-25"]');
+await lastModel.scrollIntoViewIfNeeded();
+ok(await modelList.evaluate(el => el.scrollTop > 0 && el.scrollHeight > el.clientHeight) &&
+  await lastModel.evaluate(el => el.getBoundingClientRect().bottom <= el.closest('[data-model-popup-list]').getBoundingClientRect().bottom + 1),
+  '列表内部可以滚到最后一条模型');
+await popup.locator('[data-back-to-effort]').click();
+ok(await slider.isVisible() && await effortLabel.textContent() === '高', '返回强度面板保留当前档位');
+await popup.locator('[data-open-model-list]').click();
+const resetEffort = effortPatch(null);
+await popup.locator('[data-model-id="m2"]').click();
+await resetEffort;
+ok((await trigger.innerText()).includes('GLM-5.3') && await popup.isVisible(), '切换模型后留在面板');
+ok(await popup.locator('[data-reasoning-select]').count() === 0 && await trigger.locator('[data-model-effort]').count() === 0,
+  '切换到无档位模型时移除不适用的档位');
+await popup.locator('[data-model-id="m1"]').click();
+ok(await slider.isVisible() && await effortLabel.textContent() === '默认', '选回支持推理的模型时返回默认强度面板');
+const checkBounds = async (width, view) => {
+  const rect = await popup.boundingBox();
+  const button = await trigger.boundingBox();
+  ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= button.y &&
+    button.x >= 0 && button.x + button.width <= width, `宽 ${width}px 时${view}和入口都在视口内`);
+};
+for (const width of [936, 597, 390, 320]) {
+  await page.setViewportSize({ width, height: 660 });
+  await page.waitForTimeout(140);
+  await checkBounds(width, '强度面板');
+  await popup.locator('[data-open-model-list]').click();
+  await checkBounds(width, '模型列表');
+  await page.keyboard.press('Escape');
+}
+await page.keyboard.press('Escape');
+ok(await popup.count() === 0, 'Escape 关闭合并面板');
+
+await page.setViewportSize({ width: 936, height: 660 });
+await trigger.click();
+await slider.press('End');
+await page.keyboard.press('Escape');
+await page.route('**/api/chat', route => route.fulfill({
+  contentType: 'text/event-stream',
+  body: 'data: {"type":"done"}\n\n',
+}));
+await page.locator('t-chat-sender textarea').fill('验证模型与推理设置');
+const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/chat'));
+await page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last().click();
+const request = (await sent).postDataJSON();
+ok(request.model === 'm1' && request.reasoningEffort === 'high', '发送时带上所选模型与推理档位');
+
+// ── [6] 控制台 ────────────────────────────────────────────────
+console.log('\n[6] 控制台');
 ok(errors.length === 0, '无控制台错误', errors.slice(0, 2).join(' | '));
 
 console.log(`\n${failures.length === 0 ? '✓' : '✗'} ${total - failures.length}/${total} 通过`);

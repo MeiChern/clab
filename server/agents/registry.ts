@@ -11,7 +11,8 @@
 
 import { AGENT_DEFS, RETIRED_AGENT_IDS, findDef, eventSourceOf } from './definitions.js';
 import type { AgentDefinition } from './definitions.js';
-import { createProvider, AcpAdapter } from './adapters/index.js';
+import { createProvider, AcpAdapter, HttpAdapter } from './adapters/index.js';
+import { CodexSdkAdapter } from './adapters/codex-sdk.js';
 import { familyHintsFor } from './familyHints.js';
 import { installEnv } from './installEnv.js';
 import { recoveryHintFor, appendFailureAdvice } from './recovery.js';
@@ -26,10 +27,11 @@ import { withUserIdentity } from '../user-profile.js';
 // A209：回答语言偏好的唯一读取点。适配器不各自读 prefs，避免「有的通道生效、
 // 有的不生效」这种没有报错的静默分歧。
 import { loadAnswerLanguage } from '../answer-language.js';
+import { withGoodMotion } from '../extensions/inject.js';
 import type { EventSource } from '../../shared/blocks.js';
 // P0 诊断分类学契约：运行期错误 → 诊断分类（纯函数，shared 侧）
 import { authDiagnosticFor, classifyErrorMessage, isAcpSessionTimeout } from '../../shared/diagnostics.js';
-import type { CanaryState } from '../../shared/diagnostics.js';
+import type { CanaryState, Diagnostic } from '../../shared/diagnostics.js';
 // C3 / 1.1c：全通道首字护栏。包在 stream() 返回侧，外层兜底，不动适配器。
 import { withFirstTokenGuard } from './firstTokenGuardStream.js';
 import type {
@@ -89,6 +91,7 @@ export interface SingleProbeResult {
   /** 探测动作本身是否正常完成（`not-installed` 也算完成，原因里标 not-found） */
   ok: boolean;
   status: AgentStatus;
+  health: Pick<AgentInfo, 'status' | 'diagnostic' | 'canary'>;
   durationMs: number;
   probedAt: string;
   reason?: ProbeFailureReason;
@@ -116,7 +119,9 @@ export function classifyProbeFailure(status: AgentStatus): ProbeFailureReason | 
   if (status.probeState === 'timeout') return 'timeout';
 
   const message = status.message ?? '';
-  if (status.availability === 'not-installed') return 'not-found';
+  if (status.availability === 'not-installed') {
+    return status.desktopInstallations?.length ? undefined : 'not-found';
+  }
   if (/ENOENT|not found|未找到|未安装|CLI not found/i.test(message)) return 'not-found';
   if (/EACCES|EPERM|permission denied|拒绝访问|无权限|没有权限/i.test(message)) return 'permission';
   if (/Request timeout|timed out|timeout|超时/i.test(message)) return 'timeout';
@@ -161,6 +166,7 @@ class AgentRegistry {
    * Agent，没有这张表就会并发起多个 ACP 进程，互相抢 stdio 并留下孤儿进程。
    */
   private inflight = new Map<string, Promise<AgentStatus>>();
+  private probePass?: Promise<AgentInfo[]>;
   /** 是否已经完成过至少一轮全量探测 */
   private probedOnce = false;
   /**
@@ -265,11 +271,13 @@ class AgentRegistry {
     // 前端把「缺字段」当 tencent 处理，与旧版本响应兼容。
     const sdkProvider = findDef(id)?.sdk?.provider;
     // P2：已核实的登录命令原样下发（UI 据此画「打开登录」；没核实就没字段，不画假按钮）
-    const login = findDef(id)?.login;
+    const localClaude = id === 'claude' && status.transport === 'cli';
+    const login = id !== 'claude' || localClaude ? findDef(id)?.login : undefined;
     // A160：自定义 Logo 只挂**有值**的；缺字段 = 用内置 icon，与老响应兼容。
     const logoUrl = getAgentLogoUrl(id);
     return {
       ...toAgentInfo(descriptor, status),
+      ...(localClaude ? { apiKeyOnly: false, authScope: 'claude-code', authScopeName: 'Claude Code 账号' } : {}),
       ...(sdkProvider && descriptor.kind === 'sdk' ? { sdkProvider } : {}),
       ...(login ? { login } : {}),
       ...(logoUrl ? { logoUrl } : {}),
@@ -469,15 +477,17 @@ class AgentRegistry {
 
       if (status.probeState === 'timeout') {
         // 超时标记不写 probedAt：下一轮仍应重试，不能被 5 分钟 TTL 冻住
-        this.statuses.set(id, withProbeOutcome(status));
+        this.storeProbeStatus(id, status);
         void live.then(real => {
-          this.statuses.set(id, withProbeOutcome(real));
+          if (this.providers.get(id) !== provider || this.statuses.get(id)?.probedAt !== status.probedAt) return;
+          this.storeProbeStatus(id, real);
           this.probedAt.set(id, Date.now());
         }).catch(() => {});
         return status;
       }
 
-      this.statuses.set(id, withProbeOutcome(status));
+      if (this.providers.get(id) !== provider) return status;
+      this.storeProbeStatus(id, status);
       this.probedAt.set(id, Date.now());
       return status;
     })().finally(() => {
@@ -551,6 +561,10 @@ class AgentRegistry {
     if (timer) clearTimeout(timer);
 
     const durationMs = Date.now() - started;
+    const healthFor = (probeStatus: AgentStatus): SingleProbeResult['health'] => {
+      const { status, diagnostic, canary } = toAgentInfo(provider.descriptor, this.statuses.get(id) ?? probeStatus);
+      return { status, diagnostic, canary };
+    };
 
     if (winner.kind === 'timeout') {
       const seconds = Math.max(1, Math.round(timeoutMs / 1000));
@@ -564,13 +578,13 @@ class AgentRegistry {
         probedAt: new Date().toISOString(),
       };
       // 只写目标 Agent；底层探测若后来返回，会以真实结果覆盖这条超时标记
-      const marked = withProbeOutcome(status);
-      this.statuses.set(id, marked);
+      const marked = this.storeProbeStatus(id, status);
       this.probedAt.set(id, Date.now());
       return {
         agentId: id,
         ok: false,
         status: marked,
+        health: healthFor(marked),
         durationMs,
         probedAt: status.probedAt,
         reason: 'timeout',
@@ -584,6 +598,7 @@ class AgentRegistry {
       agentId: id,
       ok: reason !== 'timeout' && reason !== 'permission' && reason !== 'unknown',
       status,
+      health: healthFor(status),
       durationMs,
       probedAt: status.probedAt,
       ...(reason ? { reason } : {}),
@@ -619,6 +634,17 @@ class AgentRegistry {
    * @param force 忽略 TTL 强制重探
    */
   async probeAll(force = false): Promise<AgentInfo[]> {
+    if (!force && this.probePass) return this.probePass;
+    const pass = this.scanAgents(force);
+    this.probePass = pass;
+    try {
+      return await pass;
+    } finally {
+      if (this.probePass === pass) this.probePass = undefined;
+    }
+  }
+
+  private async scanAgents(force: boolean): Promise<AgentInfo[]> {
     // 首轮全量探测让窗口先 idle 5 秒，别和首帧/首批消息抢进程资源。
     // 显式 force（用户在设置里点「重新探测」）不等。
     if (!force && !this.probedOnce) {
@@ -711,9 +737,9 @@ class AgentRegistry {
     for (const id of timedOut) {
       const prev = this.statuses.get(id);
       // 不写 probedAt：下一轮还会重试；这一轮只保证「能继续发」
-      this.statuses.set(
+      this.storeProbeStatus(
         id,
-        withProbeOutcome({
+        {
           ...(prev ?? {}),
           availability: 'unknown',
           installed: prev?.installed ?? false,
@@ -722,22 +748,38 @@ class AgentRegistry {
             (prev?.message ? `上一次结果：${prev.message}` : ''),
           probeState: 'timeout',
           probedAt: new Date().toISOString(),
-        } as AgentStatus)
+        } as AgentStatus
       );
     }
     return { timedOut };
   }
 
-  /**
-   * P1：记录一次真实健康度检测（canary）的状态。
-   *
-   * 为什么独立成方法而不是让 canary.ts 直接改 statuses：与 recordError
-   * 同一条纪律——状态缓存只能经注册表的写入口变更。checking 会被后续
-   * 探测覆盖（探测是状态的本体），canary 完成时再写回来，可接受。
-   */
+  private storeProbeStatus(id: string, status: AgentStatus): AgentStatus {
+    const previous = this.statuses.get(id);
+    // 成功创建 ACP 会话后，较早的登录或 Google 连接失败已经失效。
+    const confirmedSession = status.availability === 'ready' &&
+      (status.credentialVerified || findDef(id)?.acp?.probeSession);
+    const staleFailure = (diagnostic?: Diagnostic) => confirmedSession && diagnostic && diagnostic.at <= status.probedAt &&
+      (diagnostic.class === 'auth_missing' || diagnostic.class === 'auth_expired' || (id === 'antigravity' && diagnostic.class === 'network'));
+    const next = {
+      ...withProbeOutcome(status),
+      lastCanary: staleFailure(previous?.lastCanary?.diagnostic) ? undefined : previous?.lastCanary,
+      lastDiagnostic: staleFailure(previous?.lastDiagnostic) ? undefined : previous?.lastDiagnostic,
+    };
+    this.statuses.set(id, next);
+    return next;
+  }
+
   recordCanary(id: string, entry: CanaryState): void {
-    const prev = this.statuses.get(id);
-    if (!prev) return;
+    if (!this.providers.has(id)) return;
+    const prev = this.statuses.get(id) ?? unknownStatus();
+    const previousCheck = prev.lastCanary;
+    if (entry.state === 'checking' && previousCheck) {
+      const diagnostic = previousCheck.state === 'ok'
+        ? { class: 'ok' as const, at: previousCheck.at, source: 'canary' as const }
+        : previousCheck.diagnostic;
+      entry = { ...entry, diagnostic };
+    }
     this.statuses.set(id, { ...prev, lastCanary: entry });
   }
 
@@ -755,7 +797,7 @@ class AgentRegistry {
     const diagClass = isAcpSessionTimeout(message)
       ? 'degraded'
       : classified === 'auth_expired'
-        ? authDiagnosticFor(prev.availability === 'ready')
+        ? authDiagnosticFor(prev.availability === 'ready', message)
         : classified;
     this.statuses.set(id, {
       ...prev,
@@ -763,7 +805,7 @@ class AgentRegistry {
       lastDiagnostic: {
         class: diagClass,
         at: new Date().toISOString(),
-        detail: message.slice(0, 300),
+        detail: appendFailureAdvice(id, message.slice(0, 300)),
         source: 'runtime',
       },
     });
@@ -783,22 +825,52 @@ class AgentRegistry {
    * 拼接在适配器各自的提示词组装处（顺序仍保持「用户人设 → 项目记忆 → 语言」）。
    * 调用方显式传 `'auto'`（群聊编排的内部阶段）时不覆盖。
    */
+  supportsIsolatedReview(id: string): boolean {
+    const provider = this.providers.get(id);
+    return provider instanceof HttpAdapter || provider instanceof CodexSdkAdapter;
+  }
+
   stream(id: string, ctx: SendContext): AsyncIterable<AgentEvent> | null {
     const provider = this.providers.get(id);
-    if (!provider) return null;
+    if (!provider || (ctx.isolatedReview && !this.supportsIsolatedReview(id))) return null;
     // 用前校验：每个会话第一次发消息时做一次（只读本地文件，不发网络请求）。
     // 失败会写回名册，界面上的绿点会在下一次刷新时撤回。
     this.validateCredentialOnce(id, provider, ctx.sessionId);
-    const source = provider.send({
+    const localFiles = provider.descriptor.kind !== 'http'
+      && (provider.descriptor.capabilities.includes('tools') || provider.descriptor.eventCapabilities?.includes('tool') === true)
+      && !ctx.conversationOnly
+      && (!ctx.allowedTools || ctx.allowedTools.includes('file') || ctx.allowedTools.includes('tools'));
+    const request: SendContext = ctx.isolatedReview ? {
+      sessionId: ctx.sessionId, prompt: ctx.prompt, model: ctx.model, signal: ctx.signal, isolatedReview: true,
+    } : {
       ...ctx,
+      prompt: ctx.goodMotion ? withGoodMotion(ctx.prompt, localFiles) : ctx.prompt,
       systemPrompt: withUserIdentity(ctx.systemPrompt),
       answerLanguage: ctx.answerLanguage ?? loadAnswerLanguage(),
-    });
+    };
     // C3 / 1.1c：全通道首字护栏（外层兜底）。只守首字前，超时交给 turn-runner
     // 的既有 catch/finish 发 error + run_end。CLAB_REGISTRY_FIRST_TOKEN_GUARD=0
     // 可整体关闭（回退=去掉这一层）；阈值沿用 FirstTokenGuard 的 120s 默认值。
-    if (process.env.CLAB_REGISTRY_FIRST_TOKEN_GUARD === '0') return source;
-    return withFirstTokenGuard(source);
+    const guarded = process.env.CLAB_REGISTRY_FIRST_TOKEN_GUARD === '0' ? provider.send(request)
+      : withFirstTokenGuard(signal => provider.send({ ...request, signal }), { signal: request.signal });
+    return ctx.sessionId?.startsWith('canary:') ? guarded : this.observeResponse(id, provider, guarded);
+  }
+
+  private async *observeResponse(id: string, provider: AgentProvider, stream: AsyncIterable<AgentEvent>): AsyncIterable<AgentEvent> {
+    let answered = false;
+    let failed = false;
+    for await (const event of stream) {
+      if (event.type === 'error') failed = true;
+      if (event.type === 'text' && event.content.trim()) answered = true;
+      if (event.type === 'done' && answered && !failed && this.providers.get(id) === provider) {
+        const prev = this.statuses.get(id) ?? unknownStatus();
+        this.statuses.set(id, {
+          ...prev,
+          lastDiagnostic: { class: 'ok', source: 'runtime', at: new Date().toISOString() },
+        });
+      }
+      yield event;
+    }
   }
 
   /**
@@ -822,7 +894,7 @@ class AgentRegistry {
     try {
       const refreshed = provider.refreshCredential();
       if (!refreshed) return;
-      this.statuses.set(id, withProbeOutcome(refreshed));
+      this.storeProbeStatus(id, refreshed);
       this.probedAt.set(id, Date.now());
     } catch (err) {
       // 校验是附加保护，失败不能挡住用户发消息

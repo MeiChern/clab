@@ -223,10 +223,10 @@ export function WorkspaceBrowser() {
           disabled={!nav.canGoBack}
           title="后退"
           aria-label="后退"
-          className="flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:opacity-40"
+          className="tc-icon-btn size-8 shrink-0 disabled:opacity-40"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
-          <ArrowLeft size={14} />
+          <ArrowLeft aria-hidden="true" />
         </button>
         <button
           type="button"
@@ -234,20 +234,20 @@ export function WorkspaceBrowser() {
           disabled={!nav.canGoForward}
           title="前进"
           aria-label="前进"
-          className="flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:opacity-40"
+          className="tc-icon-btn size-8 shrink-0 disabled:opacity-40"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
-          <ArrowRight size={14} />
+          <ArrowRight aria-hidden="true" />
         </button>
         <button
           type="button"
           onClick={() => void reload()}
           title="刷新"
           aria-label="刷新"
-          className="flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="tc-icon-btn size-8 shrink-0"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
-          <RotateCw size={13} className={nav.loading ? 'animate-spin' : undefined} />
+          <RotateCw aria-hidden="true" className={nav.loading ? 'motion-safe:animate-spin' : undefined} />
         </button>
 
         <input
@@ -270,7 +270,7 @@ export function WorkspaceBrowser() {
           placeholder="http://localhost:5173"
           aria-label="预览地址"
           spellCheck={false}
-          className="min-w-0 flex-1 rounded-md px-2 py-1 text-caption outline-none"
+          className="min-w-0 flex-1 rounded-md px-2 py-1 text-secondary outline-none"
           style={{
             backgroundColor: 'var(--tc-hover-chrome)',
             color: 'var(--td-text-color-primary)',

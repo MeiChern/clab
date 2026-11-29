@@ -76,7 +76,7 @@ function at(...seg: string[]): string {
  */
 export const TARGETS: readonly TargetSpec[] = [
   // ── 有技能目录的 9 个 ──────────────────────────────────────────────
-  { agentId: 'claude', label: 'claude', skillsDir: at('.claude', 'skills'), mode: 'prompt', note: '有技能目录；OPC 侧走 claude-sdk 提示词注入' },
+  { agentId: 'claude', label: 'claude', skillsDir: at('.claude', 'skills'), mode: 'prompt', note: '有技能目录。Clab 通过 Claude SDK 传入共享技能' },
   { agentId: 'qoder', label: 'qoder', skillsDir: at('.qoder', 'skills'), mode: 'flag', note: '技能走 --plugin-dir、MCP 走 --mcp-config（P2/P5 已接通）' },
   { agentId: 'qoder-cn', label: 'qoder-cn', skillsDir: at('.qoder-cn', 'skills'), mode: 'flag', note: '与 qoder 同构：--plugin-dir + --mcp-config（P2/P5 已接通）' },
   { agentId: 'gemini', label: 'gemini', skillsDir: at('.gemini', 'skills'), mode: 'unsupported', note: '只能读它自己的目录；官方 skills link 会写 ~/.gemini，违反零写入' },
@@ -84,7 +84,7 @@ export const TARGETS: readonly TargetSpec[] = [
   { agentId: 'cursor', label: 'cursor', skillsDir: at('.cursor', 'skills'), mode: 'unsupported', note: '有目录，未查到外部挂载接口' },
   { agentId: 'opencode', label: 'opencode', skillsDir: at('.opencode', 'skills'), mode: 'unsupported', note: '有目录，未查到外部挂载接口' },
   { agentId: 'zcode', label: 'zcode', skillsDir: at('.zcode', 'skills'), mode: 'unsupported', note: '有目录，无 --model 类外部接口' },
-  { agentId: 'workbuddy', label: 'workbuddy', skillsDir: at('.workbuddy', 'skills'), mode: 'prompt', note: '有技能目录；OPC 侧走腾讯 SDK 提示词注入' },
+  { agentId: 'workbuddy', label: 'workbuddy', skillsDir: at('.workbuddy', 'skills'), mode: 'prompt', note: '有技能目录。Clab 通过腾讯 SDK 传入共享技能' },
   /* 共享目录：`~/.agents/skills` 不是某一个 Agent 的私有目录，本机 ZCode /
      其它 CLI 会直接读它（agently-mail 就装在这里）。单独列一行，来源才能如实指向
      「共享」，而不是被误记到某一个 Agent 名下。 */
@@ -219,7 +219,7 @@ export const MATRIX_STATES: readonly MatrixStateMeta[] = [
     rank: 1,
     available: true,
     tone: 'ok',
-    hint: '该 Agent 目录里没有这一份，但发消息时会把技能清单与路径注入它的提示词（正文镜像在 OPC 自己的数据目录里，不动它的目录）',
+    hint: 'Clab 发消息时会附带共享技能的清单和路径。技能副本保存在 Clab 的数据目录。',
   },
   {
     state: 'sealed',
@@ -235,7 +235,7 @@ export const MATRIX_STATES: readonly MatrixStateMeta[] = [
     rank: 3,
     available: false,
     tone: 'brand',
-    hint: '该 Agent 有启动参数类通道：OPC 启动它时会用 --plugin-dir 把这份技能挂上去（不写它的目录）',
+    hint: 'Clab 启动该 Agent 时可通过 --plugin-dir 加载这份技能。',
   },
   {
     state: 'local-only',

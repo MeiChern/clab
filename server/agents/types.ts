@@ -17,12 +17,14 @@ import type { EventSource } from '../../shared/blocks.js';
 import type { EventCapability, CapabilityProfile } from '../../shared/capabilities.js';
 import type { PermissionDecision, PermissionOption } from '../../shared/permissions.js';
 import type { Provenance } from '../../shared/provenance.js';
+import type { TurnProviderReceipt } from '../../shared/turn-provider-receipt.js';
 
 /** 统一事件流。与模板 SSE 契约一一对应。 */
 export type AgentEvent =
   | {
       type: 'init';
       sessionId: string;
+      receipt?: Partial<TurnProviderReceipt>;
       model?: string;
       resumeToken?: string | null;
       /**
@@ -124,7 +126,7 @@ export type AgentEvent =
    * 显示成 $12000。同类字段必须各就各位，否则统计功能本身就是假数据。
    */
   | { type: 'done'; durationMs?: number; cost?: number; tokens?: number }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; httpStatus?: number; providerCode?: string }
   /**
    * 原生事件旁路（A111）。
    *
@@ -317,7 +319,7 @@ export interface AgentInstall {
   pkg?: string;
   /** 逐字命令，用于展示与复制 */
   command?: string;
-  /** 官方下载/文档页，必须 https 且域名在 `INSTALL_HOSTS` 白名单里 */
+  /** 官方下载页或 API 接入文档，必须为 HTTPS 且使用 `INSTALL_HOSTS` 中的域名。 */
   url?: string;
   /** 执行该命令的前置条件（用于界面如实提示「本机缺 Node」这类信息） */
   requires?: 'node' | 'powershell' | 'none';
@@ -431,6 +433,8 @@ export interface AgentDescriptor {
   authScope?: string;
   /** 账号体系的官方叫法。例：`腾讯云账号`、`Kimi 开放平台 API Key`。 */
   authScopeName?: string;
+  /** 此接入使用 API Key，即使 Agent 运行在本地 CLI 或 SDK 中。 */
+  apiKeyOnly?: boolean;
   /**
    * 运行时请求打到哪些主机（不含协议）。
    *
@@ -499,6 +503,15 @@ export interface AgentStatus {
   installed: boolean;
   /** 可执行文件绝对路径 */
   binaryPath?: string;
+  /** 独立 CLI 可以存在，但 Clab 尚未找到接入要求的 SDK。 */
+  sdkMissing?: true;
+  transport?: 'cli';
+  /** 找到的厂商桌面程序。可调用的运行时仍由 installed 表示。 */
+  desktopInstallations?: { name: string; path: string }[];
+  /** 厂商桌面端保存的登录标记，独立于当前接入通道的认证。 */
+  desktopSignedIn?: boolean;
+  /** 厂商命令或握手已确认当前接入通道的凭据可用。 */
+  credentialVerified?: true;
   /** 版本号 */
   version?: string;
   /** 面向用户的状态说明（兼容旧消费者；新 UI 优先读下面两个字段） */
@@ -589,7 +602,7 @@ import type { ScenarioTool } from '../../shared/scenarios.js';
 import type { AnswerLanguage } from '../../shared/answer-language.js';
 // P0 诊断分类学契约：可用性联合类型的本体 + 到诊断的映射都在 shared，
 // 前后端共用同一份（防漂移纪律，见 AgentAvailability 注释）。
-import type { ProbeAvailability, Diagnostic, CanaryState } from '../../shared/diagnostics.js';
+import type { ProbeAvailability, Diagnostic, DiagnosticClass, CanaryState } from '../../shared/diagnostics.js';
 import { availabilityToDiagnostic } from '../../shared/diagnostics.js';
 export type { ProbeAvailability };
 export type { PermissionMode, PermissionSupport, ToolWhitelistSupport } from '../../shared/types.js';
@@ -651,6 +664,7 @@ export interface AgentInfo extends AgentDescriptor {
   login?: {
     command: string;
     args?: string[];
+    acpMethodId?: string;
     note?: string;
     checkedAt: string;
     checkedFrom: string;
@@ -669,6 +683,10 @@ export interface SendContext {
   sessionId: string;
   /** 用户输入 */
   prompt: string;
+  /** 当前用户消息以 /good-motion 显式选用共享技能。 */
+  goodMotion?: boolean;
+  /** 当前用户明确要求查会话历史，且已为此 Agent 开启主动检索。 */
+  historySearchTool?: boolean;
   /** 系统提示词（并非所有 CLI 都支持，不支持则拼进 prompt） */
   systemPrompt?: string;
   /**
@@ -696,6 +714,10 @@ export interface SendContext {
   memoryCwd?: string;
   /** 指定模型 */
   model?: string;
+  /** Interpret a conversation against the supplied application state, without network tools. */
+  conversationOnly?: boolean;
+  /** A one-shot model request for material-only review, with no tools or context injection. */
+  isolatedReview?: boolean;
   /**
    * 推理/思考强度（档位值，如 `low` / `xhigh`）。
    *
@@ -726,6 +748,8 @@ export interface SendContext {
   inputFormat?: 'text' | 'stream-json';
   /** 权限模式，映射到各 CLI 的审批参数 */
   permissionMode?: PermissionMode;
+  /** Enable the provider's web search for the research retrieval phase. */
+  liveWebSearch?: boolean;
   /**
    * 场景声明的工具白名单（**排他**语义）。
    *
@@ -751,6 +775,8 @@ export interface AgentProvider {
   send(ctx: SendContext): AsyncIterable<AgentEvent>;
   /** 中止某个会话正在进行的调用 */
   abort(sessionId: string): void;
+  /** 释放这个会话的厂商上下文。调用者须先确认会话空闲。 */
+  resetSession?(sessionId: string): void;
   /**
    * 回应一次 permission_request。
    * 只有可能产生该事件的适配器需要实现（目前是 SdkAdapter）。
@@ -802,40 +828,51 @@ export function toAgentInfo(
         inputModes: ['text/plain'],
         outputModes: capability === 'image' ? ['text/plain', 'image/*'] : ['text/plain'],
       }));
-  // P0/P1：诊断契约的唯一出口。三条事实按 **at 取最新**：
-  //   canary（真实检测）> 运行期失败 > 探测派生——「最新」是唯一诚实的
-  //   优先级，任何固定顺序都会出现「真实调用刚失败，名册还挂着旧 OK」。
-  // canary OK 时顺手清掉比它旧的运行期坏消息（更新的好消息顶掉旧坏消息）。
   const candidates: Diagnostic[] = [];
   const canary = status.lastCanary;
-  if (canary && canary.state !== 'checking') {
-    if (canary.state === 'failed' && canary.diagnostic) {
-      candidates.push({ ...canary.diagnostic, source: 'canary' });
-    }
-    if (canary.state === 'ok') {
-      const last = status.lastDiagnostic;
-      if (last && Date.parse(last.at) <= Date.parse(canary.at)) {
-        delete (status as AgentStatus).lastDiagnostic;
-      }
-    }
+  if (canary?.diagnostic && canary.diagnostic.class !== 'unknown' && canary.diagnostic.class !== 'degraded') {
+    candidates.push(canary.diagnostic);
   }
+  if (canary && canary.state === 'ok') candidates.push({ class: 'ok', at: canary.at, source: 'canary' });
   if (status.lastDiagnostic) candidates.push(status.lastDiagnostic);
-  candidates.push({
+  const probe: Diagnostic = {
     class: availabilityToDiagnostic(status.availability),
     at: status.probedAt,
-    source: 'probe' as const,
+    source: 'probe',
     ...(status.lastError ? { detail: status.lastError } : {}),
-  });
+  };
+  // 握手、PATH 和本地凭据的启发式结果不能覆盖真实调用。
+  // 明确的本地障碍（例如已卸载）仍可否定较早的成功。
+  const inconclusive = probe.class === 'ok' || probe.class === 'unknown' ||
+    status.probeState === 'timeout' || status.probeState === 'probe-failed';
+  if (!candidates.length || !inconclusive) candidates.push(probe);
   candidates.sort((a, b) => (b.at > a.at ? 1 : b.at < a.at ? -1 : 0));
   const diagnostic = candidates[0]!;
   return {
     ...descriptor,
     skills,
-    status,
+    status: diagnostic.source === 'probe' ? status : {
+      ...status,
+      availability: CALL_AVAILABILITY[diagnostic.class],
+      probeState: undefined,
+      lastError: diagnostic.detail,
+    },
     diagnostic,
     ...(canary ? { canary: { state: canary.state, at: canary.at } } : {}),
   };
 }
+
+const CALL_AVAILABILITY: Record<DiagnosticClass, AgentStatus['availability']> = {
+  ok: 'ready',
+  auth_missing: 'needs-auth',
+  auth_expired: 'needs-auth',
+  quota: 'unknown',
+  network: 'unreachable',
+  binary_broken: 'needs-setup',
+  not_installed: 'needs-setup',
+  degraded: 'unknown',
+  unknown: 'unknown',
+};
 
 /** 未探测时的初始状态 */
 export function unknownStatus(): AgentStatus {

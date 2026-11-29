@@ -14,12 +14,12 @@
  * | 腾讯 SDK        | ✅   | 同上（WorkBuddy / CodeBuddy） |
  * | CLI · qoder     | ✅   | `--mcp-config`（复用扩展分发的同类机制），argv 含 `mcp__kb__search` |
  * | CLI · qoder-cn  | ✅   | 与 qoder 同构 |
- * | ACP（Hermes）   | ✅   | `session/new` 的 `mcpServers` |
+ * | 支持恢复会话的 ACP | ✅ | 按当前轮权限重新绑定 `mcpServers` |
  * | CLI · claude    | ⚠️   | 仅在非双向模式给 `--allowedTools`；双向模式靠 can_use_tool 放行 |
- * | Codex SDK       | ❌   | 该 SDK 没有 MCP 注入面，只享受首轮自动注入 |
- * | HTTP 型         | ❌   | 豆包 / Kimi / 自定义（商汤等）没有 function calling，只享受自动注入 |
+ * | Codex SDK       | ❌   | 由宿主根据本轮用户请求提供检索结果 |
+ * | HTTP 型         | ❌   | 由宿主根据本轮用户请求提供检索结果 |
  *
- * 不具备工具面的通道**不会**收到假的工具声明：宁可只用自动注入，
+ * 不具备工具面的通道直接使用宿主提供的片段，
  * 也不要在 prompt 里写「你可以调用 kb.search」而实际调不到。
  */
 
@@ -60,15 +60,8 @@ export const EVIDENCE_TOOL_MAX_PER_TURN = 6;
 /** 放行用的工具全名：宿主对点号的转义口径不统一，两种都放 */
 export const KB_MCP_ALLOWED_TOOL_IDS = [
   'mcp__kb__kb.search',
+  'mcp__kb__kb_search',
   'mcp__kb__search',
-  'mcp__kb__evidence.search',
-  'mcp__kb__evidence_search',
-  'mcp__kb__evidence.verify',
-  'mcp__kb__evidence_verify',
-  'mcp__kb__evidence.paper',
-  'mcp__kb__evidence_paper',
-  'mcp__kb__knowledge.query',
-  'mcp__kb__knowledge_query',
 ] as const;
 export const KB_MCP_TOOL_PREFIX = 'mcp__kb__';
 export const KB_MCP_SESSION_ENV = 'CLAB_KB_SESSION_ID';
@@ -129,6 +122,7 @@ export function kbMcpServerSpec(sessionId?: string, agentId?: string): KbMcpServ
   const launch = resolveKbMcpLaunch();
   const env: Record<string, string> = {
     CLAB_DATA_DIR: dataDirPath,
+    CLAB_KB_TOOL_SCOPE: 'history',
     // Electron 二进制以 Node 模式跑脚本；普通 node 进程里该变量无副作用
     ELECTRON_RUN_AS_NODE: '1',
     ...launch.env,
@@ -145,12 +139,13 @@ const KB_MCP_CONFIG_AGENTS = new Set(['qoder', 'qoder-cn', 'claude']);
  * 该 Agent 的通道是否具备主动检索的工具面。
  *
  * 与「开关是否打开」是两件事：这里回答「能不能」，开关回答「要不要」。
- * Codex SDK / HTTP 型没有 MCP 注入面，只享受首轮自动注入。
+ * Codex SDK / HTTP 和无法按轮重绑 MCP 的 ACP 由宿主提供按需检索结果。
  */
 export function kbToolSupported(def: AgentDefinition): boolean {
   const kind = def.descriptor.kind;
   if (kind === 'http' || kind === 'mock') return false;
-  if (kind === 'acp') return true;
+  // ACP 在 session/new 时固定 MCP。只有能恢复会话的通道可在回合间换配置。
+  if (kind === 'acp') return def.acp?.resumeSessions === true;
   if (kind === 'sdk') {
     const provider = def.sdk?.provider ?? 'tencent';
     return provider !== 'codex' && provider !== 'opencode';
@@ -757,6 +752,7 @@ function knowledgeQueryDefinition() {
 export function runKbMcpStdioServer(): void {
   const sessionId = process.env[KB_MCP_SESSION_ENV];
   const agentId = process.env[KB_MCP_AGENT_ENV];
+  const historyOnly = process.env.CLAB_KB_TOOL_SCOPE === 'history';
   const out = (payload: unknown) => {
     process.stdout.write(`${JSON.stringify(payload)}\n`);
   };
@@ -794,7 +790,7 @@ export function runKbMcpStdioServer(): void {
 
       case 'tools/list':
         reply(req.id, {
-          tools: [
+          tools: historyOnly ? [toolDefinition()] : [
             toolDefinition(),
             evidenceSearchDefinition(),
             evidenceVerifyDefinition(),
@@ -807,6 +803,10 @@ export function runKbMcpStdioServer(): void {
       case 'tools/call': {
         const params = (req.params ?? {}) as { name?: unknown; arguments?: unknown };
         const toolName = String(params.name ?? '');
+        if (historyOnly && toolName !== KB_MCP_TOOL_NAME) {
+          reply(req.id, { content: [{ type: 'text', text: '本轮工具仅支持检索会话历史。' }], isError: true });
+          return;
+        }
         const isEvidenceTool =
           toolName === EVIDENCE_SEARCH_TOOL_NAME ||
           toolName === EVIDENCE_VERIFY_TOOL_NAME ||

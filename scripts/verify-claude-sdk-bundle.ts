@@ -114,6 +114,11 @@ ok(
 
     // 去重
     ok(new Set(c2).size === c2.length, '候选路径无重复');
+
+    const windowsNpmRoot = path.join(tmp, 'Roaming', 'npm', 'node_modules');
+    const c3 = claudeSdkEntryCandidates({ cwd, globalRoot: null, windowsNpmRoot });
+    ok(c3[0] === path.join(windowsNpmRoot, CLAUDE_SDK_PACKAGE, 'sdk.mjs'),
+      '桌面进程拿不到 npm root 时仍查找 Windows 全局 SDK');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

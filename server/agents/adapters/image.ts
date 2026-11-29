@@ -7,7 +7,7 @@
  * text / tool 的语义污染掉（前端会多出一个「空气泡」再被图片覆盖）。
  * 所以这里单独定义一个小得多的 ImageProvider 契约。
  *
- * 本模块**只做 HTTP**，不碰文件系统、不碰数据库：
+ * 本模块读取本机生图配置并发起 HTTP 调用：
  *   - 落盘缓存在 `server/image-store.ts`（CogView 返回的是带签名的临时 URL）
  *   - 落库在 HTTP 层（`/api/image`）
  * 这样它可以被单独验证 —— 注入 `fetchImpl` 即可完全离线跑断言。
@@ -20,6 +20,8 @@
  *   - 合法尺寸：1024x1024 / 1344x768 / 768x1344 / 1440x720 / 1024x1536；
  *     `auto` 会被拒（`code 1214 size参数不合法`）。
  */
+
+import { readImageSettings } from '../../image-settings.js';
 
 /** CogView 实测可用的尺寸（`auto` 会被 1214 拒绝，故不列入） */
 export type ImageSize = '1024x1024' | '1344x768' | '768x1344' | '1440x720' | '1024x1536';
@@ -108,7 +110,7 @@ const COGVIEW_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/images/generation
  * 「明明配了却报未登录」的假阴性（与 opencode 的 authEnvs 同一教训）。
  */
 export function resolveCogViewApiKey(): string | undefined {
-  const key = process.env.ZHIPU_API_KEY || process.env.GLM_API_KEY;
+  const key = readImageSettings().apiKey || process.env.ZHIPU_API_KEY?.trim() || process.env.GLM_API_KEY;
   return key && key.trim() ? key.trim() : undefined;
 }
 
@@ -157,7 +159,7 @@ export class CogViewProvider implements ImageProvider {
       return {
         availability: 'needs-auth',
         message:
-          '未配置智谱密钥。请设置环境变量 ZHIPU_API_KEY 或 GLM_API_KEY 后重启应用（获取地址：open.bigmodel.cn）。',
+          '未配置智谱 API Key。请在 Clab「设置 → 生图」中配置。',
         models: [...this.models],
         defaultModel: this.defaultModel,
         sizes: IMAGE_SIZES,
@@ -183,7 +185,7 @@ export class CogViewProvider implements ImageProvider {
     const apiKey = resolveCogViewApiKey();
     if (!apiKey) {
       throw new ImageGenerationError(
-        '未配置智谱密钥（ZHIPU_API_KEY / GLM_API_KEY），无法生图',
+        '未配置智谱 API Key。请在 Clab「设置 → 生图」中配置。',
         'auth'
       );
     }

@@ -1,12 +1,29 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ChatMarkdown } from '@tdesign-react/chat';
+import katex, { type KatexOptions } from 'katex';
 import { useSmoothText } from '../hooks/useSmoothText';
 import { stripEmoji } from '../utils/plainText';
 import { useTranslation } from '../i18n';
-import { chartOf, planAnswer, type AnswerSegment } from '../answer/renderPlan';
+import { answerImagePath, chartOf, normalizeAnswerMarkdown, planAnswer, readAnswerDocument, sanitizeHttpUrl, type AnswerSegment } from '../answer/renderPlan';
+import { CHAT_IMAGE_PATH, chatImageFile } from '../../shared/markdown-image';
 // 2026-11-21：dev-server 回环 URL 自动预览（用户拍板「首现即开」→ 右侧工作区）
 import { autoOpenLoopbackPreview, firstLoopbackUrl } from '../answer/linkRouter';
 import { AnswerChartCard, AnswerCodeCard, AnswerEvidence, AnswerLinkCards, AnswerTableCard } from './AnswerCards';
+import { AnswerVideo } from './AnswerVideo';
+import { ChatImageGallery, type ChatImage } from './ChatImageGallery';
+import '../answer/reading.css';
+import { decorateKbText, KB_INLINE_CSS, useKbAnswerReferences } from './kb/KbAnswerCitations';
+
+const MARKDOWN_OPTIONS = {
+  externals: {
+    katex: {
+      renderToString: (source: string, options: KatexOptions) => katex.renderToString(source, {
+        ...options, output: 'mathml', trust: false, maxExpand: 100, maxSize: 32,
+      }),
+    },
+  },
+  engine: { syntax: { mathBlock: { engine: 'katex' }, inlineMath: { engine: 'katex' }, codeBlock: { copyCode: false } } },
+};
 
 /**
  * A3：给每个片段一个**内容稳定**的 key。
@@ -28,6 +45,15 @@ function segmentKeys(segments: AnswerSegment[]): string[] {
     switch (seg.kind) {
       case 'md':
         base = `md:${mdCount++}`;
+        break;
+      case 'figure':
+        base = `figure:${seg.source}`;
+        break;
+      case 'image-gallery':
+        base = `image-gallery:${seg.images[0]?.source}`;
+        break;
+      case 'video':
+        base = `video:${seg.source}`;
         break;
       case 'links':
         base = `links:${seg.items[0]?.url ?? ''}`;
@@ -94,7 +120,62 @@ div[data-type='codeBlock']:last-child {
  * app 侧没有能只命中 codeBlock wrapper 的 ::part 选择器（part 按标签名加），
  * 所以同样走影子根注入；幂等标记与 FLUSH_TAIL 的通道独立（后者随末段增删）。
  */
-const CODEBLOCK_MARGIN_CSS = `div[data-type='codeBlock'] { margin-bottom: 0 !important; }`;
+const MARKDOWN_LAYOUT_CSS = `
+div[data-type='codeBlock'] { margin-bottom: 1em !important; display:block; max-width:100%; }
+div[data-type='codeBlock']:has(.tc-md-code-header) {
+  border: 1px solid var(--md-code-border); border-radius: 8px; overflow: hidden;
+  background: var(--md-code-bg);
+}
+div[data-type='codeBlock']:last-child { margin-bottom: 0 !important; }
+.tc-md-code-header {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding: 0.25rem 0.5rem 0.25rem 0.8rem;
+  border-bottom: 1px solid var(--md-code-border);
+  color: var(--td-text-color-secondary); font: 500 0.75rem/1.4 var(--font-sans, system-ui);
+}
+.tc-md-code-copy {
+  padding: 0.32rem 0.48rem; border: 0; border-radius: 5px;
+  color: inherit; background: transparent; cursor: pointer; font: inherit;
+}
+.tc-md-code-copy:hover { background: var(--tc-fill-hover); color: var(--td-text-color-primary); }
+.tc-md-code-copy:focus-visible, pre:focus-visible, .Cherry-Math:focus-visible {
+  outline: 2px solid var(--td-brand-color); outline-offset: -2px;
+}
+div[data-type='codeBlock'] pre {
+  border:0; border-radius:0; margin:0; padding:0.8rem; background:transparent; white-space:pre;
+  font: 0.8125rem/1.62 var(--font-mono, monospace);
+}
+div[data-type='codeBlock'] pre :is(code, .token) {
+  background:transparent; border:0; padding:0; font: inherit; white-space:inherit;
+}
+pre .token:is(property, keyword, boolean, number, tag, constant) {
+  color: color-mix(in srgb, var(--td-brand-color) 68%, var(--td-text-color-primary)) !important;
+}
+pre .token:is(string, attr-value, char) {
+  color: color-mix(in srgb, var(--td-success-color) 56%, var(--td-text-color-primary)) !important;
+}
+pre .token:is(comment, prolog, doctype) { color: var(--td-text-color-secondary) !important; }
+.Cherry-Math {
+  max-width:100%; overflow-x:auto; overflow-y:hidden; padding:0.45em 0 0.7em;
+  margin:0.3em 0 0.85em; color: var(--td-text-color-primary);
+  display:flex; justify-content:safe center;
+}
+.Cherry-Math > .katex { flex: none; }
+.Cherry-Math math { font-size:1.12em; }
+.Cherry-InlineMath { display:inline; white-space:nowrap; color:inherit; margin-inline:0.1em; }
+.Cherry-InlineMath math { font-size:1em; }
+blockquote > p:last-child { margin-block-end:0 !important; }
+li > p, p:has(code, a) { text-align: start !important; }
+li > p:last-child { margin-bottom: 0 !important; }
+li > :is(ul, ol) { margin-block: 0.2em 0 !important; }
+p + :is(h1, h2, h3, h4), :is(ul, ol, pre, blockquote) + :is(h1, h2, h3, h4) {
+  margin-top: 1.12em !important;
+}
+a, :not(pre) > code { overflow-wrap: anywhere; }
+:not(pre) > code { white-space: break-spaces; box-decoration-break: clone; }
+pre code { white-space: inherit; overflow-wrap: normal; }
+img { max-width: 100%; height: auto; }
+`;
 
 /**
  * 单个 markdown 片段的外壳。
@@ -110,8 +191,12 @@ const CODEBLOCK_MARGIN_CSS = `div[data-type='codeBlock'] { margin-bottom: 0 !imp
  * 监听挂在 shadowRoot 上而不是按钮上：Cherry 的按钮是**hover 时重建**的，
  * 挂在按钮上的监听下一次 hover 就丢了；影子根的生命周期跟着宿主走，稳定得多。
  */
-function MarkdownSegment({ text, flushTail }: { text: string; flushTail: boolean }) {
-  const { t } = useTranslation();
+function MarkdownSegment({ text, flushTail, answer = false }: { text: string; flushTail: boolean; answer?: boolean }) {
+  const { t, locale } = useTranslation();
+  const refs = useKbAnswerReferences();
+  const inlineRefs = answer ? refs : null;
+  const currentRefs = useRef(inlineRefs);
+  currentRefs.current = inlineRefs;
   const boxRef = useRef<HTMLDivElement>(null);
   const [flash, setFlash] = useState<{ top: number; right: number; ok: boolean } | null>(null);
   const flashTimer = useRef<number | null>(null);
@@ -123,7 +208,34 @@ function MarkdownSegment({ text, flushTail }: { text: string; flushTail: boolean
     if (!box) return;
 
     const bound = new WeakSet<ShadowRoot>();
-    const roots: Array<{ sr: ShadowRoot; handler: (event: Event) => void }> = [];
+    const roots: Array<{ sr: ShadowRoot; handler: (event: Event) => void; observer: MutationObserver }> = [];
+
+    const prepareBlocks = (sr: ShadowRoot) => {
+      if (currentRefs.current) decorateKbText(sr, currentRefs.current);
+      sr.querySelectorAll<HTMLElement>('div[data-type="codeBlock"]').forEach(block => {
+        const pre = block.querySelector('pre');
+        if (!pre) return;
+        const copyLabel = t('chat.answer.copyCode');
+        const existing = block.querySelector<HTMLButtonElement>('.tc-md-code-copy');
+        if (existing) {
+          if (existing.textContent !== copyLabel) existing.textContent = copyLabel;
+          return;
+        }
+        const language = [...pre.classList].find(name => name.startsWith('language-'))?.slice(9);
+        const header = document.createElement('div');
+        header.className = 'tc-md-code-header';
+        const label = document.createElement('span');
+        label.textContent = language && language !== 'text' && language !== 'none' ? language : t('chat.answer.code');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tc-md-code-copy';
+        button.textContent = copyLabel;
+        header.append(label, button);
+        pre.before(header);
+        pre.tabIndex = 0;
+      });
+      sr.querySelectorAll<HTMLElement>('.Cherry-Math:not([tabindex])').forEach(node => { node.tabIndex = 0; });
+    };
 
     const clearIcon = () => {
       if (iconUndo.current) {
@@ -166,7 +278,14 @@ function MarkdownSegment({ text, flushTail }: { text: string; flushTail: boolean
 
     const onClick = (event: Event, sr: ShadowRoot) => {
       const target = event.target as Element | null;
-      const btn = target?.closest?.('.cherry-copy-code-block');
+      const id = target?.closest<HTMLButtonElement>('button[data-kb-inline]')?.dataset.kbInline;
+      if (id && currentRefs.current?.numberById.has(id)) {
+        event.preventDefault();
+        event.stopPropagation();
+        currentRefs.current.open(id);
+        return;
+      }
+      const btn = target?.closest?.('.tc-md-code-copy, .cherry-copy-code-block');
       if (!btn) return;
 
       // Cherry 复制的是 `pre.innerText`；用同一份文本判断成败，复制结果不变
@@ -215,12 +334,14 @@ function MarkdownSegment({ text, flushTail }: { text: string; flushTail: boolean
       if (bound.has(sr)) return;
       bound.add(sr);
       const handler = (event: Event) => onClick(event, sr);
-      roots.push({ sr, handler });
+      const observer = new MutationObserver(() => prepareBlocks(sr));
+      observer.observe(sr, { childList: true, characterData: true, subtree: true });
+      roots.push({ sr, handler, observer });
       sr.addEventListener('click', handler, true);
       if (!sr.querySelector('style[data-tc-md-margin]')) {
         const marginStyle = document.createElement('style');
         marginStyle.setAttribute('data-tc-md-margin', '1');
-        marginStyle.textContent = CODEBLOCK_MARGIN_CSS;
+        marginStyle.textContent = MARKDOWN_LAYOUT_CSS + KB_INLINE_CSS;
         sr.appendChild(marginStyle);
       }
       if (flushTail && !sr.querySelector('style[data-tc-md-flush]')) {
@@ -229,6 +350,7 @@ function MarkdownSegment({ text, flushTail }: { text: string; flushTail: boolean
         style.textContent = FLUSH_TAIL_CSS;
         sr.appendChild(style);
       }
+      prepareBlocks(sr);
     };
 
     const scan = () => {
@@ -245,7 +367,10 @@ function MarkdownSegment({ text, flushTail }: { text: string; flushTail: boolean
 
     return () => {
       mo.disconnect();
-      roots.forEach(({ sr, handler }) => sr.removeEventListener('click', handler, true));
+      roots.forEach(({ sr, handler, observer }) => {
+        observer.disconnect();
+        sr.removeEventListener('click', handler, true);
+      });
       // flushTail 由真变假（后面又排上了表格卡等片段）时，末段留白要还回去
       box.querySelectorAll('t-chat-md-content').forEach(host => {
         host.shadowRoot?.querySelector('style[data-tc-md-flush]')?.remove();
@@ -256,11 +381,18 @@ function MarkdownSegment({ text, flushTail }: { text: string; flushTail: boolean
       }
       clearIcon();
     };
-  }, [flushTail]);
+  }, [flushTail, locale, t]);
+
+  useEffect(() => {
+    if (!answer) return;
+    boxRef.current?.querySelectorAll('t-chat-md-content').forEach(host => {
+      if (host.shadowRoot) decorateKbText(host.shadowRoot, inlineRefs);
+    });
+  }, [answer, inlineRefs]);
 
   return (
     <div ref={boxRef} className="relative min-w-0 max-w-full">
-      <ChatMarkdown content={text} />
+      <ChatMarkdown content={normalizeAnswerMarkdown(text)} options={MARKDOWN_OPTIONS} />
       {flash && (
         <span
           className="tc-copy-flash"
@@ -272,6 +404,46 @@ function MarkdownSegment({ text, flushTail }: { text: string; flushTail: boolean
       )}
     </div>
   );
+}
+
+/** 过程里的自然语言沿用 Markdown 排版，省去正式答案专用的证据和链接卡。 */
+export const TraceMarkdown = memo(function TraceMarkdown({ text }: { text: string }) {
+  return (
+    <div className="chat-markdown pf-process-markdown">
+      <MarkdownSegment text={text} flushTail />
+    </div>
+  );
+});
+
+export interface ArchivedFigureLocation {
+  key: string;
+  seq: number;
+}
+
+type ImageLocation = {
+  sessionId?: string | null;
+  messageId?: string;
+  manuscript?: boolean;
+  archive?: ArchivedFigureLocation;
+};
+
+function answerImage({ source, alt, note }: { source: string; alt: string; note?: string }, {
+  sessionId, messageId, manuscript = false, archive,
+}: ImageLocation): ChatImage {
+  const localPath = sessionId ? answerImagePath(source, manuscript) : null;
+  const directSource = sanitizeHttpUrl(source);
+  if (directSource) return { src: directSource, alt, note };
+  const request = /^\/api\/images\/[\w.-]+$/.test(source) ? source
+    : messageId && chatImageFile(source) ? `${CHAT_IMAGE_PATH}?${new URLSearchParams({ messageId, source })}`
+    : sessionId && localPath ? `/api/fs/raw?${new URLSearchParams({ sessionId, path: localPath })}`
+    : archive ? `/api/library/conversations/${encodeURIComponent(archive.key)}/figure?${
+      new URLSearchParams({ seq: String(archive.seq), source })}` : undefined;
+  return { request, alt, note };
+}
+
+export function AnswerFigure({ figure, ...location }: ImageLocation & { figure: Extract<AnswerSegment, { kind: 'figure' }> }) {
+  return <ChatImageGallery standalone images={[answerImage(figure, location)]}
+    caption={figure.caption && <MarkdownSegment text={figure.caption} flushTail />} />;
 }
 
 /**
@@ -322,6 +494,9 @@ function AnswerMarkdownImpl({
   streaming,
   cwd,
   at,
+  sessionId,
+  messageId,
+  archive,
 }: {
   text: string;
   streaming: boolean;
@@ -329,15 +504,20 @@ function AnswerMarkdownImpl({
   cwd?: string | null;
   /** 消息时间（证据块摘要里的「时间」），没有就不显示 */
   at?: string;
+  sessionId?: string | null;
+  messageId?: string;
+  archive?: ArchivedFigureLocation;
 }) {
-  const plain = stripEmoji(text);
+  const answer = useMemo(() => readAnswerDocument(text), [text]);
+  const plain = stripEmoji(answer.text);
   const { shown, settling } = useSmoothText(plain, streaming);
   // 收尾追赶期间仍按「流式」规划分段：正文还没揭示完，不能提前把
   // 未闭合的表格/列表当成已收尾的结构（否则会闪一下卡片再变回去）
   const planStreaming = streaming || settling;
   const segments = useMemo(
-    () => planAnswer(planStreaming ? trimTrailingEmptyFence(shown) : shown, { streaming: planStreaming }),
-    [shown, planStreaming]
+    () => planAnswer(planStreaming ? trimTrailingEmptyFence(shown) : shown,
+      { streaming: planStreaming, figures: true, videos: !!messageId, imageLinks: !!(messageId || archive) }),
+    [shown, planStreaming, messageId, archive]
   );
   // 2026-11-21 用户拍板「回环 URL 首现即开」：正在增长的正文里首次稳定出现
   // dev-server 地址（1.5s 不再变化）→ 自动在右侧工作区浏览器打开。只在正在
@@ -354,14 +534,24 @@ function AnswerMarkdownImpl({
     <div
       className="chat-markdown min-w-0 max-w-full"
       data-answer-markdown
+      data-answer-document={answer.document ? 'true' : undefined}
       data-answer-streaming={streaming ? '1' : '0'}
       data-revealed={shown.length}
-      data-emoji-stripped={plain.length !== text.length ? '1' : '0'}
+      data-emoji-stripped={plain.length !== answer.text.length ? '1' : '0'}
       data-answer-segments={segments.length}
     >
       {segments.map((seg, idx) => {
         const key = keys[idx];
         switch (seg.kind) {
+          case 'figure':
+            return <AnswerFigure key={`${key}:${sessionId ?? archive?.key ?? ''}`} figure={seg} sessionId={sessionId}
+              messageId={messageId} manuscript={answer.manuscript} archive={archive} />;
+          case 'image-gallery':
+            return <ChatImageGallery key={key} title={seg.title} images={seg.images.map(image =>
+              answerImage(image, { sessionId, messageId, manuscript: answer.manuscript, archive }))} />;
+          case 'video':
+            return messageId && <AnswerVideo key={`${messageId}:${key}`} messageId={messageId}
+              source={seg.source} label={seg.label} note={seg.note} />;
           case 'links':
             return <AnswerLinkCards key={key} items={seg.items} />;
           case 'evidence':
@@ -400,6 +590,7 @@ function AnswerMarkdownImpl({
               <MarkdownSegment
                 key={key}
                 text={seg.text}
+                answer
                 /* 只有整条回答的**最后一段**才吃掉末段留白：中间片段后面还跟着
                    表格卡 / 证据卡，保留 16px 才有可能读的块间距。 */
                 flushTail={idx === segments.length - 1}

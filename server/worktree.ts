@@ -74,18 +74,22 @@ const GIT_TIMEOUT_MS = 30_000;
  * 会把部分消息翻成中文——虽然 A244 之后判定不再依赖文案，但日志一致性
  * 仍值得钉死，成本为零。Git for Windows 不带 .mo，此项对它无感。
  */
-const GIT_ENV = { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' };
+const GIT_ENV = { ...process.env, LC_ALL: 'C', LANGUAGE: 'C', GIT_TERMINAL_PROMPT: '0' };
 
-export function git(args: string[], cwd: string): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+export function git(args: string[], cwd: string, input?: string, timeout = GIT_TIMEOUT_MS): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise(resolve => {
-    execFile(
+    const child = execFile(
       'git',
       args,
-      { cwd, timeout: GIT_TIMEOUT_MS, windowsHide: true, maxBuffer: 8 * 1024 * 1024, env: GIT_ENV },
+      { cwd, timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024, env: GIT_ENV },
       (err, stdout, stderr) => {
         resolve({ ok: !err, stdout: stdout?.toString() ?? '', stderr: stderr?.toString() ?? '' });
       }
     );
+    if (input !== undefined) {
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(input, 'utf8');
+    }
   });
 }
 
@@ -96,7 +100,7 @@ export async function isGitWorkTree(dir: string): Promise<boolean> {
 }
 
 /** 检出根目录：数据目录下的 worktrees/<群短 id>。残留可发现、可手动管理 */
-function worktreeRootOf(sessionId: string): string {
+export function worktreeRootOf(sessionId: string): string {
   const shortId = sessionId.replace(/[^a-zA-Z0-9]/g, '').slice(-8) || randomUUID().slice(0, 8);
   return path.join(dataDirPath, 'worktrees', shortId);
 }
@@ -163,6 +167,7 @@ export interface WorktreeSlot {
   dir: string;
   /** 专用分支名，汇合后删除；冲突/失败/中止时保留 */
   branch: string;
+  baseCommit?: string;
 }
 
 export interface WorktreeBatch {
@@ -185,7 +190,8 @@ export interface WorktreeBatch {
 export async function createWorktrees(
   baseDir: string,
   agentIds: string[],
-  sessionId: string
+  sessionId: string,
+  recovered = new Map<string, WorktreeSlot>(),
 ): Promise<WorktreeBatch> {
   const root = worktreeRootOf(sessionId);
   const hadLeftovers = await pathExists(root);
@@ -195,19 +201,21 @@ export async function createWorktrees(
     sessionId,
     baseDir,
     root,
-    slots: new Map(),
+    slots: new Map(recovered),
     failures: [],
     hadLeftovers,
   };
 
   for (const agentId of agentIds) {
+    if (batch.slots.has(agentId)) continue;
     // 冲突的分支名是「成员名 + 随机」：同群同名成员重跑也不撞旧分支
     const key = `${agentId}-${randomUUID().slice(0, 6)}`.replace(/[^a-zA-Z0-9-]/g, '');
     const dir = path.join(root, key);
     const branch = `clab/wt/${key}`;
     const r = await git(['worktree', 'add', '-b', branch, dir, 'HEAD'], baseDir);
     if (r.ok) {
-      batch.slots.set(agentId, { agentId, dir, branch });
+      const head = await git(['rev-parse', 'HEAD'], dir);
+      batch.slots.set(agentId, { agentId, dir, branch, baseCommit: head.ok ? head.stdout.trim() : undefined });
       await hydrateWorktree(baseDir, dir);
     } else {
       batch.failures.push({
@@ -224,6 +232,10 @@ export type MergeOutcome =
   | { kind: 'clean'; files: 0 }
   | { kind: 'conflict'; files: string[]; branch: string; dir: string }
   | { kind: 'failed'; reason: string };
+
+export function worktreeArgs(args: string[]) {
+  return [...args, '--', ...HYDRATE_EXCLUDES];
+}
 
 /**
  * 汇合一个成员的产出。必须**串行**调用（同一主区并发 merge 会互相踩 index）。

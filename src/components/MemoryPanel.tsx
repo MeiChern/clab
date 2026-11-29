@@ -1,43 +1,15 @@
+import { CompactButton } from './CompactButton';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Textarea, MessagePlugin, Input, Select } from 'tdesign-react';
+import { Button, Textarea, MessagePlugin, Input } from 'tdesign-react';
+import { EnumSelect } from './EnumSelect';
 import { InfoHint } from './InfoHint';
 import { useTranslation } from '../i18n';
 import { api } from '../api';
 
-/**
- * 记忆（A38）—— Hermes 式四层记忆的设置面板。
- *
- * 三个可编辑/可检索的入口：核心记忆 MEMORY.md、用户画像 USER.md、技能 skills/。
- * 第四个入口 L4（FTS5 全文索引）不是给人编辑的，是给「检索框」用的。
- *
- * ## A98：作用域切换
- *
- * 面板顶部多了一个「作用域」选择器：全局（所有项目）或某个具体项目。
- * 选项目之后，核心记忆与技能编辑的是**那个项目自己的那份**，
- * 保存时带上 `scope=project`。
- *
- * 两条边界刻意保留：
- * - **用户画像始终是全局的**，选项目时不禁用但明确标注 —— 它描述「这个人」，
- *   给每个项目复制一份只会让用户维护几份互相矛盾的自我描述。
- * - **技能列表分开显示**，不做「全局 + 项目」的合并视图。合并之后「删除」
- *   到底删哪一份是说不清的（后端会先删项目层再回落到全局），
- *   用户点两次才删掉，还以为界面坏了。
- */
-
+/** 编辑和检索核心记忆及全局用户画像。核心记忆可按项目切换。 */
 interface MemoryStats {
-  coreTokens: number;
   coreBudget: number;
-  userTokens: number;
   userBudget: number;
-  skillCount: number;
-  skillTokens: number;
-  indexedDocs: number;
-}
-
-interface SkillBrief {
-  name: string;
-  title: string;
-  tokens: number;
 }
 
 interface MemoryHit {
@@ -50,12 +22,8 @@ interface MemoryHit {
 
 /** A98：项目记忆的作用域统计 */
 interface ProjectStats {
-  key: string;
   exists: boolean;
-  coreTokens: number;
   coreBudget: number;
-  skillCount: number;
-  skillTokens: number;
 }
 
 interface ProjectBrief {
@@ -69,74 +37,54 @@ export function MemoryPanel() {
   const { t, locale } = useTranslation();
   const [core, setCore] = useState('');
   const [user, setUser] = useState('');
-  const [skills, setSkills] = useState<SkillBrief[]>([]);
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState<'core' | 'user' | null>(null);
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<MemoryHit[]>([]);
-  const [editing, setEditing] = useState<string | null>(null);
-  const [draft, setDraft] = useState('');
-  /**
-   * A137：编辑器挂在技能列表**下方**，点行尾那颗 24 的「编辑」时，
-   * 它落进折叠线以下 —— 用户看到的唯一反应是底边多出一行渐隐的小字
-   * （截图实证：`正在编辑：demo-skill.md` 正好压在渐隐带上）。
-   * 点一下像没反应，这比尺寸不一致更糟。
-   *
-   * 不加 `smooth`：滚动动画与渐隐遮罩同时动会闪一下。
-   * 对齐方式用 `center` 而不是 `nearest` —— 原因见下面 effect 里的实测。
-   */
-  const editorRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    /**
-     * ⚠️ 两个坑，都是实测踩出来的：
-     *
-     * 1. **必须等一帧**。`autosize` 的 Textarea 在自己的 effect 里才把高度撑到
-     *    最终值，我们在同一个提交里调 `scrollIntoView`，量到的是撑开前的位置
-     *    —— 实测滚到 `scrollTop 236`，而最大可滚是 368，提交键仍留在
-     *    面板底下方 106px。
-     * 2. **对齐用 `center`，不能用 `nearest`**。`nearest` 认为「顶边已经露出
-     *    18px = 已经可见」，只滚 96px 就停。
-     */
-    if (!editing) return;
-    const id = requestAnimationFrame(() => {
-      editorRef.current?.scrollIntoView({ block: 'center' });
-    });
-    return () => cancelAnimationFrame(id);
-  }, [editing]);
+  const [searching, setSearching] = useState(false);
   // A98：作用域。'' = 全局；否则是项目的原始路径
   const [projects, setProjects] = useState<ProjectBrief[]>([]);
   const [projectPath, setProjectPath] = useState('');
   const [projectStats, setProjectStats] = useState<ProjectStats | null>(null);
-  const [globalSkillCount, setGlobalSkillCount] = useState(0);
+  const [loadedScope, setLoadedScope] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const readVersion = useRef(0);
+  const searchVersion = useRef(0);
+  const readUser = useRef(false);
+  const coreDrafts = useRef(new Map<string, string>());
 
   const isProject = !!projectPath;
+  const scopeReady = loadedScope === projectPath;
 
   const refresh = useCallback(async () => {
+    const version = ++readVersion.current;
+    setLoadFailed(false);
     try {
       const qs = projectPath ? `?cwd=${encodeURIComponent(projectPath)}` : '';
       const r = await api.get(`/api/memory${qs}`);
       const j = await r.json();
-      setUser(j.user ?? '');
-      setGlobalSkillCount((j.skills ?? []).length);
+      if (!r.ok) throw new Error(j.error);
+      if (version !== readVersion.current) return;
+      if (!readUser.current) {
+        setUser(j.user ?? '');
+        readUser.current = true;
+      }
+      setStats(j.stats ?? null);
       if (projectPath) {
-        // 项目作用域：核心记忆与技能都取项目那一份
-        setCore(j.project?.core ?? '');
+        setCore(coreDrafts.current.get(projectPath) ?? j.project?.core ?? '');
         setProjectStats(j.project?.stats ?? null);
-        setSkills(j.project?.skills ?? []);
-        setStats(j.project?.stats ?? null);
       } else {
-        setCore(j.core ?? '');
-        setSkills(j.skills ?? []);
-        setStats(j.stats ?? null);
+        setCore(coreDrafts.current.get('') ?? j.core ?? '');
         setProjectStats(null);
       }
+      setLoadedScope(projectPath);
     } catch {
-      MessagePlugin.error(t('settings.memory.readFailed'));
+      if (version === readVersion.current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (version === readVersion.current) setLoading(false);
     }
-  }, [projectPath, t]);
+  }, [projectPath]);
 
   // 项目列表只在挂载时拉一次：项目是「用过的目录」，不需要跟着记忆刷新
   useEffect(() => {
@@ -153,9 +101,11 @@ export function MemoryPanel() {
 
   useEffect(() => {
     void refresh();
+    return () => { readVersion.current++; searchVersion.current++; };
   }, [refresh]);
 
   const save = async (which: 'core' | 'user') => {
+    if (saving || !scopeReady) return;
     setSaving(which);
     try {
       // 画像永远写全局；核心记忆跟随当前作用域
@@ -169,8 +119,11 @@ export function MemoryPanel() {
       });
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || t('settings.memory.saveFailedShort'));
-      if (isProject) setProjectStats(j.projectStats ?? null);
-      else setStats(j.stats ?? null);
+      if (which === 'core') {
+        coreDrafts.current.delete(projectPath);
+        if (isProject) setProjectStats(j.projectStats ?? null);
+      }
+      setStats(j.stats ?? null);
       const over = which === 'core' ? j.core?.overBudget : j.user?.overBudget;
       if (over) {
         MessagePlugin.warning(
@@ -185,7 +138,7 @@ export function MemoryPanel() {
             : t('settings.memory.saved')
         );
       }
-      if (isProject) void refresh();
+      window.dispatchEvent(new Event('clab:memstore-refreshed'));
     } catch (e) {
       MessagePlugin.error((e as Error).message);
     } finally {
@@ -193,67 +146,34 @@ export function MemoryPanel() {
     }
   };
 
-  const scopeQs = projectPath ? `?cwd=${encodeURIComponent(projectPath)}` : '';
-
   const search = async () => {
     if (!query.trim()) {
       setHits([]);
       return;
     }
+    const version = ++searchVersion.current;
+    setSearching(true);
     try {
       const r = await api.post('/api/memory/search', {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           query,
           limit: 10,
+          includeSkills: false,
           // 选项目时搜「全局 + 该项目」；不选只搜全局（后端口径）
           cwd: projectPath || undefined,
         }),
       });
       const j = await r.json();
-      setHits(j.hits ?? []);
-      if (!(j.hits ?? []).length) MessagePlugin.info(t('settings.memory.noHits'));
+      if (version !== searchVersion.current) return;
+      if (!r.ok) throw new Error(j.error);
+      const memoryHits: MemoryHit[] = (j.hits ?? []).filter((hit: MemoryHit) => hit.kind !== 'skill');
+      setHits(memoryHits);
+      if (memoryHits.length === 0) MessagePlugin.info(t('settings.memory.noHits'));
     } catch {
-      MessagePlugin.error(t('settings.memory.searchFailed'));
-    }
-  };
-
-  const openSkill = async (name: string) => {
-    try {
-      const r = await api.get(`/api/memory/skills/${encodeURIComponent(name)}${scopeQs}`);
-      const j = await r.json();
-      setDraft(j.body ?? '');
-      setEditing(name);
-    } catch {
-      MessagePlugin.error(t('settings.memory.skillReadFailed'));
-    }
-  };
-
-  const saveSkill = async () => {
-    if (!editing) return;
-    try {
-      const r = await api.put(`/api/memory/skills/${encodeURIComponent(editing)}`, {
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ body: draft, cwd: projectPath || undefined }),
-      });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error || t('settings.memory.saveFailedShort'));
-      MessagePlugin.success(t('settings.memory.skillSaved'));
-      setEditing(null);
-      void refresh();
-    } catch (e) {
-      MessagePlugin.error((e as Error).message);
-    }
-  };
-
-  const removeSkill = async (name: string) => {
-    try {
-      await api.delete(`/api/memory/skills/${encodeURIComponent(name)}${scopeQs}`);
-      MessagePlugin.success(t('settings.memory.deleted'));
-      if (editing === name) setEditing(null);
-      void refresh();
-    } catch {
-      MessagePlugin.error(t('settings.memory.deleteFailed'));
+      if (version === searchVersion.current) MessagePlugin.error(t('settings.memory.searchFailed'));
+    } finally {
+      if (version === searchVersion.current) setSearching(false);
     }
   };
 
@@ -276,39 +196,18 @@ export function MemoryPanel() {
       <div
         className="mb-4 flex items-center gap-2 rounded-lg px-3 py-2"
         style={{
-          backgroundColor: 'color-mix(in srgb, var(--td-warning-color) 8%, transparent)',
-          border: '1px solid color-mix(in srgb, var(--td-warning-color) 28%, transparent)',
+          backgroundColor: 'var(--tc-surface-chrome)',
+          border: '1px solid var(--tc-edge-strong)',
         }}
         data-memory-injection-banner
       >
         <InfoHint
-          warn
           label={t('settings.memory.injectionHintLabel')}
           text={t('settings.memory.injectionHint')}
         />
-        <span className="text-secondary" style={{ color: 'var(--tc-warning-text)' }}>
+        <span className="text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
           {t('settings.memory.injectionBanner')}
         </span>
-      </div>
-
-      {/* 统计条 —— T2-4：删掉「核心记忆 0 / 800 token」，预算只在编辑器下方数一次 */}
-      <div
-        className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-1 rounded-lg px-3 py-2 text-xs"
-        style={{ backgroundColor: 'var(--td-bg-color-container)', color: 'var(--td-text-color-secondary)' }}
-      >
-        {isProject ? (
-          <>
-            <span>{t('settings.memory.projectSkillsCount', { n: projectStats?.skillCount ?? 0 })}</span>
-            <span>{t('settings.memory.projectSkillTokens', { n: projectStats?.skillTokens ?? 0 })}</span>
-            <span>{t('settings.memory.globalSkillsEffective', { n: globalSkillCount })}</span>
-          </>
-        ) : (
-          <>
-            <span>{t('settings.memory.skillsCount', { n: stats?.skillCount ?? 0 })}</span>
-            <span>{t('settings.memory.skillTokens', { n: stats?.skillTokens ?? 0 })}</span>
-            <span>{t('settings.memory.indexedCount', { n: stats?.indexedDocs ?? 0 })}</span>
-          </>
-        )}
       </div>
 
       {/* L1 核心记忆 */}
@@ -319,24 +218,29 @@ export function MemoryPanel() {
             {/* 英文的「Global (shared by all projects)」比中文长一半：给下拉多留 40px，
                 中文仍是 260px，不改变既有布局 */}
             <div style={{ width: locale === 'en' ? 300 : 260 }}>
-              <Select
+              <EnumSelect label={t('settings.memory.scopePlaceholder')} size="field"
                 value={projectPath}
-                onChange={v => {
-                  setProjectPath(String(v ?? ''));
-                  setEditing(null);
+                disabled={Boolean(saving)}
+                onChange={next => {
+                  readVersion.current++;
+                  searchVersion.current++;
+                  setProjectPath(next);
+                  setLoadedScope(null);
+                  setLoadFailed(false);
+                  setCore('');
                   setHits([]);
+                  setSearching(false);
                 }}
                 options={[
                   { label: t('settings.memory.scopeGlobal'), value: '' },
                   ...projects.map(p => ({
                     label: t('settings.memory.scopeProject', { name: p.name, n: p.sessionCount }),
-                    value: p.path,
+                    value: p.path, hint: p.path,
                   })),
                 ]}
-                placeholder={t('settings.memory.scopePlaceholder')}
               />
             </div>
-            {isProject && (
+            {isProject && scopeReady && (
               <span className="text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
                 {projectStats?.exists
                   ? t('settings.memory.projectHasMemory')
@@ -348,9 +252,14 @@ export function MemoryPanel() {
         <h3 className="mb-1 text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
           {isProject ? t('settings.memory.coreTitleProject') : t('settings.memory.coreTitleGlobal')}
         </h3>
+        {!scopeReady && <div className="mb-2 flex items-center gap-2 text-caption" role={loadFailed ? 'alert' : 'status'}>
+          {loadFailed ? t('settings.memory.readFailed') : t('settings.memory.loading')}
+          {loadFailed && <CompactButton variant="text" onClick={() => void refresh()}>{t('settings.memory.retry')}</CompactButton>}
+        </div>}
         <Textarea
           value={core}
-          onChange={v => setCore(String(v))}
+          disabled={!scopeReady || Boolean(saving)}
+          onChange={v => { const text = String(v); coreDrafts.current.set(projectPath, text); setCore(text); }}
           autosize={{ minRows: 6, maxRows: 16 }}
           placeholder={
             isProject
@@ -361,7 +270,7 @@ export function MemoryPanel() {
         <div className="mt-1 flex items-center justify-between">
           {counter(estimate(core), isProject ? (projectStats?.coreBudget ?? 800) : (stats?.coreBudget ?? 800))}
           {/* T2-3：按钮文案带作用域（只改文案 —— 保存目标仍由 save() 里的 scope 参数决定） */}
-          <Button variant="outline" loading={saving === 'core'} onClick={() => void save('core')}>
+          <Button variant="outline" disabled={!scopeReady || saving === 'user'} loading={saving === 'core'} onClick={() => void save('core')}>
             {isProject ? t('settings.memory.saveProject') : t('settings.memory.saveGlobal')}
           </Button>
         </div>
@@ -387,13 +296,14 @@ export function MemoryPanel() {
         </div>
         <Textarea
           value={user}
+          disabled={!scopeReady || Boolean(saving)}
           onChange={v => setUser(String(v))}
           autosize={{ minRows: 4, maxRows: 12 }}
           placeholder={t('settings.memory.userPlaceholder')}
         />
         <div className="mt-1 flex items-center justify-between">
           {counter(estimate(user), stats?.userBudget ?? 500)}
-          <Button variant="outline" loading={saving === 'user'} onClick={() => void save('user')}>
+          <Button variant="outline" disabled={!scopeReady || saving === 'core'} loading={saving === 'user'} onClick={() => void save('user')}>
             {t('settings.memory.save')}
           </Button>
         </div>
@@ -407,11 +317,11 @@ export function MemoryPanel() {
         <div className="flex items-center gap-2">
           <Input
             value={query}
-            onChange={v => setQuery(String(v))}
+            onChange={v => { searchVersion.current++; setSearching(false); setQuery(String(v)); setHits([]); }}
             placeholder={t('settings.memory.searchPlaceholder')}
             onEnter={() => void search()}
           />
-          <Button variant="outline" onClick={() => void search()}>
+          <Button variant="outline" disabled={!query.trim()} loading={searching} onClick={() => void search()}>
             {t('settings.memory.search')}
           </Button>
         </div>
@@ -430,78 +340,6 @@ export function MemoryPanel() {
               </li>
             ))}
           </ul>
-        )}
-      </section>
-
-      {/* L3 技能 */}
-      <section style={{ scrollMarginTop: 16 }}>
-        <div className="mb-2 flex items-center gap-2">
-          <h3 className="text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-            {isProject
-              ? t('settings.memory.skillsTitleProject', { n: skills.length })
-              : t('settings.memory.skillsTitleGlobal', { n: skills.length })}
-          </h3>
-          {isProject && globalSkillCount > 0 && (
-            <span className="text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {t('settings.memory.globalSkillsNote', { n: globalSkillCount })}
-            </span>
-          )}
-        </div>
-        {skills.length === 0 ? (
-          <p className="text-body" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            {isProject
-              ? t('settings.memory.noProjectSkills')
-              : t('settings.memory.noSkills')}
-          </p>
-        ) : (
-          <ul className="space-y-1">
-            {skills.map(s => (
-              <li
-                key={s.name}
-                className="flex items-center justify-between rounded-md px-3 py-2"
-                style={{ backgroundColor: 'var(--td-bg-color-container)' }}
-              >
-                <div className="min-w-0">
-                  <div className="truncate text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-                    {s.title}
-                  </div>
-                  <div className="text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                    {s.name} · {s.tokens} token
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {/* A137：技能列表**行内**动作，留 24。下面的「取消/保存技能」
-                      是编辑器提交档，走 32 —— 同一个文件里两档是故意的。 */}
-                  <Button size="small" variant="text" onClick={() => void openSkill(s.name)}>
-                    {t('settings.memory.edit')}
-                  </Button>
-                  <Button size="small" variant="text" onClick={() => void removeSkill(s.name)}>
-                    {t('settings.memory.delete')}
-                  </Button>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {editing && (
-          <div className="mt-2" ref={editorRef} data-memory-editor>
-            <div className="mb-1 text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {t('settings.memory.editing', { name: editing })}
-            </div>
-            <Textarea value={draft} onChange={v => setDraft(String(v))} autosize={{ minRows: 8, maxRows: 24 }} />
-            <div className="mt-1 flex justify-end gap-2">
-              {/* A137：这是编辑器**提交**那一档，跟上面 32 的 Textarea 走；
-                  列表行里那两颗「编辑/删除」（text 按钮、缩在行尾）才留 24。
-                  两者的区别是「跟输入框」还是「跟列表行」，不是按钮大小偏好。 */}
-              <Button variant="text" onClick={() => setEditing(null)}>
-                {t('settings.common.cancel')}
-              </Button>
-              <Button variant="outline" onClick={() => void saveSkill()}>
-                {t('settings.memory.saveSkill')}
-              </Button>
-            </div>
-          </div>
         )}
       </section>
     </div>

@@ -7,6 +7,7 @@
 
 /* ===== 主题变量 ===== */
 :root {
+  --tc-avatar-radius: 7px;
   /* Light Theme */
   --color-primary: 23 23 23;
   --color-primary-foreground: 255 255 255;
@@ -53,8 +54,7 @@ html, body, #root {
 }
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 
-    'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  font-family: var(--font-ui);
   /* A83：字重走令牌 —— 深色主题自动降一档（见 --tc-fw-body 的注释）。 */
   font-weight: var(--tc-fw-body);
   /* A83：等宽数字。界面里会**变**的数字（流式秒表、token 用量、字数、
@@ -173,19 +173,10 @@ select:focus-visible {
    * 浅色主题品牌色是深色 → 白字；深色主题品牌色**反转为浅灰** → 深字。
    * 各处写死 #fff 的话，深色主题下按钮会变成「浅灰底 + 白字」，几乎不可读。 */
   --tc-on-brand: #ffffff;
+  --tc-send-fill: #660874;
+  --tc-send-hover: #79178a;
+  --tc-send-active: #540661;
 
-  /* ── 应用 Logo（同人卦徽章）────────────────────────────────────────
-   *
-   * 纯黑白，**随主题反转**：浅色主题黑底白爻，深色主题白底黑爻。
-   * 反转是黑白方案的自然选择 —— 纯黑底贴在深色 rail(#1C1D1F) 上只剩
-   * 一圈轮廓，而 OS 图标那边没法翻（图标文件只有一套），于是用「黑底 +
-   * 白爻 + 一圈白描边」同时吃下两种桌面。界面里能翻，就翻过来保持对比度。
-   *
-   * 几何与生成管线：src/components/AppLogo.tsx + scripts/make-icons.mjs，
-   * 三处的契约由 scripts/verify-logo.mjs 断言。 */
-  --tc-logo-tile: #000000;
-  --tc-logo-mark: #ffffff;
-  
   /* 背景色 - 浅色模式 */
   --td-bg-color-page: #ffffff;
   --td-bg-color-container: #fafafa;
@@ -320,25 +311,8 @@ select:focus-visible {
    * 对应我们 #EEEEEE 的既有取值）。 */
   --tc-surface-raised-2: #f5f6f7;
   --tc-surface-raised-3: #eeeeee;
-  /**
-   * A95：右侧工作区（文件 / 浏览器 / 终端）的专用面。
-   *
-   * 它此前直接用 `--tc-surface-content` —— 和中间对话区**完全同色**，
-   * 两侧只靠 1px 分栏线分开。但这两块干的是不同的事（一边读一边写），
-   * 同色会让用户扫一眼分不出「光标现在在哪半边」。
-   *
-   * 取值刻意**只差一档**：浅色 #f7f7f5 对内容面 #ffffff 是 **ΔL\* 2.8**
-   * （对 chrome #f9fafb 只差 1.0，但两者从不相邻，无妨）。差太多会让右侧
-   * 看起来像「另一张纸贴上来」，而那正是本项目一直在避免的「色块拼贴」感；
-   * 差这一档再由 1px 分栏线一起交代，就足够分出「在读 / 在写」。
-   *
-   * 深色 #1c1d1f 对内容面 #151517 是 **ΔL\* 3.4**（比浅色那档大）——
-   * 暗底下小差异会被环境光吃掉，这是暗色主题的常规补偿。它与 chrome
-   * #1b1b1c 只差 0.5 L\*，同样不相邻。
-   *
-   * ⚠️ 玻璃态四处必须一起换（见 `html[data-clab-glass='1']`），
-   * 漏掉会让工作区在透明模式下变成唯一的不透明块。 */
-  --tc-surface-aside: #f7f7f5;
+  /* 工作区用中性底色，以明度区分工作区和聊天区。 */
+  --tc-surface-aside: #fcfcfc;
   /**
    * A92 曾把导航条单独排成「外框最外层」一档（浅色 #ececec / 深色 #232323），
    * 理由是「导航条和列表栏同为 chrome 时 ΔL* = 0，会被读成一整块灰」。
@@ -509,6 +483,8 @@ select:focus-visible {
    * `--tc-ink` 是「往哪个方向叠」的墨色：浅色下越靠前越暗（叠黑），
    * 深色下越靠前越亮（叠白）。一个令牌管两个方向，比值不用分两套维护。 */
   --tc-ink: #000000;
+  --kb-citation-ink: #694c83;
+  --kb-citation-fill: #f2eef5;
   --tc-layer-1: color-mix(in srgb, var(--tc-surface-content) 98.8%, var(--tc-ink));
   --tc-layer-2: color-mix(in srgb, var(--tc-surface-content) 97.6%, var(--tc-ink));
   --tc-layer-3: color-mix(in srgb, var(--tc-surface-content) 96.4%, var(--tc-ink));
@@ -624,11 +600,10 @@ select:focus-visible {
   --td-brand-color-8: #c6c6c6;
   /* 深色主题品牌色是浅灰 → 品牌底上的文字用深色 */
   --tc-on-brand: #171717;
-  /* 应用 Logo 反转：白底黑爻（理由见 :root 的 --tc-logo-* 注释）。
-   * 纯黑底在 #1C1D1F 的 rail 上只剩轮廓，深色下必须翻过来。 */
-  --tc-logo-tile: #ffffff;
-  --tc-logo-mark: #000000;
-  
+  --tc-send-fill: #9c5da7;
+  --tc-send-hover: #9d5ea8;
+  --tc-send-active: #914f9d;
+
   /* 背景色 - 深色模式
    * 2026-11-06：TDesign 的「控件填充面」跟着 `--tc-surface-raised` 抬到
    * #2c2c2e（参考图里输入面板 / 弹窗 / 未选卡片都是这一档），hover 再亮
@@ -727,11 +702,7 @@ select:focus-visible {
      仍取参考图的 #2C2C2E，避免为了弹窗把整界面再提亮一层。 */
   --tc-surface-raised-2: #353638;
   --tc-surface-raised-3: #3d3d3f;
-  /* A95：右侧工作区专用面（理由见 :root 的 --tc-surface-aside）。
-     深色取 #1c1d1f：对内容面 #151517 是 ΔL* 4.1，对 chrome #1b1b1c 只差
-     0.5 L*（两者不相邻），「内容 → 工作区」的递进方向不变。
-     这个面在参考图里没有对应物，保持原值不动。 */
-  --tc-surface-aside: #1c1d1f;
+  --tc-surface-aside: #1c1c1c;
   /* 导航条 = 外框最外层：与框架面同值（说明见上面的层级注释）。 */
   --tc-surface-rail: #1b1b1c;
   /* A75：与浅色同一套三档（见 :root 的 --tc-fill-* 说明）。
@@ -756,6 +727,8 @@ select:focus-visible {
    * 同一个「靠前一级」在两个主题下是同一个明度步长，切换主题时层级
    * 关系不会忽然变强或变弱。 */
   --tc-ink: #ffffff;
+  --kb-citation-ink: #d0b9e2;
+  --kb-citation-fill: #39323f;
   /* 描边比浅色略重：深色下低 alpha 的白比低 alpha 的黑更容易被「吃掉」，
    * 4.5% 白在 #121212 上几乎不可见，5.5% 才勉强顶得住。
    * 2026-11-06：底色换成参考图的 #151517 后，这两档各抬一档
@@ -825,6 +798,17 @@ select:focus-visible {
   --text-title-lg: 16px;  /* 页面标题 */
   --text-page: 17px;      /* 顶部大标题 */
 
+  --font-ui: system-ui, 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
+  --td-font-family: var(--font-ui);
+  --td-font-family-medium: var(--font-ui);
+  --tc-type-reading-size: 15px;
+  --tc-type-reading-line: 1.72;
+  --tc-type-composer-line: 22px;
+  --tc-icon-inline: 14px;
+  --tc-icon-action: 16px;
+  --tc-icon-nav: 20px;
+  --tc-icon-stroke: 1.75;
+
   /* 空态大标题（A133）。
    *
    * 只有「新对话页」的欢迎标题用它 —— 那是全应用唯一一个「一屏只有一句话」
@@ -874,7 +858,7 @@ select:focus-visible {
 
   --tc-type-item-size: var(--text-body-lg);        /* 14px：条目主标签 */
   --tc-type-item-line: 20px;
-  --tc-type-item-weight: 500;
+  --tc-type-item-weight: 700;
   --tc-type-item-tracking: 0;
   --tc-type-item-color: var(--td-text-color-primary);
 
@@ -1255,6 +1239,29 @@ select:focus-visible {
   -webkit-app-region: no-drag;
 }
 
+.tc-pane-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--td-text-color-secondary);
+  cursor: pointer;
+}
+
+.tc-pane-button--label { gap: 4px; padding-inline: 8px; font-size: var(--text-caption); }
+.tc-pane-button:hover { background: var(--tc-hover-chrome); color: var(--td-text-color-primary); }
+.tc-pane-button:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: -2px; }
+[data-titlebar-history]:disabled { background: transparent; color: var(--td-text-color-disabled); cursor: default; }
+
+@media (pointer: coarse) {
+  .tc-pane-button { min-width: 44px; min-height: 44px; }
+  [data-titlebar] .tc-pane-button { min-height: 36px; }
+}
+
 /* 拖动左侧栏宽度期间（SidebarResizer 在 body 上挂 data-resizing）。
    手柄只有 5px，指针一偏就划到列表文字上，整页变成蓝色选区；顺带把光标
    统一成 col-resize —— 指针跑到消息区上方时，光标不该变回箭头。
@@ -1509,6 +1516,82 @@ svg.t-icon {
   box-shadow: inset 0 0 0 1px var(--tc-edge-strong);
 }
 
+.tc-task-section {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0.9rem 0.625rem 0.3rem;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--td-text-color-secondary);
+}
+
+.tc-task-section:first-child {
+  margin-top: 0.5rem;
+}
+
+.tc-task-section::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--tc-divider);
+}
+
+.tc-task-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.tc-conversation-row {
+  position: relative;
+}
+
+.tc-conversation-row-actions {
+  position: absolute;
+  inset-block-start: 5px;
+  inset-inline-end: 6px;
+  display: flex;
+  gap: 2px;
+  color: var(--td-text-color-secondary);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--duration-fast) var(--ease-tencent);
+}
+
+.tc-conversation-row-actions button {
+  width: 26px;
+  height: 26px;
+}
+
+.tc-conversation-row-actions button[aria-disabled='true'] {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.tc-conversation-row:is(:hover, :has(:focus-visible)) .tc-conversation-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.tc-conversation-row:is(:hover, :has(:focus-visible)) .tc-conversation-row-time {
+  display: none;
+}
+
+.tc-conversation-row:is(:hover, :has(:focus-visible)) .tc-conversation-row-heading {
+  padding-inline-end: 52px;
+}
+
+@media (hover: none) {
+  .tc-conversation-row .tc-conversation-row-actions { opacity: 1; pointer-events: auto; }
+  .tc-conversation-row .tc-conversation-row-time { display: none; }
+  .tc-conversation-row .tc-conversation-row-heading { padding-inline-end: 52px; }
+}
+
+@container (max-width: 620px) {
+  .tc-chat-header-agent {
+    display: none;
+  }
+}
+
 /* A222 / UI 收口：选中态只靠**底色**说话，不再加左侧竖线。
  *
  * 旧实现给 `.tc-list-item.is-active` 和设置分区的 `aria-current` 各画一条
@@ -1583,6 +1666,79 @@ svg.t-icon {
   color: var(--td-text-color-primary);
 }
 
+:is(.tc-icon-btn, .tc-pane-button, .kb-icon-btn, .tc-nav-control, .tc-btn-brand, .tc-btn-secondary) > svg.lucide {
+  width: var(--tc-control-glyph, var(--tc-icon-action));
+  height: var(--tc-control-glyph, var(--tc-icon-action));
+  flex-shrink: 0;
+  stroke-width: var(--tc-icon-stroke);
+}
+
+.tc-nav-control { --tc-control-glyph: var(--tc-icon-nav); }
+:is(.tc-pane-button--label, .tc-btn-brand, .tc-btn-secondary) { --tc-control-glyph: var(--tc-icon-inline); }
+
+.t-button.tc-btn-compact {
+  --tc-compact-control-height: 28px;
+  height: var(--tc-compact-control-height);
+  min-height: var(--tc-compact-control-height);
+  padding-inline: 9px;
+  font-size: var(--text-secondary);
+  line-height: var(--leading-normal);
+}
+
+.t-button.tc-btn-compact:is(.t-button--shape-circle, .t-button--shape-square) {
+  width: var(--tc-compact-control-height);
+  padding-inline: 0;
+}
+
+.tc-btn-compact :is(svg.lucide, .t-icon) {
+  width: var(--tc-icon-inline);
+  height: var(--tc-icon-inline);
+  font-size: var(--tc-icon-inline);
+  stroke-width: var(--tc-icon-stroke);
+}
+
+.tc-btn-compact:focus-visible {
+  outline: 2px solid var(--td-brand-color);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .t-button.tc-btn-compact { --tc-compact-control-height: 44px; }
+}
+
+.tc-chat-failure {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  width: min(100%, 34rem);
+  padding: 13px 14px;
+  border: 1px solid var(--tc-edge-strong);
+  border-radius: 10px;
+  background: var(--tc-surface-chrome, var(--tc-surface-content));
+}
+
+.tc-chat-failure-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  background: var(--tc-fill-hover);
+  color: var(--td-text-color-secondary);
+}
+
+.tc-chat-failure-content { min-width: 0; }
+.tc-chat-failure-copy strong { color: var(--td-text-color-primary); font-size: 14px; font-weight: 650; }
+.tc-chat-failure-copy p { margin: 2px 0 0; color: var(--td-text-color-secondary); font-size: 13px; line-height: 1.5; }
+.tc-chat-failure-actions { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.tc-chat-failure-actions :is(.tc-btn-brand, .tc-btn-secondary) { min-height: 32px; }
+.tc-chat-failure-details { margin-top: 6px; color: var(--td-text-color-secondary); font-size: 12px; }
+.tc-chat-failure-details summary { display: flex; align-items: center; gap: 3px; width: fit-content; min-height: 24px; cursor: pointer; list-style: none; }
+.tc-chat-failure-details summary::-webkit-details-marker { display: none; }
+.tc-chat-failure-details[open] summary svg { transform: rotate(90deg); }
+.tc-chat-failure-details pre { max-height: 10rem; margin: 4px 0 0; padding: 8px; overflow: auto; border-radius: 5px; background: var(--tc-fill-hover); white-space: pre-wrap; overflow-wrap: anywhere; }
+
 /* 有底色的图标按钮：初始就有一层浅底，hover 时加深而不是变淡。
    「详情」这类次要入口需要一点存在感，纯透明按钮会被忽略。
    ⚠️ 这里**不能**换成 --tc-fill-hover：它的底是 #f5f5f5，叠一层 0.06 黑
@@ -1611,21 +1767,7 @@ svg.t-icon {
   text-wrap: balance;
 }
 
-/* 2026-11-27 / Designeer 参考：微标签（10px 大写、宽字距）。
-   只做分区眉标与卡片弱标题，不参与正文层级；颜色永远用 placeholder 档，
-   避免和主标题抢注意力。 */
-.tc-eyebrow {
-  font-size: 10px;
-  line-height: 10px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  white-space: nowrap;
-  color: var(--td-text-color-placeholder);
-}
-
-/* 主区空态：用一层极淡的工程网格 + 中心光晕把“空白”变成有质感的工作台，
-   而不是一张纯白画布。伪元素不进入 DOM，A37 的「无图标/无段落」闸门仍成立。 */
+/* 主区空态的淡网格和中心光晕。 */
 .tc-empty-stage {
   position: relative;
   isolation: isolate;
@@ -1683,10 +1825,9 @@ h4 {
   color: var(--tc-type-title-color);
 }
 
-/* 语义层级第 3 档（14 / 20 / 500）：条目主标签。
-   落点见 TitleBar 的应用名（它覆盖颜色为 secondary，只借字号/字重）。
-   原先是「继承外壳的 13px」—— 参考图里应用名与列表条目同属第 3 档。 */
+/* 桌面标题栏产品名：系统字族，14 / 20 / 700。 */
 .tc-type-item {
+  font-family: var(--font-ui);
   font-size: var(--tc-type-item-size);
   line-height: var(--tc-type-item-line);
   font-weight: var(--tc-type-item-weight);
@@ -1917,34 +2058,6 @@ h4 {
   --td-bg-color-container-active: var(--tc-surface-raised-3);
 }
 
-/* 下拉浮层：settings-select.css 写的是 `--td-bg-color-container`（#1c1c1c），
-   在升档后的面板上反而比面板更暗，违反「浮层不低于面板」。这里只抬到
-   raised 档（与面板同值、不低于），选项的 hover / 选中分别走 raised-2/3，
-   仍然保持「hover < 选中」。 */
-[data-settings-panel] .clab-select__panel {
-  background-color: var(--tc-surface-raised);
-}
-
-/* A115：TDesign Dialog（动态工作流弹窗）也吃同一套立体透明阴影。
-   `!important` 是必要的 —— TDesign 的 `.t-dialog` 自己写了实色底与
-   `--td-shadow-2`，优先级与这里同级，不加 important 会被它盖掉。
-   遮罩换成 `--tc-mask-soft`：TDesign 默认那层 50% 黑配上半透明面板，
-   会让整个弹窗区域比周围暗一块，立体感反而没了。 */
-.workflow-dialog .t-dialog {
-  background-color: var(--tc-glass-bg) !important;
-  border: 1px solid var(--tc-glass-border) !important;
-  box-shadow:
-    var(--tc-dialog-shadow),
-    inset 0 1px 0 var(--tc-dialog-edge-top),
-    inset 0 -1px 0 var(--tc-dialog-edge-bottom) !important;
-  -webkit-backdrop-filter: blur(var(--tc-glass-blur)) saturate(var(--tc-glass-saturate)) !important;
-  backdrop-filter: blur(var(--tc-glass-blur)) saturate(var(--tc-glass-saturate)) !important;
-}
-
-.workflow-dialog .t-dialog__mask {
-  background-color: var(--tc-mask-soft) !important;
-}
-
 /* =====================================================================
    应用本体玻璃（窗口级透视）
 
@@ -2014,7 +2127,7 @@ html[data-clab-glass='1'] {
   --tc-surface-raised: rgb(255 255 255 / var(--clab-raised-alpha, 0.878));
   /* A95：工作区跟着内容面一起透（同 alpha）—— 它本来就是内容面的近邻，
      透明度不同步会让两块在玻璃态下一块透一块不透。 */
-  --tc-surface-aside: rgb(247 247 245 / var(--clab-content-alpha, 0.82));
+  --tc-surface-aside: rgb(252 252 252 / var(--clab-content-alpha, 0.82));
   /* A92：导航条同档透明，只换基色。2026-11-06 起与框架面同值
      （#f9fafb），用同一个 chrome alpha，否则玻璃态下导航条与列表的
      「透多少」会不一致，接缝更明显。 */
@@ -2155,24 +2268,6 @@ html[data-clab-glass='1'] {
   --td-bg-color-component-disabled: rgb(0 0 0 / 0.04);
 }
 
-/* 用户气泡：品牌色实心，但跟着透明度走 —— 只到 0.65 为止。
- *
- * 为什么这里要写死品牌色的 rgb 而不是用 `var(--td-brand-color)`：
- * CSS 变量本身不带 alpha 通道，没法给它「套一层 alpha」。要么用
- * `rgb(from ...)` 相对色语法（Electron 44 支持，但老内核会整条失效），
- * 要么在这里把两个主题的品牌色各写一遍。品牌色只有两个值（#1f1f1f /
- * #e5e5e5），写两行比赌内核版本稳。
- *
- * 下限 0.65 的理由见 uiPrefs.ts 的 BUBBLE_ALPHA_FLOOR：白字压在 0.5 以下
- * 的深色气泡上会掉到 3.6:1。界面可以彻底透明，**自己说的话不行**。 */
-html[data-clab-glass='1'] .tc-bubble-user {
-  background-color: rgb(31 31 31 / var(--clab-bubble-alpha, 1));
-}
-
-html[data-clab-glass='1'].dark .tc-bubble-user {
-  background-color: rgb(229 229 229 / var(--clab-bubble-alpha, 1));
-}
-
 html[data-clab-glass='1'].dark {
   /* 2026-11-06：基色与不透明模式的三层同值（#1b1b1c / #151517 / #2c2c2e），
      否则玻璃模式与普通模式的层级会分叉 —— 这是 uiux-tokens 里
@@ -2181,7 +2276,7 @@ html[data-clab-glass='1'].dark {
   --tc-surface-content: rgb(21 21 23 / var(--clab-content-alpha, 0.84));
   --tc-surface-raised: rgb(44 44 46 / var(--clab-raised-alpha, 0.878));
   /* A95：工作区跟着内容面一起透（同 alpha），理由同浅色玻璃处。 */
-  --tc-surface-aside: rgb(28 29 31 / var(--clab-content-alpha, 0.84));
+  --tc-surface-aside: rgb(28 28 28 / var(--clab-content-alpha, 0.84));
   /* A92：导航条同档透明，只换基色（与框架面同值，见表面层级注释） */
   --tc-surface-rail: rgb(27 27 28 / var(--clab-chrome-alpha, 0.72));
   --tc-glass-bg: rgb(38 38 38 / var(--clab-overlay-alpha, 0.9));
@@ -2294,6 +2389,27 @@ html[data-clab-glass='1'].dark .t-message,
 html[data-clab-glass='1'].dark .t-notification {
   -webkit-backdrop-filter: blur(14px) saturate(150%);
   backdrop-filter: blur(14px) saturate(150%);
+}
+
+.t-popup.chat-choice-popup {
+  animation: none;
+  transition: none;
+}
+
+.t-popup.chat-choice-popup[class*="--animation"][class*="enter"] {
+  visibility: visible;
+  opacity: 1;
+}
+
+.t-popup.chat-choice-popup[class*="--animation"][class*="leave"] {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+html[data-clab-glass] .chat-choice-popup .t-popup__content {
+  background: var(--tc-surface-raised);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 /* ── 跟随鼠标的光斑（A25）───────────────────────────────────────────────
@@ -2651,6 +2767,22 @@ html[data-clab-glass='1'].dark .tc-btn-brand:hover:not(:disabled) {
 
 html[data-clab-glass='1'].dark .tc-btn-brand:active:not(:disabled) {
   background-image: linear-gradient(rgb(255 255 255 / 0.18), rgb(255 255 255 / 0.18));
+}
+
+.tc-btn-brand.tc-send-button:enabled {
+  --td-brand-color: var(--tc-send-fill);
+  --td-brand-color-hover: var(--tc-send-hover);
+  --td-brand-color-active: var(--tc-send-active);
+  --tc-solid: var(--tc-send-fill);
+  --tc-on-brand: #fff;
+}
+
+html[data-clab-glass='1'] .tc-btn-brand.tc-send-button:hover:enabled {
+  background: var(--tc-send-hover);
+}
+
+html[data-clab-glass='1'] .tc-btn-brand.tc-send-button:active:enabled {
+  background: var(--tc-send-active);
 }
 
 /* ── A26 → A103：分栏渐隐细线已移除 ─────────────────────────────────
@@ -3472,6 +3604,11 @@ t-chat-sender [slot='footer-prefix'] {
   gap: var(--space-2) !important;
 }
 
+.tc-chat-composer t-chat-sender::part(t-chat__input__footer__left) {
+  flex: 1;
+  min-width: 0;
+}
+
 /* 输入区里的下拉（模型 / 权限 / 生图模型与尺寸）：**不描边**。
  *
  * A30（用户反馈）：点这三处时边框会转成品牌色（`--td-brand-color` 在本项目
@@ -3529,32 +3666,22 @@ t-chat-sender [slot='footer-prefix'] input:focus-visible {
 }
 
 /* ===== 聊天气泡 ===== */
-/* 用户气泡用**纯品牌色**，不做渐变。
-   原先写的是「同色相微渐变」，但两端取的是品牌色和品牌 hover 色 ——
-   这两个色明度差太大，渐变出来是一整块偏艳的亮色，跟导航栏、权限标签
-   放在一起像两套品牌色。
-   纯色反而更稳，也更接近 IM 里「我的消息」那种一块实色的观感。 */
 .tc-bubble-user {
-  background-color: var(--td-brand-color);
-  color: var(--tc-on-brand);
+  --tc-user-bubble-rgb: 236 236 236;
+  background-color: rgb(var(--tc-user-bubble-rgb) / var(--tc-user-bubble-opacity, 1));
+  color: var(--td-text-color-primary);
   border-radius: var(--tc-radius-panel) var(--tc-radius-panel) 4px var(--tc-radius-panel);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 2px 8px -2px var(--td-brand-color-light);
-  /* A136：字号与行高必须与助手正文**同档**。
-   *
-   * 改之前这里没有 font-size，于是用户气泡吃的是 TDesign 的默认 16px，
-   * 而助手正文是 A113 定的 14px —— 实测（1080×800，真 Chrome）：
-   *   用户气泡 16px / 26px，助手正文 14px / 24.5px。
-   * 结果是一段话问出去比答回来还大，整屏里最响的是问题。
-   *
-   * 层级不该靠字号分：这里靠**对齐 + 底色**（右对齐深底 vs 左对齐浅底）
-   * 已经足够，两边同档才读得顺 —— 长会话里来回切换字号，眼睛要重新适应。
-   *
-   * 为什么是 `--text-body-lg`(14px) 而不是把正文抬到 16px：A113 明确把正文
-   * 降到 14px 是为了「行内 code 别比正文还跳」，抬回去等于推翻它；而且
-   * 16px 不在 8 档语义里（DESIGN-SYSTEM 的 16 档是 `--text-title-lg`，
-   * 语义是标题）。要更大的阅读档得先加一条令牌并说明为什么现有档不够。 */
-  font-size: var(--text-body-lg);
-  line-height: var(--leading-loose);
+  box-shadow: var(--shadow-subtle);
+  font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
+}
+
+.dark .tc-bubble-user {
+  --tc-user-bubble-rgb: 38 38 38;
+}
+
+html[data-clab-glass='1'] .tc-bubble-user {
+  --tc-user-bubble-opacity: var(--clab-bubble-alpha, 1);
 }
 
 .tc-bubble-assistant {
@@ -3564,11 +3691,8 @@ t-chat-sender [slot='footer-prefix'] input:focus-visible {
   border-radius: 14px 14px 14px 4px;
   border: 1px solid var(--tc-edge);
   box-shadow: var(--shadow-subtle), var(--tc-bevel);
-  /* A136：同上。markdown 正文的 `::part(md_p)` 自己写了 14px / var(--leading-loose)，
-   * 这一行管的是**没有走 markdown 的纯文本回答**（以及还没解析出块的那一帧）——
-   * 不写它就又回到 16px，表现为「流式刚开始时字大一号、解析完缩回去」。 */
-  font-size: var(--text-body-lg);
-  line-height: var(--leading-loose);
+  font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
 }
 
 /* 消息入场（A83：加高斯模糊）
@@ -3595,6 +3719,7 @@ t-chat-sender [slot='footer-prefix'] input:focus-visible {
     transform: translateY(0);
   }
 }
+
 
 .tc-msg-enter {
   animation: tc-msg-in var(--duration-slow) var(--ease-out) both;
@@ -3938,40 +4063,6 @@ t-chat-sender [slot='footer-prefix'] input:focus-visible {
   }
 }
 
-/* 流式状态行的呼吸灯（A34）：实心核 + 向外扩散的环，同周期 1.8s。
-   比原来的「缩放脉冲 + 行尾三点」更克制：一个指示器只做一件事。 */
-@keyframes tc-breathe {
-  0%,
-  100% {
-    transform: scale(0.72);
-    opacity: 0.55;
-  }
-  50% {
-    transform: scale(1.05);
-    opacity: 1;
-  }
-}
-
-@keyframes tc-ripple {
-  0% {
-    transform: scale(0.6);
-    opacity: 0.55;
-  }
-  75%,
-  100% {
-    transform: scale(2.1);
-    opacity: 0;
-  }
-}
-
-.tc-live-dot {
-  position: relative;
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  flex-shrink: 0;
-}
-
 /* 轨迹汇总行的「结果未回传」标记（A125）。与行内圆点同一套语言：
    空心圈 = 不确定，不用绿勾也不用红叉。 */
 .tc-unknown-dot {
@@ -3980,21 +4071,6 @@ t-chat-sender [slot='footer-prefix'] input:focus-visible {
   flex-shrink: 0;
   border-radius: 999px;
   box-shadow: inset 0 0 0 1.5px var(--td-text-color-placeholder);
-}
-
-.tc-live-core {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  animation: tc-breathe 1.8s var(--ease-tencent) infinite;
-}
-
-.tc-live-ring {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  border: 1.5px solid currentColor;
-  animation: tc-ripple 1.8s ease-out infinite;
 }
 
 /* 操作行里代码按钮前的细分隔线 */
@@ -4074,18 +4150,6 @@ t-chat-sender [slot='footer-prefix'] input:focus-visible {
   background-color: rgba(255, 255, 255, 0.22);
 }
 
-/* 尊重系统的「减少动态效果」：呼吸灯停在一个静止的实心点 */
-@media (prefers-reduced-motion: reduce) {
-  .tc-live-core,
-  .tc-live-ring {
-    animation: none;
-  }
-
-  .tc-live-ring {
-    opacity: 0;
-  }
-}
-
 /* 输入区文字：`t-textarea` 自带一层 shadow root，`::part()` 不能跨两层，
    所以原来那条 `::part(textarea)` 从来无效。实测 textarea 背景本来就是
    transparent、文字色走 `--td-chat-sender-text-color`，这里不需要规则。 */
@@ -4106,6 +4170,24 @@ html[data-clab-glass='1'] t-chat-sender {
   --td-brand-color: var(--tc-solid);
   --td-brand-color-hover: var(--tc-solid-hover);
   --td-brand-color-active: var(--tc-solid-active);
+}
+
+[data-send-ready] t-chat-sender::part(t-chat__input__actions__item__wrapper) {
+  --td-brand-color: var(--tc-send-fill);
+  --td-brand-color-hover: var(--tc-send-hover);
+  --td-brand-color-active: var(--tc-send-active);
+  --td-text-color-anti: #fff;
+}
+
+t-chat-sender .tc-chat-task-action {
+  --td-brand-color: var(--tc-send-fill);
+  --td-brand-color-hover: var(--tc-send-hover);
+  --td-brand-color-active: var(--tc-send-active);
+  --tc-on-brand: #fff;
+  width: var(--td-comp-size-s);
+  height: var(--td-comp-size-s);
+  padding: 0;
+  border-radius: var(--td-radius-circle);
 }
 
 /* =====================================================================
@@ -4181,10 +4263,9 @@ html[data-clab-glass='1'] t-chat-sender {
 .chat-markdown t-chat-md-content::part(md_li),
 .chat-markdown t-chat-md-content::part(md_ul),
 .chat-markdown t-chat-md-content::part(md_ol) {
-  font-size: 14px;
-  /* A136：改走令牌（值与原来相同），长文行高只有这一处定义 */
-  line-height: var(--leading-loose);
-  color: var(--td-text-color-primary);
+  font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
+  color: var(--tc-markdown-ink, var(--td-text-color-primary));
 }
 
 /* 正文标题层次：信息结构靠字号与留白建立，避免整篇回答变成同一灰度的长段落。
@@ -4209,6 +4290,86 @@ html[data-clab-glass='1'] t-chat-sender {
 .chat-markdown t-chat-md-content::part(md_h2) { font-size: 16px; }
 .chat-markdown t-chat-md-content::part(md_h3) { font-size: 15px; }
 .chat-markdown t-chat-md-content::part(md_h4) { font-size: 14px; }
+
+.chat-markdown[data-answer-document] {
+  max-inline-size: min(100%, 45rem);
+  --tc-markdown-align: start;
+}
+
+.chat-markdown[data-answer-document] t-chat-md-content::part(md_p),
+.chat-markdown[data-answer-document] t-chat-md-content::part(md_li) {
+  font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
+}
+
+.chat-markdown[data-answer-document] t-chat-md-content::part(md_p) { margin-bottom: 0.9em; }
+[data-answer-document] t-chat-md-content::part(md_h1) { font-size: var(--text-display); font-weight: 700; margin-bottom: 0.6em; }
+[data-answer-document] t-chat-md-content::part(md_h2) { font-size: var(--text-page); }
+[data-answer-document] t-chat-md-content::part(md_h3) { font-size: var(--text-title-lg); }
+
+.tc-answer-figure {
+  margin: 1.15em 0 1.35em;
+  min-width: 0;
+}
+
+.tc-answer-figure-open {
+  position: relative;
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--tc-hairline);
+  border-radius: 8px;
+  background: var(--tc-surface-content);
+  cursor: zoom-in;
+}
+
+.tc-answer-figure-open:focus-visible {
+  outline: 2px solid var(--td-brand-color);
+  outline-offset: 3px;
+}
+
+.tc-answer-figure-open img {
+  display: block;
+  margin-inline: auto;
+  max-width: 100%;
+  max-height: min(28rem, 60vh);
+  object-fit: contain;
+}
+
+.tc-answer-figure-expand {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  inset: auto 8px 8px auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  background: var(--tc-surface-content);
+  color: var(--td-text-color-primary);
+  opacity: 0;
+}
+
+.tc-answer-figure-open:is(:hover, :focus-visible) .tc-answer-figure-expand { opacity: 1; }
+
+.tc-answer-figure-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--tc-hairline);
+  border-radius: 8px;
+  font-size: 0.8125rem;
+  color: var(--td-text-color-secondary);
+}
+
+.tc-answer-figure-state svg { flex-shrink: 0; }
+.tc-answer-figure figcaption { margin-top: 6px; }
+.chat-markdown .tc-answer-figure figcaption t-chat-md-content::part(md_p) {
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--td-text-color-secondary);
+  text-align: start;
+}
 
 /* A113：间距改成**只留下外边距**（margin: 0 0 X），不再给任何块加 margin-top。
  *
@@ -4248,9 +4409,10 @@ html[data-clab-glass='1'] t-chat-sender {
    *
    * 为什么只给 `md_p` 不给 `md_li`：列表项本身带悬挂缩进，`justify`
    * 会把「•」和正文之间的距离也拉宽，看起来像缩进乱了。列表保持左对齐。 */
-  text-align: justify;
+  text-align: var(--tc-markdown-align, justify);
   text-align-last: left;
   hyphens: auto;
+  overflow-wrap: anywhere;
 }
 
 /* 列表：默认的 ul/ol 上下 margin 与段落叠加会忽大忽小，这里统一收到一档 */
@@ -4283,7 +4445,7 @@ html[data-clab-glass='1'] t-chat-sender {
    A113：字号从 --text-body(16px) 降到 13px —— 原来比正文还大半号，
    行内 code 在句子里格外跳。 */
 .chat-markdown t-chat-md-content::part(md_code) {
-  font-family: 'SF Mono', Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.6;
   color: var(--td-text-color-primary);
@@ -4303,6 +4465,10 @@ html[data-clab-glass='1'] t-chat-sender {
   margin: 0 0 12px;
   color: var(--td-text-color-secondary);
   line-height: 1.68;
+}
+
+.chat-markdown[data-markdown-preview] t-chat-md-content::part(md_blockquote) {
+  border-left: 1px solid var(--tc-edge-strong);
 }
 
 .chat-markdown t-chat-md-content::part(md_a) {
@@ -4498,7 +4664,7 @@ html[data-clab-glass='1'] t-chat-sender {
   padding: 6px 8px;
   border-radius: 6px;
   background-color: color-mix(in srgb, var(--td-text-color-primary) 3%, transparent);
-  font-family: 'SF Mono', Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  font-family: var(--font-mono);
   /* 2026-10-30：12px/1.55 → 跟随全局 14px/1.7（行间距统一） */
   font-size: inherit;
   line-height: inherit;
@@ -4657,7 +4823,7 @@ html[data-clab-glass='1'] t-chat-sender {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: 'SF Mono', Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  font-family: var(--font-mono);
   font-size: inherit;
   color: var(--td-text-color-secondary);
 }
@@ -4706,7 +4872,7 @@ html[data-clab-glass='1'] t-chat-sender {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-family: 'SF Mono', Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  font-family: var(--font-mono);
   /* 2026-10-30：11px → 继承（14px），与整条轨迹同档 */
   font-size: inherit;
   font-variant-numeric: tabular-nums;
@@ -4751,7 +4917,7 @@ html[data-clab-glass='1'] t-chat-sender {
   border-radius: 8px;
   overflow: hidden;
   background: var(--tc-surface-content);
-  font-family: 'SF Mono', Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  font-family: var(--font-mono);
   /* 2026-10-30：12px/1.65 → 跟随过程流全局 14px/1.7。
      diff 是「展开某一步」看到的东西，和明细同处一块区域，字号不能两套。 */
   font-size: var(--text-body-lg);
@@ -4822,25 +4988,147 @@ html[data-clab-glass='1'] t-chat-sender {
   background: var(--tc-surface-rail, transparent);
 }
 
-/* ── 导航栏图标的描边锁定（A-cleanup）────────────────────────────
- *
- * 图标盒从 24 收到 20，viewBox 仍是 24 —— 缩放系数变成 0.8333（非整数）。
- * 若描边跟着缩放，2 会变成 1.67 CSS px，并且整条路径落在 0.xx 设备像素上，
- * 正是最初那轮「边缘发虚」的根因。
- *
- * `non-scaling-stroke` 让 stroke-width 直接按 CSS px 落屏，不参与 viewBox
- * 缩放。实测（canvas 按设备像素光栅化真实路径）：
- *   1×   描边 2.0 设备 px，三条横线边缘过渡 1 / 0 / 1 px
- *   1.25× 2.5 设备 px，过渡 1 px
- *   1.5×  3.0 设备 px，过渡 0 px（3 是奇数、中心在 7.5 → 边界回到整数）
- *   2×    4.0 设备 px，过渡 0 px
- * 对照现状（24 盒 / 1.75 描边）为 2 / 1 / 1 / 1 px —— 更小反而更锐。
- *
- * ⚠️ 只作用于导航栏，不要复制到全局：其它图标仍在整数缩放（24 盒），
- *    加这条会让它们的描边整体变粗。
- */
+[data-turn-review-dialog] {
+  --tc-review-add: color-mix(in srgb, var(--td-success-color) 13%, transparent);
+  --tc-review-del: color-mix(in srgb, var(--td-error-color) 13%, transparent);
+}
+
+:root,
+[data-workspace-sidebar] {
+  --tc-sidebar-accent: var(--td-text-color-primary);
+  --tc-sidebar-accent-fill: var(--tc-fill-selected);
+  --tc-sidebar-accent-edge: var(--tc-edge-strong);
+}
+
+[data-workspace-sidebar] {
+  border-radius: var(--tc-column-radius);
+}
+
+:root.dark [data-workspace-sidebar] {
+  --tc-fill-selected: rgb(225 225 225 / 0.145);
+}
+
+[data-nav-rail] {
+  background-color: color-mix(in srgb, var(--tc-surface-rail), var(--tc-ink) 4%);
+  border-radius: inherit;
+  scrollbar-width: none;
+}
+
+[data-list-visible] > [data-nav-rail] {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  box-shadow: inset -1px 0 var(--tc-edge);
+}
+
+[data-workspace-sidebar] > :not(nav) {
+  min-width: 0;
+  border-top-left-radius: 0 !important;
+  border-bottom-left-radius: 0 !important;
+}
+
+[data-workspace-sidebar] > :not(nav) > header {
+  border-top-left-radius: 0 !important;
+}
+
+.tc-nav-group + .tc-nav-group {
+  margin-top: 7px;
+  padding-top: 7px;
+}
+
+.tc-nav-group + .tc-nav-group::before {
+  content: '';
+  width: 18px;
+  height: 1px;
+  margin: -3px 0 2px;
+  background-color: var(--tc-edge-strong);
+}
+
+.tc-nav-control {
+  color: var(--td-text-color-secondary);
+  transition: color var(--duration-fast), background-color var(--duration-fast);
+}
+
+.tc-nav-control:hover:enabled:not([aria-current='page']) {
+  color: var(--td-text-color-primary);
+  background-color: color-mix(in srgb, var(--tc-fill-selected) 76%, transparent);
+}
+
+.tc-nav-control:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 导航图标使用固定的 CSS 像素描边。 */
 [data-nav-rail] svg > * {
   vector-effect: non-scaling-stroke;
+}
+
+[data-nav-rail] button[aria-current='page'] {
+  color: var(--tc-sidebar-accent);
+  background-color: var(--tc-fill-selected);
+}
+
+.tc-nav-control:focus-visible,
+[data-project-row]:focus-visible {
+  outline: 2px solid var(--tc-sidebar-accent);
+  outline-offset: -2px;
+}
+
+.t-tooltip.tc-nav-tooltip .t-popup__content {
+  max-width: min(224px, calc(100vw - 64px));
+  padding: 5px 11px;
+  border: 1px solid rgb(255 255 255 / 0.12) !important;
+  border-radius: 10px !important;
+  background: #171717 !important;
+  color: #fff !important;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.16) !important;
+  font-size: var(--text-body);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: normal;
+}
+
+.tc-sidebar-search {
+  min-width: 0;
+  border-radius: var(--td-radius-medium);
+  box-shadow: inset 0 0 0 1px var(--tc-edge);
+  background-color: var(--tc-fill-hover);
+  transition: box-shadow var(--duration-fast), background-color var(--duration-fast);
+}
+
+.tc-sidebar-search:focus-within {
+  box-shadow: inset 0 0 0 1px var(--tc-sidebar-accent-edge), 0 0 0 2px var(--tc-sidebar-accent-fill);
+}
+
+[data-conversation-panel] .tc-task-section {
+  margin-top: 0.65rem;
+  font-weight: 500;
+}
+
+[data-conversation-panel] .tc-task-section::after {
+  content: none;
+}
+
+.tc-sidebar-row-title {
+  color: var(--td-text-color-primary);
+}
+
+:root.dark [data-workspace-sidebar] :is(.tc-sidebar-search, .tc-conversation-row.is-active) {
+  --td-text-color-placeholder: var(--td-text-color-secondary);
+}
+
+:root.dark [data-workspace-sidebar] .tc-sidebar-search input::placeholder {
+  color: var(--td-text-color-placeholder);
+}
+
+.tc-project-icon {
+  color: var(--td-text-color-secondary);
+  background-color: var(--tc-fill-hover);
+}
+
+[data-project-row].is-active .tc-project-icon {
+  color: var(--tc-sidebar-accent);
+  background-color: var(--tc-fill-selected);
 }
 
 /* ── 验证状态条（A97）────────────────────────────────────────────
@@ -4936,7 +5224,7 @@ html[data-clab-glass='1'] t-chat-sender {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: 'SF Mono', Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--td-text-color-placeholder);
 }
@@ -4992,7 +5280,7 @@ html[data-clab-glass='1'] t-chat-sender {
   border: 1px solid var(--tc-hairline);
   border-radius: 6px;
   background: var(--tc-surface-content);
-  font-family: 'SF Mono', Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.6;
   white-space: pre-wrap;
@@ -5138,10 +5426,7 @@ html[data-clab-glass='1'] t-chat-sender {
 
 /* ===== 聊天内容列（A215）=====
  *
- * 输入区与流内提醒条必须落在同一条列上：宽度、居中、窗口收缩都一致。
- * 768px 是原先 `max-w-3xl` 的取值，抽成令牌后只允许在这里改；组件里
- * 不再各自写 max-w-*，避免改一处漏一处（提醒条曾因没有这层约束而撑满
- * 整个消息区，比输入框宽两百多像素）。
+ * 消息、输入区与流内提醒条共用列宽。720px 沿用正文的阅读宽度。
  *
  * 状态条挂在消息滚动容器里（p-6 = 左右各 24px），输入区外层是 px-4
  * （左右各 16px）：组件用 -mx-2 抵消这 8px，再套本类。滚动容器的
@@ -5149,12 +5434,31 @@ html[data-clab-glass='1'] t-chat-sender {
  * 列宽封顶时两者严格同宽。断言见 verify:a215-resume-width。
  */
 :root {
-  --tc-chat-column-max: 768px;
+  --tc-chat-column-max: 720px;
 }
 .tc-chat-column {
-  width: min(var(--tc-chat-column-max), 100%);
+  width: 100%;
+  max-width: var(--tc-chat-column-max);
   margin-inline: auto;
 }
+
+.tc-research-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: calc(100% - 32px);
+  min-height: 32px;
+  border-radius: var(--td-radius-default);
+  color: var(--td-text-color-secondary);
+  font-size: var(--text-body);
+  list-style: none;
+  cursor: pointer;
+}
+.tc-research-summary::-webkit-details-marker { display: none; }
+.tc-research-summary:hover { background: var(--tc-fill-hover); }
+.tc-research-summary > svg { flex: none; }
+details[open] > .tc-research-summary > svg { transform: rotate(90deg); }
 
 /* 嵌套思考节点的连接线。
    不沿用 `.tc-step::before` 那条竖线：父步骤已经有自己的线和圆点，
@@ -5265,65 +5569,6 @@ html[data-clab-glass='1'] t-chat-sender {
   color: var(--td-text-color-secondary);
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-/* ── 后台任务胶囊 ─────────────────────────────────────────────────────
-   一颗胶囊，不是一条横幅：它描述的是「别处还在跑」，与当前这屏无关，
-   不该占据和消息同级的视觉重量。 */
-.tc-bg-tasks-wrap {
-  display: flex;
-  justify-content: flex-start;
-  padding-top: 2px;
-}
-
-.tc-bg-tasks {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 4px 10px 4px 8px;
-  border: 1px solid var(--td-component-stroke);
-  border-radius: 999px;
-  background-color: var(--td-bg-color-container);
-  color: var(--td-text-color-secondary);
-  font-size: var(--text-caption);
-  line-height: 1.5;
-  cursor: pointer;
-  transition:
-    background-color var(--duration-fast) var(--ease-tencent),
-    color var(--duration-fast) var(--ease-tencent);
-}
-
-.tc-bg-tasks:hover:not(:disabled) {
-  background-color: var(--tc-hover-chrome);
-  color: var(--td-text-color-primary);
-}
-
-.tc-bg-tasks:disabled {
-  cursor: default;
-}
-
-.tc-bg-tasks:focus-visible {
-  outline: 2px solid var(--td-brand-color);
-  outline-offset: 1px;
-}
-
-.tc-bg-tasks-go {
-  color: var(--td-brand-color);
-}
-
-/* ── 应用 Logo（彩色徽章）在深色主题下的微调 ───────────────────────
- *
- * 2026-10-29：Logo 由「黑白同人卦」换成彩色徽章位图，`--tc-logo-tile` /
- * `--tc-logo-mark` 那两个「随主题反转」的令牌就不再被 Logo 使用了
- * （位图没有 currentColor，翻不过来）—— 定义保留，只作历史记录，别再加引用。
- *
- * 位图自带深蓝描边，实测深色底上本来就比浅色底更清晰（白毛 vs 深底对比强）。
- * 这里只把整体亮度提一点点，免得白毛在 #1c1c1c 上显灰；**不加对比度**，
- * 加了会让深蓝环压成黑边。
- */
-:root.dark [data-app-logo] img {
-  filter: brightness(1.06);
 }
 
 /* =====================================================================
@@ -6138,7 +6383,7 @@ html[data-clab-glass='1'] t-chat-sender {
 }
 
 .tc-update-note code {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-family: var(--font-mono);
   color: var(--td-text-color-secondary);
 }
 
@@ -6551,7 +6796,7 @@ html[data-clab-glass='1'] t-chat-sender {
   line-height: 16px;
 }
 
-/* ⑦ 表格卡：表头吸顶 + 首列不换行 + 横向可滚 + 数值列右对齐 + 行折叠。
+/* ⑦ 表格卡：表头吸顶 + 单元格换行 + 横向可滚 + 数值列右对齐 + 行折叠。
  *
  * 颜色全部取 `--color-*` 令牌（RGB 分量），透明度用 `/ alpha` 表达 ——
  * 浅深两套主题共用同一份规则，不写任何裸色值。表头吸顶要求滚动容器既是
@@ -6572,46 +6817,46 @@ html[data-clab-glass='1'] t-chat-sender {
 }
 
 .tc-answer-table table {
-  width: max-content;
-  min-width: 100%;
+  width: 100%;
   border-collapse: collapse;
   font-size: var(--text-body);
   line-height: 1.55;
+}
+
+.tc-answer-table .tc-answer-table-value {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.tc-answer-table :is(th, td) {
+  min-width: 96px;
+  max-width: 320px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .tc-answer-table thead th {
   position: sticky;
   top: 0;
   z-index: 2;
-  min-width: 96px;
   padding: 8px 12px;
   border-bottom: 1px solid rgb(var(--color-border));
   background-color: rgb(var(--color-muted));
   color: rgb(var(--color-foreground));
   font-weight: 600;
   text-align: left;
-  white-space: nowrap;
 }
 
 .tc-answer-table tbody td {
-  min-width: 96px;
-  max-width: 320px;
   padding: 7px 12px;
   border-bottom: 1px solid rgb(var(--color-border) / 0.7);
   color: rgb(var(--color-foreground));
   text-align: left;
   vertical-align: top;
-  overflow-wrap: anywhere;
 }
 
 .tc-answer-table tbody tr:last-child td {
   border-bottom: none;
-}
-
-/* 首列是「键」：一行一个实体，换行会让整张表难以扫读 */
-.tc-answer-table th:first-child,
-.tc-answer-table td:first-child {
-  white-space: nowrap;
 }
 
 .tc-answer-table [data-align='right'] {
@@ -6832,57 +7077,4 @@ html[data-clab-glass='1'] t-chat-sender {
   .tc-ext-skel-row {
     animation: none;
   }
-}
-
-/* ══════════ 输入区 v2（2026-11-21 定版四图）══════════
- *
- * 整块常驻毛玻璃退役：输入卡本体（t-chat-sender 的
- * ::part(t-chat__input__content)）本来就是实底卡，wrapper（.tcv2-inputwrap）
- * 只做定位；半透明只留给「按需出现的行」—— 附件行 / 待发送排队行。
- * 只有粘贴上传附件、图片、待发送时才有半透明行（用户定版口径）。
- */
-
-.tcv2-inputwrap {
-  position: relative;
-}
-
-/* 底部锚定遮罩：正文从输入卡两侧的缝隙里穿过去时收在页底色里。
-   *
- * 2026-11-22 二修：早先「90px / 55%」漏字，「全高实底」又在聊天中部
- * 画出一条浅灰带。现在改为毛玻璃遮罩：覆盖整个浮层，但只用极低不透明度
- * 的 surface 色 + backdrop-filter 把下方文字糊掉 —— 视觉上接近透明，
- * 正文仍读不出来，两个毛病一起收。z-index 低于行内容，卡片投影保持不变。 */
-.tcv2-inputwrap::before {
-  content: '';
-  position: absolute;
-  inset: auto 0 0 0;
-  height: 100%;
-  pointer-events: none;
-  z-index: 0;
-  background: linear-gradient(
-    180deg,
-    transparent 0%,
-    color-mix(in srgb, var(--tc-surface-content) 10%, transparent) 6%,
-    color-mix(in srgb, var(--tc-surface-content) 38%, transparent) 14%,
-    color-mix(in srgb, var(--tc-surface-content) 52%, transparent) 100%
-  );
-  backdrop-filter: blur(12px) saturate(1.15);
-  -webkit-backdrop-filter: blur(12px) saturate(1.15);
-}
-
-/* 渐变之上才是真正的行内容（玻璃行 / 提示行 / 输入卡） */
-.tcv2-inputwrap > .tc-chat-column {
-  position: relative;
-  z-index: 1;
-}
-
-/* 半透明行：毛玻璃 72% + blur12 —— 附件行 / 待发送排队行共用。
-   行是薄的（约 38-60px），只在有内容时挂载，发完/撤掉即消失。 */
-.tcv2-glassrow {
-  background-color: color-mix(in srgb, var(--tc-surface-content) 72%, transparent);
-  -webkit-backdrop-filter: blur(12px) saturate(1.15);
-  backdrop-filter: blur(12px) saturate(1.15);
-  border: 1px solid var(--tc-glass-border);
-  border-radius: 12px;
-  box-shadow: 0 1px 8px rgb(0 0 0 / 0.07);
 }

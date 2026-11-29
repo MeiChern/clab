@@ -1,10 +1,20 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Session, Message, PermissionMode } from '../types';
 import { api } from '../api';
+import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 
 const STORAGE_KEYS = {
   sessionModels: 'sessionModels',
 };
+const JSON_REQUEST = { 'Content-Type': 'application/json' };
+type ConversationFields = Partial<Pick<Session, 'title' | 'sidebarSection' | 'cwd' | 'pinned'>>;
+type ConversationChange = { id: string; patch: Partial<Session> | null };
+
+async function sessionResult(response: Response) {
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `会话操作失败（HTTP ${response.status}）`);
+  return data;
+}
 
 /**
  * 解析 DB 里以 JSON 字符串存的群成员列表。
@@ -26,6 +36,12 @@ function parseAgentIds(raw: unknown): string[] | undefined {
 export function useSessions() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [deletedInOtherWindow, setDeletedInOtherWindow] = useState<string | null>(null);
+  const channel = useRef<BroadcastChannel | null>(null);
+  const sessionSnapshot = useRef(sessions);
+  const selectedId = useRef(currentSessionId);
+  sessionSnapshot.current = sessions;
+  selectedId.current = currentSessionId;
   
   // 每个会话的模型选择缓存
   const [sessionModels, setSessionModels] = useState<Record<string, string>>(() => {
@@ -40,11 +56,26 @@ export function useSessions() {
   // 获取当前会话
   const currentSession = sessions.find(s => s.id === currentSessionId);
 
-  /** 已尝试过从后端拉取消息的会话 id，避免重复请求（详见 loadSessionMessages） */
+  /** 已成功读取过消息的会话 id，用于去重。 */
   const attemptedLoads = useRef<Set<string>>(new Set());
+  const messageRequests = useRef(new Map<string, AbortController>());
+  const listRequest = useRef(0);
+  const [listVersion, setListVersion] = useState(0);
+  const [sessionsLoadFailed, setSessionsLoadFailed] = useState(false);
+  const [messageLoadFailures, setMessageLoadFailures] = useState<ReadonlySet<string>>(() => new Set());
+
+  const markMessageLoadFailed = useCallback((id: string, failed: boolean) => {
+    setMessageLoadFailures(previous => {
+      if (previous.has(id) === failed) return previous;
+      const next = new Set(previous);
+      if (failed) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
 
   /**
-   * 消息**已经拉过一轮**的会话 id（成功、404 都算）。
+   * 消息已成功加载的会话 id。
    *
    * 为什么要单独一个 state：`messages.length === 0` 无法区分
    * 「这个会话真的没有消息」和「消息还在路上」。前端曾用后者判断要不要
@@ -52,8 +83,7 @@ export function useSessions() {
    * 新建对话」，等消息到了再切成聊天记录。用户报的「打开聊天记录屏闪」
    * 就是这一下。
    *
-   * 现在：拉过一轮之后才允许「空 = 新对话」这个推论成立；
-   * 没拉过就渲染骨架，界面不会再换一整屏。
+   * 对尚未收到消息的持久会话，拉过一轮之后才确认历史为空，等待期间显示骨架。
    */
   const [loadedSessions, setLoadedSessions] = useState<Set<string>>(() => new Set());
 
@@ -66,13 +96,50 @@ export function useSessions() {
     });
   }, []);
 
+  const applyConversationChange = useCallback(({ id, patch }: ConversationChange) => {
+    setSessions(previous => patch
+      ? previous.map(session => session.id === id ? { ...session, ...patch } : session)
+      : previous.filter(session => session.id !== id));
+    if (!patch) {
+      attemptedLoads.current.delete(id);
+      messageRequests.current.get(id)?.abort();
+      messageRequests.current.delete(id);
+      markMessageLoadFailed(id, false);
+      setLoadedSessions(previous => {
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+    }
+  }, [markMessageLoadFailed]);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const connection = new BroadcastChannel('clab:conversation-changes');
+    channel.current = connection;
+    connection.onmessage = event => {
+      const change = event.data as ConversationChange;
+      applyConversationChange(change);
+      if (!change.patch && selectedId.current === change.id) setDeletedInOtherWindow(change.id);
+    };
+    return () => { channel.current = null; connection.close(); };
+  }, [applyConversationChange]);
+
+  const publishConversationChange = useCallback((change: ConversationChange) => {
+    applyConversationChange(change);
+    channel.current?.postMessage(change);
+  }, [applyConversationChange]);
+
   // 从 API 加载会话列表
   const fetchSessions = useCallback(async () => {
+    const request = ++listRequest.current;
     try {
-      const res = await api.get('/api/sessions');
-      const data = await res.json();
+      const res = await api.get('/api/sessions?includeArchived=1');
+      const data = await sessionResult(res);
+      if (request !== listRequest.current) return false;
+      if (!Array.isArray(data.sessions)) throw new Error('会话列表格式无效');
       
-      if (data.sessions) {
+      {
         const loadedSessions: Session[] = data.sessions.map((s: any) => ({
           id: s.id,
           title: s.title,
@@ -98,23 +165,37 @@ export function useSessions() {
           permissionMode: s.permission_mode ?? undefined,
           scenarioId: s.scenario_id ?? undefined,
           systemPrompt: s.system_prompt ?? undefined,
+          groupMemory: s.kind === 'group' ? s.group_memory ?? undefined : undefined,
           // 置顶是持久状态，刷新后必须还原，否则「钉住的会话」每次重开都掉下来
           pinned: s.pinned === 1 || s.pinned === true,
+          archivedAt: s.archived_at || undefined,
+          sidebarSection: s.sidebar_section || undefined,
+          messageCount: s.messageCount ?? undefined,
+          pausedMessageId: s.paused_message_id ?? null,
           // A117：所属项目。漏掉这一行，项目视图按 project_id 分会话会
           // 一个都分不出来（全部落到「未归属」），而列表页看起来完全正常 ——
           // 是那种「只有一个页面空着」的静默失效。
           projectId: s.project_id ?? undefined,
           createdAt: new Date(s.created_at),
+          updatedAt: s.updated_at ? new Date(s.updated_at) : undefined,
           messages: []
         }));
         setSessions(loadedSessions);
         // 列表重建后所有会话的 messages 都被清空，之前的「已尝试拉取」
         // 记录必须一并作废，否则消息会再也加载不出来。
         attemptedLoads.current.clear();
+        for (const controller of messageRequests.current.values()) controller.abort();
+        messageRequests.current.clear();
         setLoadedSessions(new Set());
+        setMessageLoadFailures(new Set());
+        setSessionsLoadFailed(false);
+        setListVersion(version => version + 1);
+        return true;
       }
     } catch (error) {
+      if (request === listRequest.current) setSessionsLoadFailed(true);
       console.error('Failed to fetch sessions:', error);
+      return false;
     }
   }, []);
 
@@ -125,35 +206,35 @@ export function useSessions() {
   //   在那之前切到该会话，GET 必然 404。这属于正常时序，不是错误 ——
   //   以前没判断 res.ok，于是每次发起新对话控制台都会多一条红色 404，
   //   把真正需要关注的报错淹没掉。
-  const loadSessionMessages = useCallback(async (sessionId: string) => {
-    // 去重：同一会话只尝试拉一次。既避免 StrictMode 下的重复请求，
-    // 也防止「404 后 messages 仍为空 → effect 再次触发」的重复打点。
-    if (attemptedLoads.current.has(sessionId)) return;
-    attemptedLoads.current.add(sessionId);
+  const loadSessionMessages = useCallback(async (sessionId: string, refresh = false) => {
+    const local = sessionSnapshot.current.find(session => session.id === sessionId);
+    if (local?.isLocal) return local.messages;
+    const previous = messageRequests.current.get(sessionId);
+    if (!refresh && (attemptedLoads.current.has(sessionId) || previous)) return;
+    previous?.abort();
+    const controller = new AbortController();
+    messageRequests.current.set(sessionId, controller);
 
     try {
-      const res = await api.get(`/api/sessions/${sessionId}`);
-      // 尚未落库（404）或其它非 2xx：静默跳过，保留本地已有的消息。
-      // **但要标记为已拉取** —— 否则界面会一直停在骨架屏上等一个永远
-      // 不会来的响应（404 是「确实没有」而不是「还没到」）。
-      if (!res.ok) {
-        markLoaded(sessionId);
-        return;
-      }
-      const data = await res.json();
+      const res = await api.get(`/api/sessions/${encodeURIComponent(sessionId)}`, { signal: controller.signal });
+      const data = await sessionResult(res);
+      if (controller.signal.aborted) return;
+      if (!Array.isArray(data.messages)) throw new Error('会话消息格式无效');
 
-      if (data.messages) {
+      {
         const messages: Message[] = data.messages.map((m: any) => ({
           id: m.id,
           role: m.role,
           content: m.content,
           model: m.model,
+          providerReceipt: m.providerReceipt,
           // 群聊里这句话是哪个 Agent 说的，前端据此渲染独立气泡
           agentId: m.author_agent_id ?? undefined,
           timestamp: new Date(m.created_at),
           toolCalls: m.tool_calls || undefined,
           // 有序块序列（E2）。新消息只有它，老消息为 undefined → 渲染层退回旧字段
           blocks: Array.isArray(m.blocks) && m.blocks.length > 0 ? m.blocks : undefined,
+          kbRefs: Array.isArray(m.kbRefs) ? m.kbRefs : undefined,
           // P4-4：生图消息的图片块。后端已解析成数组；这里再兜一层，
           // 只有确实是数组且非空才带上（坏值不该让整条消息渲染失败）
           images: Array.isArray(m.images) && m.images.length > 0 ? m.images : undefined,
@@ -162,62 +243,79 @@ export function useSessions() {
           durationMs: typeof m.duration_ms === 'number' ? m.duration_ms : undefined,
           cost: typeof m.cost === 'number' ? m.cost : undefined,
           tokens: typeof m.tokens === 'number' ? m.tokens : undefined,
-          // 群聊编排叙述（不落库，但夹具/内存中可能携带）
-          note: m.note || undefined,
+          note: m.note || (m.role === 'assistant' && !m.author_agent_id && m.blocks?.[0]?.type === 'note') || undefined,
         }));
 
+        const assistant = sessionId === ASSISTANT_SESSION_ID ? data.session : null;
+        if (assistant) setSessionModels(prev => prev[sessionId] === assistant.model
+          ? prev : { ...prev, [sessionId]: assistant.model });
         setSessions(prev => prev.map(s =>
           s.id === sessionId
             ? {
                 ...s,
+                ...(assistant && { agentId: assistant.agent_id ?? undefined, model: assistant.model,
+                  permissionMode: assistant.permission_mode ?? undefined, cwd: assistant.cwd ?? undefined }),
                 messages,
+                messageCount: messages.length,
+                pausedMessageId: data.session?.paused_message_id ?? null,
                 // A100：后端算好的「上一轮没有产出回复」。只在拿到响应时更新，
                 // 不做本地推断 —— 前端看不到别的标签页是否正在跑这一轮。
                 dangling: data.dangling ?? null,
               }
             : s
         ));
+        attemptedLoads.current.add(sessionId);
+        markMessageLoadFailed(sessionId, false);
         markLoaded(sessionId);
-      } else {
-        markLoaded(sessionId);
+        return messages;
       }
     } catch (error) {
-      // 只有网络层失败才值得报错；同时撤销去重标记，允许后续重试
+      if (controller.signal.aborted) return;
       attemptedLoads.current.delete(sessionId);
+      markMessageLoadFailed(sessionId, true);
       console.error('Failed to load session messages:', error);
+    } finally {
+      if (messageRequests.current.get(sessionId) === controller) messageRequests.current.delete(sessionId);
     }
-  }, [markLoaded]);
+  }, [markLoaded, markMessageLoadFailed]);
 
-  // 删除会话
-  const deleteSession = useCallback(async (sessionId: string): Promise<string | null> => {
-    try {
-      await api.delete(`/api/sessions/${sessionId}`);
-
-      let navigateTo: string | null = null;
-
-      setSessions(prev => {
-        const filtered = prev.filter(s => s.id !== sessionId);
-        return filtered;
+  const saveConversation = useCallback(async (id: string, fields: ConversationFields, archived?: boolean) => {
+    const target = sessionSnapshot.current.find(session => session.id === id);
+    if (!target) throw new Error('会话不存在');
+    const url = `/api/sessions/${encodeURIComponent(id)}${archived === undefined ? '' : '/archive'}`;
+    const request = { headers: JSON_REQUEST, body: JSON.stringify(archived === undefined ? fields : { archived }) };
+    let response = await api.patch(url, request);
+    let created = false;
+    if (response.status === 404 && target.isLocal) {
+      const { title, model, agentId, kind, agentIds, orchestration, cwd, reasoningEffort,
+        scenarioId, systemPrompt, permissionMode, sidebarSection, pinned } = { ...target, ...fields };
+      response = await api.post('/api/sessions', {
+        headers: JSON_REQUEST,
+        body: JSON.stringify({ id, title, model, agentId, kind, agentIds, orchestration, cwd, reasoningEffort,
+          scenarioId, systemPrompt, permissionMode, sidebarSection, pinned, archived }),
       });
-
-      // 返回需要导航到的位置
-      const remaining = sessions.filter(s => s.id !== sessionId);
-      if (currentSessionId === sessionId) {
-        if (remaining.length > 0) {
-          navigateTo = `/chat/${remaining[0].id}`;
-          setCurrentSessionId(remaining[0].id);
-        } else {
-          navigateTo = '/';
-          setCurrentSessionId(null);
-        }
-      }
-
-      return navigateTo;
-    } catch (error) {
-      console.error('Failed to delete session:', error);
-      return null;
+      created = response.ok;
+      if (response.status === 409) response = await api.patch(url, request);
     }
-  }, [sessions, currentSessionId]);
+    const data = await sessionResult(response);
+    const patch: Partial<Session> = { ...fields, isLocal: undefined };
+    if (archived !== undefined) patch.archivedAt = (created ? data.session.archived_at : data.archivedAt) || undefined;
+    if (created || fields.cwd !== undefined) patch.projectId = (created ? data.session.project_id : data.projectId) || undefined;
+    if (fields.sidebarSection === '') patch.sidebarSection = undefined;
+    if (fields.cwd === '') patch.cwd = undefined;
+    publishConversationChange({ id, patch });
+  }, [publishConversationChange]);
+
+  const deleteSession = useCallback(async (sessionId: string): Promise<string | null> => {
+    const response = await api.delete(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    if (response.status !== 404) await sessionResult(response);
+    publishConversationChange({ id: sessionId, patch: null });
+    if (selectedId.current !== sessionId) return null;
+
+    const next = sessionSnapshot.current.find(session => session.id !== sessionId && !session.archivedAt);
+    setCurrentSessionId(next?.id ?? null);
+    return next ? `/chat/${encodeURIComponent(next.id)}` : '/';
+  }, [publishConversationChange]);
 
   /**
    * 清空聊天记录，**保留会话**（P7 群设置「删除聊天记录」）。
@@ -242,7 +340,7 @@ export function useSessions() {
         const data = await res.json();
         const deleted: number = typeof data.deleted === 'number' ? data.deleted : 0;
         setSessions(prev =>
-          prev.map(s => (s.id === sessionId ? { ...s, messages: [] } : s))
+          prev.map(s => (s.id === sessionId ? { ...s, messages: [], messageCount: 0 } : s))
         );
         // 清空是**已拉取**状态下的空，不是「还在路上」——
         // 不标记的话界面会退回骨架屏，等一个不会来的加载
@@ -390,67 +488,46 @@ export function useSessions() {
   /**
    * A63：改会话的工作目录（会话栏头的工作区徽标）。
    *
-   * 与 setSessionReasoningEffort 同构：先本地改（界面立刻响应），再 PATCH
-   * 落库，失败回滚。**不静默失败** —— 用户换了目录、下一轮却还在老地方
-   * 干活，比报错更难查。
-   *
-   * 与档位的两点差别：
-   *   1. `value` 传 `''` 表示清空（回到后端进程目录），后端存 null；
-   *   2. 后端对非空值做**目录存在性校验**，400 时同样回滚 —— 坏值不进库，
-   *      也不等发消息时才 spawn ENOENT。
+   * 已建会话以主机保存成功为准，空串解绑。保存失败由设置入口显示错误。
    *
    * 本地空壳会话（isLocal，还没落库）不发请求：值留在内存里，首条消息
    * 发出时由 /api/chat 一次性带过去。
    */
   const setSessionCwd = useCallback(
     async (sessionId: string, value: string) => {
-      const prev = sessions.find(s => s.id === sessionId)?.cwd;
-      setSessions(p => p.map(s => (s.id === sessionId ? { ...s, cwd: value || undefined } : s)));
-
       const target = sessions.find(s => s.id === sessionId);
-      if (target?.isLocal) return;
-
-      try {
+      let projectId: string | undefined;
+      if (!target?.isLocal) {
         const res = await api.patch(`/api/sessions/${sessionId}`, {
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cwd: value || null }),
+          body: JSON.stringify({ cwd: value }),
         });
-        if (!res.ok && res.status !== 404) {
-          // 400 = 目录不存在（后端校验）。错误信息原样带给调用方，
-          // 由 UI 决定怎么呈现 —— 这里只负责回滚到原值。
-          const detail = await res.json().catch(() => null);
-          throw new Error(detail?.error || `HTTP ${res.status}`);
-        }
-      } catch (error) {
-        console.warn('[Sessions] 工作目录落库失败，已回滚:', error);
-        setSessions(p => p.map(s => (s.id === sessionId ? { ...s, cwd: prev } : s)));
+        const result = await res.json();
+        if (!res.ok) throw new Error(result?.error || `保存工作目录失败（${res.status}）`);
+        projectId = result.projectId ?? undefined;
       }
+      setSessions(p => p.map(s => s.id === sessionId ? { ...s, cwd: value || undefined, projectId } : s));
     },
     [sessions]
   );
 
   // 当切换会话时，加载该会话的消息
+  const needsMessages = !!currentSession && !currentSession.isLocal && currentSession.messages.length === 0;
   useEffect(() => {
-    if (currentSessionId) {
-      const session = sessions.find(s => s.id === currentSessionId);
-      // isLocal 的会话还没落库，后端查不到，不发请求（否则控制台会留下 404）
-      if (session && !session.isLocal && session.messages.length === 0) {
-        loadSessionMessages(currentSessionId);
-      }
-    }
-  }, [currentSessionId, sessions, loadSessionMessages]);
+    if (currentSessionId && needsMessages) void loadSessionMessages(currentSessionId);
+  }, [currentSessionId, needsMessages, listVersion, loadSessionMessages]);
 
   /**
-   * 这个会话的消息是否已经拉过一轮。
+   * 会话已有可显示的消息，或已确认历史为空。
    *
-   * 未落库的本地空壳会话（isLocal）永远是「已就绪」—— 它本来就没有消息，
-   * 后端也查不到，不该让界面等一个不存在的请求。
+   * 首轮消息通过发送流进入内存，临时会话落库后仍然可以直接显示。
+   * 未落库的空白会话也可以直接显示新建页。
    */
   const isMessagesLoaded = useCallback(
     (sessionId: string | null | undefined): boolean => {
       if (!sessionId) return false;
       const session = sessions.find(s => s.id === sessionId);
-      if (session?.isLocal) return true;
+      if (session?.isLocal || session?.messages.length) return true;
       return loadedSessions.has(sessionId);
     },
     [sessions, loadedSessions]
@@ -462,11 +539,15 @@ export function useSessions() {
     currentSessionId,
     setCurrentSessionId,
     currentSession,
+    deletedInOtherWindow,
     sessionModels,
     fetchSessions,
+    sessionsLoadFailed,
     loadSessionMessages,
+    messageLoadFailures,
     isMessagesLoaded,
     deleteSession,
+    saveConversation,
     updateSessionModel,
     addSession,
     updateSession,

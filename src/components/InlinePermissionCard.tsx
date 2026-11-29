@@ -1,4 +1,4 @@
-import { Button } from 'tdesign-react';
+import { CompactButton } from './CompactButton';
 import {
   Terminal,
   File,
@@ -177,14 +177,9 @@ export function InlinePermissionCard({ request, onResolve }: InlinePermissionCar
           const isPrimary = option.kind === 'allow_once';
           const isAlways = option.kind.endsWith('_always');
           return (
-            <Button
+            <CompactButton
               key={option.id}
               className="tc-permission-option"
-              /* A137：这一档**刻意**是 24/12px，不是欠账。
-                 它是 `.tc-permission-option` 设计常量（index.css 2868 起，12px 字号
-                 + 500 字重 + 6px 圆角），由 `verify-a128-permission-ui` 逐项量着。
-                 审批选项是叠在气泡里的多颗并排，32 会把卡片撑高一倍。 */
-              size="small"
               theme={isAllow ? 'success' : 'danger'}
               variant={isPrimary ? 'base' : isAlways ? 'outline' : 'text'}
               onClick={() => onResolve(option)}
@@ -193,7 +188,7 @@ export function InlinePermissionCard({ request, onResolve }: InlinePermissionCar
               data-permission-kind={option.kind}
             >
               {option.label}
-            </Button>
+            </CompactButton>
           );
         })}
       </div>

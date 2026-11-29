@@ -1,26 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Database, Lock, RotateCcw, Search, X } from 'lucide-react';
+import { findSenderTextarea } from '../../senderEdit';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Database, Lock, RefreshCw, RotateCcw, Settings2, X } from 'lucide-react';
 import type {
   KbBackfillResult,
   KbScope,
-  KbSearchResult,
-  KbSessionSummary,
   KbStatus,
   KbToolPolicy,
+  KnowledgeBinding,
 } from './types';
 import {
   KbApiError,
   backfillKb,
-  fetchAgentNames,
   fetchKbStatus,
   fetchKbToolPolicy,
-  fetchSessionSummaries,
+  fetchKnowledgeSources,
   patchKbPolicy,
   patchKbSession,
   patchKbToolEnabled,
   rebuildKb,
-  searchKb,
 } from './kbApi';
 import {
   KB_SCOPE_LABEL,
@@ -29,7 +27,11 @@ import {
   formatShortTime,
   formatTime,
 } from './format';
-import { KbHitCard } from './KbHitCard';
+import { KbSearchSection } from './KbSearchSection';
+import { KbReferences } from './KbReferences';
+import { KbSourceManager } from './KbSourceManager';
+import type { KbPanelRequest, KbTrace } from './panelEvents';
+import './knowledge-dock.css';
 
 export const KB_SCOPE_STORAGE_PREFIX = 'clab.kb.scope.';
 
@@ -56,6 +58,8 @@ interface KnowledgeBasePanelProps {
   open: boolean;
   sessionId: string;
   sessionTitle?: string;
+  request?: KbPanelRequest;
+  trace?: KbTrace;
   scope: KbScope;
   onScopeChange: (scope: KbScope) => void;
   onClose: () => void;
@@ -68,6 +72,8 @@ export function KnowledgeBasePanel({
   open,
   sessionId,
   sessionTitle,
+  request,
+  trace,
   scope,
   onScopeChange,
   onClose,
@@ -76,120 +82,129 @@ export function KnowledgeBasePanel({
   const navigate = useNavigate();
   const [status, setStatus] = useState<KbStatus | null>(null);
   const [loading, setLoading] = useState(false);
+  const [refreshVersion, setRefreshVersion] = useState(0);
   const [error, setError] = useState('');
   const [pendingScope, setPendingScope] = useState<KbScope | null>(null);
-  const [sessions, setSessions] = useState<Record<string, KbSessionSummary>>({});
-  const [agents, setAgents] = useState<Record<string, string>>({});
-  const [query, setQuery] = useState('');
-  const [searching, setSearching] = useState(false);
-  const [searchResult, setSearchResult] = useState<KbSearchResult | null>(null);
-  const [searchError, setSearchError] = useState('');
   const [busy, setBusy] = useState<BusyKind>('');
   const [confirmRebuild, setConfirmRebuild] = useState(false);
   /** A1：设置分组默认收起 —— 首屏先给检索，范围/会话/工具/维护按需展开 */
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [toolPolicy, setToolPolicy] = useState<KbToolPolicy | null>(null);
+  const [toolLoadError, setToolLoadError] = useState('');
   const [toolBusy, setToolBusy] = useState('');
   const [toolFeedback, setToolFeedback] = useState('');
+  const [bindings, setBindings] = useState<KnowledgeBinding[]>([]);
+  const [sourceError, setSourceError] = useState('');
+  const [sourceRevision, setSourceRevision] = useState(0);
   const seqRef = useRef(0);
   const panelRef = useRef<HTMLElement | null>(null);
+  const searchBodyRef = useRef<HTMLDivElement>(null);
+  const searchScrollTop = useRef(0);
+  type View = KbPanelRequest['view'] | 'manage';
+  const [navigation, setNavigation] = useState<{ request?: KbPanelRequest; view: View }>();
+  const view = navigation && navigation.request === request ? navigation.view : request?.view ?? 'search';
+  const searchVisible = open && view === 'search';
+  const selectView = (next: View) => {
+    if (searchVisible && searchBodyRef.current) searchScrollTop.current = searchBodyRef.current.scrollTop;
+    setNavigation({ request, view: next });
+  };
+  const needsStatus = view !== 'references';
+  const refreshBindings = useCallback(() => setSourceRevision(n => n + 1), []);
 
-  // E1：弹层此前只有 role=dialog + aria-modal，键盘用户实际被困在背后 ——
-  // 没有 Esc 关闭、没有 aria-labelledby、打开后焦点还在触发按钮上。
-  // 这里补齐三件事：Esc 关闭、焦点移入、Tab 只在面板内循环。
+  useLayoutEffect(() => {
+    if (searchVisible && searchBodyRef.current) searchBodyRef.current.scrollTop = searchScrollTop.current;
+  }, [searchVisible]);
+
+  useEffect(() => {
+    window.addEventListener('clab-knowledge-sources-changed', refreshBindings);
+    return () => window.removeEventListener('clab-knowledge-sources-changed', refreshBindings);
+  }, [refreshBindings]);
+
+  useEffect(() => {
+    if (!open || !needsStatus) return;
+    const controller = new AbortController();
+    setSourceError('');
+    void fetchKnowledgeSources(controller.signal).then(({ sources }) => {
+      if (!controller.signal.aborted) setBindings(sources);
+    }).catch(e => {
+      if (!controller.signal.aborted) setSourceError(e instanceof Error ? e.message : '读取绑定资料源失败');
+    });
+    return () => controller.abort();
+  }, [open, needsStatus, sourceRevision]);
+
   useEffect(() => {
     if (!open) return;
-    const focusables = () => {
-      const root = panelRef.current;
-      if (!root) return [] as HTMLElement[];
-      return Array.from(
-        root.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
-        )
-      ).filter(node => node.getClientRects().length > 0);
-    };
+    const opener = document.activeElement;
+    const panel = panelRef.current;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented && panelRef.current?.contains(event.target as Node)
+        && !document.querySelector('dialog[open]')) {
         event.preventDefault();
         event.stopPropagation();
         onClose();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const list = focusables();
-      if (!list.length) return;
-      const first = list[0];
-      const last = list[list.length - 1];
-      const active = document.activeElement as HTMLElement | null;
-      const inside = !!active && !!panelRef.current?.contains(active);
-      if (event.shiftKey && (!inside || active === first)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && (!inside || active === last)) {
-        event.preventDefault();
-        first.focus();
       }
     };
-    document.addEventListener('keydown', onKeyDown, true);
-    const frame = requestAnimationFrame(() => panelRef.current?.focus());
+    document.addEventListener('keydown', onKeyDown);
+    panel?.focus({ preventScroll: true });
     return () => {
-      cancelAnimationFrame(frame);
-      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+      if (opener instanceof HTMLElement && opener.isConnected &&
+        (document.activeElement === document.body || panel?.contains(document.activeElement))) {
+        opener.focus({ preventScroll: true });
+      }
     };
   }, [open, onClose]);
 
-  const refreshStatus = useCallback(async () => {
+  const refreshStatus = useCallback(async (signal?: AbortSignal) => {
     const seq = ++seqRef.current;
-    const next = await fetchKbStatus();
+    const next = await fetchKbStatus(signal);
     // 服务端未启用知识库时会返回 200 + 空对象，旧代码直接把它当状态用，
     // 全局入口点开就白屏（Cannot read properties of undefined）。
     // 返回结构不完整时按错误处理，让面板走错误态而不是崩掉整个应用。
     if (!next || typeof next.chunkCount !== 'number' || !next.policy) {
       throw new KbApiError('知识库服务未就绪', 503);
     }
-    if (seq !== seqRef.current) return null;
+    if (signal?.aborted || seq !== seqRef.current) return;
     setStatus(next);
-    return next;
   }, []);
 
   useEffect(() => {
+    setSettingsOpen(false);
+    setToolPolicy(null);
+    setToolLoadError('');
     if (!open) return;
-    let cancelled = false;
-    setLoading(true);
-    setError('');
-    setSearchResult(null);
-    setSearchError('');
     setFeedback(null);
     setConfirmRebuild(false);
-    setSettingsOpen(false);
     setToolFeedback('');
-    (async () => {
-      try {
-        const [nextStatus, sessionList, agentMap, toolPolicyNext] = await Promise.all([
-          refreshStatus(),
-          fetchSessionSummaries(),
-          fetchAgentNames(),
-          fetchKbToolPolicy(),
-        ]);
-        if (cancelled) return;
-        setStatus(nextStatus);
-        setSessions(
-          Object.fromEntries(sessionList.map(item => [item.id, item]))
-        );
-        setAgents(agentMap);
-        setToolPolicy(toolPolicyNext);
-      } catch (e) {
-        if (cancelled) return;
-        setError(e instanceof Error ? e.message : '读取索引状态失败');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
   }, [open, sessionId]);
+
+  useEffect(() => {
+    if (!open || !sessionId || !needsStatus) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoading(true);
+    setError('');
+    void refreshStatus(signal).catch(error => {
+      if (!signal.aborted) setError(error instanceof Error ? error.message : '读取索引状态失败');
+    }).finally(() => {
+      if (!signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [open, sessionId, refreshStatus, refreshVersion, needsStatus]);
+
+  useEffect(() => {
+    if (!open || view !== 'manage' || !settingsOpen || toolPolicy) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setToolLoadError('');
+    void fetchKbToolPolicy(signal).then(next => {
+      if (!signal.aborted) setToolPolicy(next);
+    }).catch(error => {
+      if (!signal.aborted) setToolLoadError(error instanceof Error ? error.message : '读取工具设置失败');
+    });
+    return () => controller.abort();
+  }, [open, settingsOpen, toolPolicy, view]);
 
   // 策略没打开时，已保存的范围必须退回本工作区，避免界面显示一个实际检索不到的范围。
   useEffect(() => {
@@ -197,12 +212,6 @@ export function KnowledgeBasePanel({
     if (scope === 'project' && !status?.policy?.allowProject) onScopeChange('workspace');
     if (scope === 'all' && !status?.policy?.allowAll) onScopeChange('workspace');
   }, [status, scope, onScopeChange]);
-
-  // 范围变了之后旧结果不再具代表性，清掉避免「范围写 A、结果来自 B」。
-  useEffect(() => {
-    setSearchResult(null);
-    setSearchError('');
-  }, [scope]);
 
   const applyScope = useCallback(
     (next: KbScope) => {
@@ -260,7 +269,7 @@ export function KnowledgeBasePanel({
         await refreshStatus();
         setFeedback({
           kind: 'ok',
-          text: indexed ? '已恢复该会话的索引，新消息会继续记录。' : '已停止索引该会话，此前的切片已删除。',
+          text: indexed ? '已恢复该会话的索引资格，可手动回填对话。' : '已排除该会话，此前的切片已删除。',
         });
       } catch (e) {
         setFeedback({
@@ -283,8 +292,8 @@ export function KnowledgeBasePanel({
         setToolPolicy(next);
         setToolFeedback(
           enabled
-            ? '已开启：该 Agent 本轮可直接检索，最多 2 次。'
-            : '已关闭：该 Agent 不再主动检索，首轮自动注入仍生效。'
+            ? '已允许该助手在你要求查历史会话的回合中补充检索。'
+            : '已关闭该助手的补充检索。'
         );
       } catch (e) {
         setToolFeedback(e instanceof KbApiError ? e.message : '工具开关保存失败');
@@ -334,82 +343,76 @@ export function KnowledgeBasePanel({
     }
   }, [refreshStatus]);
 
-  const runSearch = useCallback(async () => {
-    const keyword = query.trim();
-    if (!keyword || !sessionId) return;
-    setSearching(true);
-    setSearchError('');
-    setSearchResult(null);
-    try {
-      const result = await searchKb({ query: keyword, sessionId, scope, topK: 4 });
-      setSearchResult(result);
-    } catch (e) {
-      setSearchError(e instanceof KbApiError ? e.message : '检索失败，请重试');
-    } finally {
-      setSearching(false);
-    }
-  }, [query, scope, sessionId]);
-
   const openConversation = useCallback(
     (targetSessionId: string, messageId: string) => {
       if (onOpenConversation) {
         onOpenConversation(targetSessionId, messageId);
       } else {
-        navigate(`/chat/${targetSessionId}#msg-${messageId}`);
+        navigate(`/chat/${encodeURIComponent(targetSessionId)}#msg-${encodeURIComponent(messageId)}`);
       }
       onClose();
     },
     [navigate, onClose, onOpenConversation]
   );
 
-  if (!open) return null;
-
   const notIndexed = !!status && status.chunkCount === 0;
   const sessionDisabled = !!disabledInfo;
   const autoStopped = disabledInfo?.reason === 'auto_failure';
+  const contextTitle = sessionTitle || (sessionId ? `会话 ${sessionId.slice(0, 8)}` : '');
+  const reloadStatus = () => {
+    if (loading || busy) return;
+    setRefreshVersion(version => version + 1);
+  };
+  const sourceErrorLine = sourceError && <p className="kb-inline-error" role="alert">{sourceError}{' '}
+    <button type="button" className="kb-link" onClick={refreshBindings}>重试</button></p>;
 
   return (
-    <div className="kb-overlay" data-kb-panel-overlay onClick={onClose}>
-      <section
+      <aside
         ref={panelRef}
         tabIndex={-1}
-        className="kb-panel"
-        role="dialog"
-        aria-modal="true"
+        className="kb-panel kb-dock"
         aria-labelledby="kb-panel-title"
-        data-kb-panel
-        onClick={event => event.stopPropagation()}
+        data-kb-panel={open ? '' : undefined}
+        hidden={!open}
       >
         <header className="kb-head">
           <div className="kb-head-main">
-            {/* S6-1（审查报告）：标题原来堆了三层 —— kicker「跨 Agent 知识库」+
-                大标题「检索与索引」+ 副标题「会话名」，而「检索」一词在下面的
-                分区里又出现一次。现在只留一行「知识库 · 会话名」，面板定位
-                与对象一眼可读。aria-labelledby 指向的 id 保持不变。 */}
-            <h2 className="kb-title" id="kb-panel-title">
-              知识库 · {sessionTitle || (sessionId ? `会话 ${sessionId.slice(0, 8)}` : '当前会话')}
-            </h2>
+            <h2 className="kb-title" id="kb-panel-title" title={contextTitle}>知识库</h2>
           </div>
-          <button type="button" className="kb-icon-btn" onClick={onClose} aria-label="关闭知识库">
-            <X size={16} strokeWidth={1.5} aria-hidden="true" />
-          </button>
+          <div className="flex shrink-0 gap-1">
+            {view === 'manage' && sessionId && <button type="button" className="kb-icon-btn aria-disabled:opacity-50" onClick={reloadStatus}
+              aria-disabled={loading || !!busy} aria-busy={loading} aria-label="刷新索引状态" title="刷新索引状态">
+              <RefreshCw size={15} strokeWidth={1.75} aria-hidden="true" className={loading ? 'motion-safe:animate-spin' : undefined} />
+            </button>}
+            <button type="button" className="kb-icon-btn" onClick={onClose} aria-label="关闭知识库">
+              <X size={16} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+          </div>
         </header>
-
-        <div className="kb-body">
-          {loading ? (
-            /* D3：原先只有一行「正在读取索引状态…」，冷启时看起来像加载失败后的残留。
-               骨架按加载完成后的首屏两块铺：检索区（标题 / 说明 / 输入 + 按钮）与
-               5 个状态卡（与真实 .kb-stats 同一套网格，数据到达时不发生结构位移）。
-               视觉上不显示任何文字，语义由 role=status + aria-label 承担。 */
+        <nav className="kb-view-tabs" aria-label="知识库视图">
+          <button type="button" aria-pressed={view === 'search'} data-kb-view="search" onClick={() => selectView('search')}>查资料</button>
+          <button type="button" aria-pressed={view === 'references'} data-kb-view="references" onClick={() => selectView('references')}>本轮出处</button>
+        </nav>
+        <div className="kb-body" data-kb-search-body ref={searchBodyRef} hidden={view !== 'search'}
+          onScroll={searchVisible ? event => { searchScrollTop.current = event.currentTarget.scrollTop; } : undefined}>
+          {view === 'search' && sourceErrorLine}
+          <KbSearchSection key={sessionId} sessionId={sessionId} scope={scope} bindings={bindings}
+            visible={searchVisible} historyAvailable={!!sessionId && !!status?.chunkCount}
+            onOpenConversation={openConversation} onAddToDraft={() => {
+              onClose();
+              requestAnimationFrame(() => findSenderTextarea()?.focus());
+            }} />
+          {sessionId && notIndexed && <p className="kb-history-hint">历史会话尚未建立索引。
+            <button type="button" className="kb-link" onClick={() => selectView('manage')}>去管理</button>
+          </p>}
+        </div>
+        {open && view !== 'search' && <div className="kb-body" key={view}>
+          {view === 'references' ? <KbReferences key={`${trace?.messageId ?? ''}-${request?.citationId ?? ''}`}
+            sessionId={sessionId} trace={trace} request={request} onOpenConversation={openConversation} /> :
+            <>{sourceErrorLine}<KbSourceManager expanded sources={bindings} onRefresh={refreshBindings}
+              onRemove={id => setBindings(items => items.filter(item => item.id !== id))} /></>}
+          {view === 'manage' && sessionId && loading && !status ? (
             <div className="kb-skeleton" role="status" aria-label="正在读取索引状态…" data-kb-skeleton>
-              <div className="kb-skel-section" aria-hidden="true">
-                <span className="kb-skel-fill kb-skel-line is-title" />
-                <span className="kb-skel-fill kb-skel-line is-desc" />
-                <div className="kb-skel-search">
-                  <span className="kb-skel-fill kb-skel-input" />
-                  <span className="kb-skel-fill kb-skel-btn" />
-                </div>
-              </div>
               <div className="kb-stats" aria-hidden="true">
                 {[0, 1, 2, 3, 4].map(index => (
                   <div className="kb-stat kb-skel-stat" data-kb-skel-stat key={index}>
@@ -420,100 +423,30 @@ export function KnowledgeBasePanel({
               </div>
             </div>
           ) : null}
-          {error ? (
+          {needsStatus && sessionId && error ? (
             <div className="kb-error" role="alert">
               <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
               {error}
               <button
                 type="button"
                 className="kb-link"
-                onClick={() => {
-                  setError('');
-                  void refreshStatus().catch(err =>
-                    setError(err instanceof Error ? err.message : '读取索引状态失败')
-                  );
-                }}
+                onClick={reloadStatus}
               >
                 重试
               </button>
             </div>
           ) : null}
 
-          {status ? (
+          {view === 'manage' && status && sessionId ? (
             <>
-              {/* A1：检索是这一页的主功能，原先排在四个设置分区之后，
-                  首屏折叠线以下看不到（实测检索框 y=843，面板高 852）。
-                  现在提到最前，设置收进下面的分组行。 */}
-              <section className="kb-section" data-kb-search-section>
-                <div className="kb-section-head">
-                  <h3 className="kb-section-title">检索</h3>
-                  <p className="kb-section-desc">在「{KB_SCOPE_LABEL[scope]}」范围内搜索对话，来源卡只读脱敏摘要。</p>
-                </div>
-                <div className="kb-search">
-                  <input
-                    className="kb-input"
-                    data-kb-search-input
-                    value={query}
-                    onChange={event => setQuery(event.target.value)}
-                    onKeyDown={event => {
-                      if (event.key === 'Enter') void runSearch();
-                    }}
-                    placeholder={notIndexed ? '建立索引后可检索' : '搜索对话内容'}
-                    disabled={notIndexed || searching}
-                  />
-                  <button
-                    type="button"
-                    className="kb-btn kb-btn-primary"
-                    data-kb-search-action
-                    disabled={notIndexed || searching || !query.trim()}
-                    onClick={() => void runSearch()}
-                  >
-                    <Search size={14} strokeWidth={1.5} aria-hidden="true" />
-                    {searching ? '检索中…' : '检索'}
-                  </button>
-                </div>
-                {searchError ? <p className="kb-inline-error">{searchError}</p> : null}
-                {searchResult ? (
-                  <div className="kb-results" data-kb-results>
-                    <p className="kb-results-meta">
-                      返回 {searchResult.hits.length} 条 · 注入 {searchResult.tokensUsed} tokens
-                      {searchResult.filteredOut > 0
-                        ? ` · 过滤 ${searchResult.filteredOut} 条`
-                        : ''}
-                    </p>
-                    {searchResult.hits.length === 0 ? (
-                      <p className="kb-empty-hits">没有检索到相关记录，可以换关键词或放宽范围。</p>
-                    ) : (
-                      searchResult.hits.map((hit, index) => (
-                        <KbHitCard
-                          key={hit.citationId}
-                          hit={hit}
-                          index={index}
-                          agentName={
-                            agents[hit.authorAgentId || hit.agentId || ''] ||
-                            hit.authorAgentId ||
-                            hit.agentId ||
-                            '未记录 Agent'
-                          }
-                          sessionTitle={
-                            sessions[hit.sessionId]?.title ||
-                            (sessions[hit.sessionId] ? '未命名会话' : `会话 ${hit.sessionId.slice(0, 8)}`)
-                          }
-                          onOpenConversation={openConversation}
-                        />
-                      ))
-                    )}
-                  </div>
-                ) : null}
-              </section>
-
               {/* S6-1（续）：「检索」与「索引管理」拆成面板内两个分区。
                   S6-2（审查报告）：未建索引时 5 格统计条几乎全是 0/—，
                   夹在检索框与空态卡之间没有信息量 —— 隐藏它，只留空态卡 +
                   「先建索引」；索引建成后再显示。 */}
               <section className="kb-section" data-kb-index-section>
                 <div className="kb-section-head">
-                  <h3 className="kb-section-title">索引管理</h3>
+                  <h3 className="kb-section-title">历史会话索引</h3>
+                  {!notIndexed && <p className="kb-section-desc">要收录新对话，请在知识库设置中手动回填。</p>}
                 </div>
                 {!notIndexed && (
                   <div className="kb-stats" data-kb-stats>
@@ -539,9 +472,9 @@ export function KnowledgeBasePanel({
                       <span className="kb-stat-value">{KB_SCOPE_LABEL[scope]}</span>
                     </div>
                     <div className="kb-stat" data-kb-stat="enabled">
-                      <span className="kb-stat-label">运行状态</span>
+                      <span className="kb-stat-label">当前会话</span>
                       <span className="kb-stat-value">
-                        {sessionDisabled ? '本会话已停' : status.initialized ? '已启用' : '未建索引'}
+                        {sessionDisabled ? '已排除' : '允许收录'}
                       </span>
                     </div>
                   </div>
@@ -614,8 +547,8 @@ export function KnowledgeBasePanel({
                   <div className="kb-settings-body" id="kb-settings-body" data-kb-settings-body>
               <section className="kb-section" data-kb-scope-section>
                 <div className="kb-section-head">
-                  <h3 className="kb-section-title">检索范围</h3>
-                  <p className="kb-section-desc">默认只在本工作区内检索，跨范围需要你显式打开。</p>
+                  <h3 className="kb-section-title">会话检索范围</h3>
+                  <p className="kb-section-desc">默认在本工作区的会话中查找。可在这里扩大历史会话的检索范围。</p>
                 </div>
                 <div className="kb-scope-list" role="radiogroup" aria-label="检索范围">
                   {KB_SCOPE_ORDER.map(item => {
@@ -677,7 +610,7 @@ export function KnowledgeBasePanel({
               <section className="kb-section" data-kb-session-section>
                 <div className="kb-section-head">
                   <h3 className="kb-section-title">当前会话</h3>
-                  <p className="kb-section-desc">关闭后不再写入新切片，已有切片会被删除，聊天记录不受影响。</p>
+                  <p className="kb-section-desc">排除当前会话会删除其已有索引片段，并在手动回填时跳过它。</p>
                 </div>
                 <div className="kb-session-row">
                   <div className="kb-session-main">
@@ -703,14 +636,14 @@ export function KnowledgeBasePanel({
                         <span className="kb-badge" data-kb-stop-reason="none">
                           待建索引
                         </span>
-                        <p className="kb-session-text">建立索引后，新消息才会持续写入切片。</p>
+                        <p className="kb-session-text">手动建立索引后，即可检索已收录的对话。</p>
                       </>
                     ) : (
                       <>
                         <span className="kb-badge" data-kb-stop-reason="none">
-                          索引中
+                          允许收录
                         </span>
-                        <p className="kb-session-text">新消息会持续写入切片，可在下方随时关闭。</p>
+                        <p className="kb-session-text">手动回填时会收录这条会话中的新消息。</p>
                       </>
                     )}
                   </div>
@@ -729,11 +662,9 @@ export function KnowledgeBasePanel({
               {toolPolicy ? (
                 <section className="kb-section" data-kb-tool-section>
                   <div className="kb-section-head">
-                    <h3 className="kb-section-title">Agent 主动检索</h3>
+                    <h3 className="kb-section-title">助手补充检索</h3>
                     <p className="kb-section-desc">
-                      工具默认关闭。开启后该 Agent 可在回答中主动检索并引用历史会话与论文证据；
-                      会话检索每轮最多 {toolPolicy.maxPerTurn} 次，证据工具最多{' '}
-                      {toolPolicy.evidenceMaxPerTurn ?? 6} 次；首轮自动注入不受开关影响。
+                      你明确要求查历史会话时，所选助手可以追加查询，每轮最多 {toolPolicy.maxPerTurn} 次。
                     </p>
                   </div>
                   <div className="kb-agent-list" data-kb-tool-agents>
@@ -743,8 +674,8 @@ export function KnowledgeBasePanel({
                           <span className="kb-agent-name">{agent.name || agent.id}</span>
                           <span className="kb-agent-hint">
                             {agent.supported
-                              ? '开启后该 Agent 可主动检索历史会话与论文证据'
-                              : '该通道不支持工具调用，仅享受首轮自动注入'}
+                              ? '可在你要求查历史的回合中追加查询'
+                              : '该助手可接收你指定检索得到的片段'}
                           </span>
                         </div>
                         {agent.supported ? (
@@ -752,7 +683,7 @@ export function KnowledgeBasePanel({
                             type="button"
                             role="switch"
                             aria-checked={agent.enabled}
-                            aria-label={`${agent.name || agent.id} 主动检索`}
+                            aria-label={`${agent.name || agent.id} 补充检索`}
                             className={`kb-switch${agent.enabled ? ' is-on' : ''}`}
                             data-kb-tool-toggle
                             data-kb-tool-enabled={agent.enabled ? 'true' : 'false'}
@@ -771,7 +702,7 @@ export function KnowledgeBasePanel({
                             </span>
                           </button>
                         ) : (
-                          <span className="kb-agent-unsupported">仅自动注入</span>
+                          <span className="kb-agent-unsupported">仅接收片段</span>
                         )}
                       </div>
                     ))}
@@ -782,7 +713,14 @@ export function KnowledgeBasePanel({
                     </p>
                   ) : null}
                 </section>
-              ) : null}
+              ) : (
+                <section className="kb-section" data-kb-tool-section>
+                  <h3 className="kb-section-title">助手补充检索</h3>
+                  <p className="kb-section-desc" role={toolLoadError ? 'alert' : 'status'}>
+                    {toolLoadError || '正在读取工具设置…'}
+                  </p>
+                </section>
+              )}
 
               <section className="kb-section" data-kb-maintenance>
                 <div className="kb-section-head">
@@ -843,9 +781,14 @@ export function KnowledgeBasePanel({
               </section>
             </>
           ) : null}
-        </div>
-      </section>
-    </div>
+        </div>}
+        <footer className="kb-dock-footer">
+          <span>{view === 'references' ? '随回复保存的检索记录' : view === 'manage' ? '本机资料与索引' : '提交后检索所选来源'}</span>
+          <button type="button" className="kb-link" data-kb-view="manage" aria-pressed={view === 'manage'}
+            onClick={() => selectView(view === 'manage' ? 'search' : 'manage')}><Settings2 size={14} aria-hidden="true" />
+            {view === 'manage' ? '返回检索' : '资料源管理'}</button>
+        </footer>
+      </aside>
   );
 }
 

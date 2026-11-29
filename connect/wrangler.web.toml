@@ -1,0 +1,13 @@
+name = "clab-connect-web"
+compatibility_date = "2026-11-28"
+workers_dev = false
+preview_urls = false
+
+# Keep the more specific /socket/* and /health* routes unassigned in Cloudflare.
+# They take precedence over this route and continue to reach the host tunnel.
+[[routes]]
+pattern = "connect.clab.work/*"
+zone_name = "clab.work"
+
+[assets]
+directory = "./dist"

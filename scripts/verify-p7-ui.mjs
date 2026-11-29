@@ -8,9 +8,8 @@
  *
  * 断言分四组：
  *   [1] 群聊设置面板：点「⋯」从右侧滑出、宽度/位置、Esc 关闭
- *   [2] 昵称 / 群聊备注：点击就地编辑、回车保存、写进 localStorage
- *   [3] 置顶开关 / 免打扰开关 / 群消息设置三档（两者共用同一个 notifyMode，
- *       不能各说各话）
+ *   [2] 群内昵称和列表备注的编辑与持久化
+ *   [3] 列表置顶和群通知四档
  *   [4] 删除聊天记录 / 退出群聊：都过确认框，且真的生效
  *   [5] 点头像 → Agent 详情弹窗（群聊头部成员位 + 消息流头像两条入口）
  *   [6] 液态玻璃：面板与弹窗都半透明 + backdrop-filter 真的生效，
@@ -26,7 +25,7 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_VERIFY_DIST || join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -183,22 +182,8 @@ console.log('\n[1] 群聊设置面板：滑出 / 内容 / 关闭');
 await go('/chat/g1');
 ok((await page.locator('[data-group-settings]').count()) === 0, '初始没有面板');
 
-// 成员栏必须在**打开面板之前**量：面板打开时成员栏让位（同一块右栏位置
-// 只放一个），关掉才回来。所以「同宽同起止」的基准得先取。
-//
-// ⚠️ A72 起成员栏**默认折叠**，此时渲染的是另一根 aside
-// （`aria-label="群聊成员（已折叠）"`，宽 10px 的悬停热区）。
-// 不先展开就量，量到的是那条热区，「面板与它同宽」会变成 10px 的基准，
-// 四条几何断言全部失去意义。所以：先断言默认折叠，再展开，最后才量。
-ok((await page.locator('[data-member-panel-collapsed]').count()) === 1, '成员栏默认折叠（A72）');
-const expandBtn = page.locator('[aria-label="展开群成员"]');
-ok((await expandBtn.count()) === 1, '折叠态有展开按钮');
-if (await expandBtn.count()) {
-  await expandBtn.click();
-  await page.waitForTimeout(450); // 等展开动画结束
-}
-const member = await page.locator('aside[aria-label="群聊成员"]').boundingBox();
-ok(!!member, '群成员侧栏在场（作为对齐基准）', member ? `w=${Math.round(member.width)}` : '无 box');
+ok((await page.locator('[data-member-panel-collapsed]').count()) === 0, '成员管理统一从群设置进入');
+const chatBody = await page.locator('[data-chat-page]').boundingBox();
 
 await page.locator('[data-chat-more]').click();
 await page.waitForTimeout(450); // 等宽度动画结束
@@ -228,21 +213,8 @@ await shot('verify-p7-panel');
   });
   ok(!!box && !!chatRight && Math.abs(chatRight - (box.x + box.width)) < 2, '面板贴聊天列右缘（通栏的基准是栏目，A103 起不再是视口）', box ? `right=${box.x + box.width} chatRight=${chatRight}` : '无 box');
 
-  ok(
-    !!box && !!member && Math.abs(box.y - member.y) < 2,
-    '面板顶边 = 群成员栏顶边（都在会话头部之下）',
-    box && member ? `panel.y=${Math.round(box.y)} member.y=${Math.round(member.y)}` : 'n/a'
-  );
-  ok(
-    !!box && !!member && Math.abs(box.height - member.height) < 2,
-    '面板高度 = 群成员栏高度',
-    box && member ? `panel.h=${Math.round(box.height)} member.h=${Math.round(member.height)}` : 'n/a'
-  );
-  ok(
-    !!box && !!member && Math.abs(box.y + box.height - (member.y + member.height)) < 2,
-    '面板底边 = 群成员栏底边（同起同止）',
-    box && member ? `panel.bottom=${Math.round(box.y + box.height)} member.bottom=${Math.round(member.y + member.height)}` : 'n/a'
-  );
+  ok(!!box && !!chatBody && Math.abs(box.y - chatBody.y) < 2 &&
+    Math.abs(box.height - chatBody.height) < 2, '面板与聊天正文等高，在头部下方对齐');
   // 不再是「整屏模态」：容器只有面板那么宽，左侧区域不被覆盖
   const vp = page.viewportSize();
   ok(!!box && box.width < (vp?.width ?? 0) - 100, '面板不再铺满整屏（左侧消息区不被遮挡）', box ? `w=${Math.round(box.width)} / vp=${vp?.width}` : 'n/a');
@@ -256,14 +228,11 @@ await shot('verify-p7-panel');
   );
 }
 
-// 面板内容按截图的顺序一件不少。
-// G-2（ui-review）：「消息免打扰」开关删了 —— 与「群消息设置」下拉共用
-// notifyMode，是同一状态的两个控件；G-1：「定时任务」钉底固定栏也在面板里。
-for (const label of ['群聊成员', '我在本群的昵称', '群聊备注', '设为置顶', '群消息设置', '删除聊天记录', '退出群聊', '定时任务']) {
+for (const label of ['群聊成员', '消息怎么分派', '更多工具', '群资料', '群消息设置', '删除聊天记录', '退出群聊']) {
   ok((await panel.getByText(label, { exact: true }).count()) >= 1, `面板含「${label}」`);
 }
-ok((await panel.locator('[data-group-nickname]').count()) === 1, '昵称是可点击的编辑项');
-ok((await panel.locator('[data-group-remark]').count()) === 1, '群聊备注是可点击的编辑项');
+ok(!await panel.locator('[data-group-nickname]').isVisible(), '群资料默认折叠');
+ok((await panel.locator('[data-group-remark]').count()) === 0, '备注只在会话列表管理');
 
 // 群成员头像也要有悬停名片（A24 用户要求：这里也要详情弹窗）
 // 与成员栏、通讯录共用同一个 AgentHoverCard —— 三处指向同一份注册表，
@@ -304,21 +273,16 @@ ok((await panel.locator('[data-group-remark]').count()) === 1, '群聊备注是�
     '「退出群聊」在「删除聊天记录」下方（上下排列，不并排）',
     exitBox && clearBox ? `exit.y=${Math.round(exitBox.y)} clear.bottom=${Math.round(clearBox.y + clearBox.height)}` : 'n/a'
   );
-  // 结构断言：aside = 「栏头 + 滚动内容 + 定时任务固定栏」三个孩子。
-  // 早先退出按钮是第三个孩子（shrink-0 的贴底容器），会一直占着面板底部
-  // —— 那正是 2026-10-20 要修掉的形态，危险操作必须留在滚动区里。
-  // G-1（ui-review 17 号图）之后底部固定栏回来了，但里面只有「定时任务」
-  // 这一个入口动作 —— 危险操作的约束不放松，改断结构为「钉的是定时任务」。
+  await panel.getByRole('button', { name: '更多工具' }).click();
   const shape = await panel.evaluate(el => ({
     children: el.children.length,
     exitInScroll: !!(el.children[1]?.querySelector?.('[data-exit-group]')),
     scheduleInScroll: !!(el.children[1]?.querySelector?.('[data-group-schedule]')),
-    lastIsSchedule: !!(el.lastElementChild?.querySelector('[data-group-schedule]')),
-    lastHasExit: !!el.lastElementChild?.querySelector('[data-exit-group]'),
   }));
-  ok(shape.children === 3, '面板结构 = 栏头 + 滚动区 + 定时任务固定栏（G-1）', `children=${shape.children}`);
-  ok(shape.exitInScroll && !shape.lastHasExit, '「退出群聊」在滚动内容里，跟着内容走（不钉底）');
-  ok(shape.lastIsSchedule && !shape.scheduleInScroll, '「定时任务」钉在底部固定栏（G-1）');
+  ok(shape.children === 2, '面板只有栏头和滚动区', `children=${shape.children}`);
+  ok(shape.exitInScroll, '「退出群聊」在滚动内容里');
+  ok(shape.scheduleInScroll, '「本群定时任务」在更多工具里');
+  await panel.getByRole('button', { name: '更多工具' }).click();
 
   // A24 用户反馈：两个按钮都不要红色描边。断言「描边同值」而不是
   // 「描边等于某个具体色」—— 具体色随主题变，但两者必须一致；
@@ -347,7 +311,7 @@ ok((await panel.locator('[data-group-remark]').count()) === 1, '群聊备注是�
 // 再点一次「⋯」即收起 —— 用户明确要求「不必去点空白处」
 await page.locator('[data-chat-more]').click();
 await page.waitForTimeout(150);
-ok((await panelWrap.getAttribute('data-open')) === 'false', '再点一次「⋯」就收起');
+ok(!await panelWrap.isVisible(), '再点一次「⋯」就收起');
 ok((await page.locator('[data-chat-more]').getAttribute('aria-expanded')) === 'false', '按钮 aria-expanded 同步为 false');
 await page.waitForTimeout(350);
 ok((await page.locator('[data-group-settings]').count()) === 0, '收起后从 DOM 卸载');
@@ -360,7 +324,7 @@ ok((await panelWrap.getAttribute('data-open')) === 'true', '再次点开又回�
 // Esc 关闭（带动画退场）
 await page.keyboard.press('Escape');
 await page.waitForTimeout(150);
-ok((await panelWrap.getAttribute('data-open')) === 'false', 'Esc 后面板标记为关闭');
+ok(!await panelWrap.isVisible(), 'Esc 收起面板');
 await page.waitForTimeout(350);
 ok((await page.locator('[data-group-settings]').count()) === 0, '退场动画后面板卸载');
 
@@ -369,6 +333,7 @@ console.log('\n[2] 昵称 / 群聊备注：点击编辑 → 回车保存');
 await page.locator('[data-chat-more]').click();
 await page.waitForTimeout(450);
 
+await panel.locator('[data-group-profile] summary').click();
 await panel.locator('[data-group-nickname]').click();
 const nickInput = panel.locator('input[aria-label="我在本群的昵称"]');
 ok((await nickInput.count()) === 1, '点昵称变成输入框');
@@ -381,21 +346,24 @@ ok((await panel.locator('[data-group-nickname]').innerText()).includes('群里�
   ok(flags.g1?.nickname === '群里的测试昵称', '昵称写进 localStorage（持久化）', JSON.stringify(flags.g1 || null));
 }
 
-await panel.locator('[data-group-remark]').click();
-const remarkInput = panel.locator('input[aria-label="群聊备注"]');
+await page.locator('[data-chat-more]').click();
+const groupListItem = page.locator('[data-conversation-item="g1"]');
+await groupListItem.click({ button: 'right' });
+await page.getByRole('menuitem', { name: '修改备注' }).click();
+const remarkInput = page.getByRole('dialog', { name: '修改备注' }).getByRole('textbox', { name: '备注' });
 await remarkInput.fill('玻璃质感回归群');
 await remarkInput.press('Enter');
 await page.waitForTimeout(200);
-ok((await panel.locator('[data-group-remark]').innerText()).includes('玻璃质感回归群'), '回车后备注保存并回显');
+ok((await groupListItem.innerText()).includes('玻璃质感回归群'), '回车后备注保存并回显');
 await shot('verify-p7-nick-remark');
 
 // ============= [3] 置顶 / 群消息设置 ==============
 console.log('\n[3] 置顶 / 群消息设置（四档）');
-const pinSwitch = panel.getByRole('switch', { name: '设为置顶' });
-ok((await pinSwitch.getAttribute('aria-checked')) === 'false', '置顶默认关');
-await pinSwitch.click();
-await page.waitForTimeout(150);
-ok((await pinSwitch.getAttribute('aria-checked')) === 'true', '点一下置顶打开');
+await groupListItem.click({ button: 'right' });
+ok(await page.getByRole('menuitem', { name: /^置顶/ }).isVisible(), '列表菜单保留置顶');
+ok(await page.getByRole('menuitem', { name: /免打扰/ }).count() === 0, '群聊通知集中在群设置');
+await page.keyboard.press('Escape');
+await page.locator('[data-chat-more]').click();
 
 // G-2（ui-review）：「消息免打扰」开关已删 —— 它与「群消息设置」下拉共用
 // notifyMode，是同一状态的两个控件。四档下拉是唯一入口，静音档从下拉进。

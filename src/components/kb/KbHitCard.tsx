@@ -4,7 +4,6 @@ import { formatTime } from './format';
 
 interface KbHitCardProps {
   hit: KbHit;
-  index: number;
   agentName: string;
   sessionTitle: string;
   onOpenConversation: (sessionId: string, messageId: string) => void;
@@ -18,7 +17,6 @@ interface KbHitCardProps {
  */
 export function KbHitCard({
   hit,
-  index,
   agentName,
   sessionTitle,
   onOpenConversation,
@@ -28,10 +26,7 @@ export function KbHitCard({
 
   return (
     <article className="kb-hit" data-kb-hit>
-      <div className="kb-hit-top">
-        <span className="kb-hit-no">{String(index + 1).padStart(2, '0')}</span>
-        <p className="kb-hit-sum">{hit.summary}</p>
-      </div>
+      <p className="kb-hit-sum">{hit.summary}</p>
 
       <p className="kb-hit-snippet">{hit.snippet}</p>
 

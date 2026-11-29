@@ -108,6 +108,13 @@ const MATRIX: Record<string, PermissionSupport> = {
     },
   },
 
+  // ZCode 0.17.1 rejects ordinary writes and shell redirection in native plan
+  // mode. Clab also removes ExitPlanMode for the duration of a read-only turn.
+  zcode: {
+    enforced: ['plan'],
+    toolWhitelist: { enforced: false, limitation: 'ZCode 按原生计划模式校验工具权限，Clab 未适配完整的工具类别白名单。' },
+  },
+
   // qodercli 1.1.73 --help 实测 `--permission-mode` 五值：
   // default / accept_edits / bypass_permissions / dont_ask / auto。
   //
@@ -184,20 +191,14 @@ const MATRIX: Record<string, PermissionSupport> = {
     },
   },
 
-  // agy 1.1.20 `--help` + 官方 headless 文档实测四档全落地：
-  //   plan → --mode plan（只读）／acceptEdits → --mode accept-edits／
-  //   bypassPermissions → --dangerously-skip-permissions／default → 不传
-  //   （它的默认就是 request-review，headless 下拿不到审批的工具一律 soft-deny）。
-  // ⚠️ soft-deny 的表现是「工具被拒但进程 exit 0」，比我们的 default 更严，
-  //    不是更松 —— 所以记作已强制，但把这条差异写进 limitation。
+  // agy 1.5.18 ACP reports default / accept-edits / auto / plan via session config.
   antigravity: {
-    enforced: FULL,
-    limitation:
-      'default 档在 headless 下是 request-review：需要审批的工具会被 soft-deny（拒绝但不报错、进程 exit 0），比「逐次询问」更严',
+    enforced: ['default', 'acceptEdits', 'bypassPermissions'],
+    deviates: ['plan'],
+    limitation: '计划档由 Antigravity 自己执行，具体工具权限仍受其设置限制。',
     toolWhitelist: {
-      enforced: false,
-      limitation:
-        'agy 的工具白名单只能写在 ~/.gemini/antigravity-cli/settings.json 的 permissions.allow 里，argv 无法按场景传入',
+      enforced: true,
+      limitation: '仅对发起 session/request_permission 的工具生效',
     },
   },
 

@@ -14,6 +14,7 @@
  */
 
 import * as chatDb from '../db.js';
+import { existsSync } from 'node:fs';
 import { normalizeProjectPath } from '../project-key.js';
 import { textOfBlocks } from '../../shared/blocks.js';
 import {
@@ -36,8 +37,11 @@ import {
   countChunks,
   deleteAllChunks,
   deleteSessionChunks,
+  invalidateMessageChunks,
+  deleteSessionState,
   enforceKbLimits,
   getKbDb,
+  kbDbPath,
   getLastChunk,
   getScopePolicy,
   getSessionState,
@@ -82,7 +86,6 @@ export interface BackfillResult {
   since: string | null;
 }
 
-let initialized = false;
 let bootBackfillStarted = false;
 
 /* ══════════════ 「不索引」清单 ══════════════ */
@@ -483,17 +486,17 @@ export function setSessionIndexed(sessionId: string, enabled: boolean): IndexSes
 /* ══════════════ 事件接线 ══════════════ */
 
 function handlePersistEvent(event: KbPersistEvent): void {
+  // 普通发言只保存到聊天记录。清除过期引用时也不创建新索引。
+  if (!existsSync(kbDbPath())) return;
   switch (event.type) {
-    case 'messages-upserted':
-      indexSession(event.sessionId);
-      break;
     case 'message-updated':
     case 'message-deleted':
-      indexSession(event.sessionId, { force: true });
+      // 改写或删除后不能继续暴露旧片段；下次手动回填时生成新版。
+      invalidateMessageChunks(event.sessionId, event.messageId);
       break;
     case 'messages-deleted':
     case 'session-deleted':
-      deleteSessionChunks(event.sessionId);
+      deleteSessionState(event.sessionId);
       break;
     case 'all-cleared':
       deleteAllChunks();
@@ -501,7 +504,7 @@ function handlePersistEvent(event: KbPersistEvent): void {
   }
 }
 
-function attachPersistSink(): void {
+export function attachPersistSink(): void {
   setKbPersistSink(handlePersistEvent);
 }
 
@@ -532,14 +535,13 @@ export function backfillMissingVectors(limit = 2000): number {
 }
 
 /**
- * 启动入口。默认后台跑一次最近 90 天回填；测试可 `{ backfill: false }`
- * 后自己控制时序。
+ * 用户手动初始化。只有明确要求回填时才读会话内容。
  */
 export function bootKnowledgeBase(options: { backfill?: boolean } = {}): ReturnType<typeof getStats> {
   getKbDb();
   attachPersistSink();
 
-  if (options.backfill !== false && !bootBackfillStarted) {
+  if (options.backfill === true && !bootBackfillStarted) {
     bootBackfillStarted = true;
     setTimeout(() => {
       try {
@@ -557,12 +559,11 @@ export function bootKnowledgeBase(options: { backfill?: boolean } = {}): ReturnT
     }, 0);
   }
 
-  initialized = true;
   return getStats();
 }
 
 export function isKnowledgeBaseReady(): boolean {
-  return initialized;
+  return existsSync(kbDbPath());
 }
 
 export function knowledgeBaseStatus(): ReturnType<typeof getStats> & {
@@ -581,7 +582,7 @@ export function knowledgeBaseStatus(): ReturnType<typeof getStats> & {
   return {
     ...getStats(),
     optedOut: readOptOut().size,
-    initialized,
+    initialized: isKnowledgeBaseReady(),
     policy: getScopePolicy(),
     disabledSessions: listSessionStates()
       .filter(s => s.index_enabled === 0)

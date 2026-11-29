@@ -33,20 +33,31 @@ import {
   type CredentialVerdict,
 } from '../credentialStatus.js';
 import { appendFailureAdvice, recoveryHintFor } from '../recovery.js';
+import { prepareGeminiKeyEnvironment, supportsGeminiAuthOverride } from '../geminiKeyEnvironment.js';
+import { claudeProfileEnv } from '../claudeCredentials.js';
+import { claudeMessageReceipt, zcodeSelectionReceipt, zcodeTurnReceipt } from '../provider-receipt.js';
+import { boundProvider, zcodeProviderFile } from '../../shared-providers.js';
 import { withAnswerLanguagePrefix } from '../../answer-language.js';
 import type { AgentDefinition, CliSpec } from '../definitions.js';
 import {
   findExecutable,
+  findWindowsDesktopExecutable,
+  findOpenCodeCli,
+  userAgentBinDirs,
   resolveAnyLaunchTarget,
   isUnresolvedShim,
   isIdeLauncher,
   probeVersion,
   PROBE_VERSION_TIMEOUT_MS,
+  runCapture,
   expandPath,
   shortcutInstallRoot,
   allHostsUnreachable,
   type LaunchTarget,
 } from '../probe.js';
+import { isQoderDesktopSignedIn } from '../familyHints.js';
+import { qoderModelSettings } from '../qoder-models.js';
+import { describeOpenCodeFreeLimit, isOpenCodeFreeModel, openCodeFreeLimitReader } from '../opencode-free-limit.js';
 import type {
   AgentEvent,
   AgentProvider,
@@ -454,7 +465,7 @@ export class CliAdapter implements AgentProvider {
    *      没有任何环境变量记录它，这是唯一稳定的线索
    */
   private searchDirs(): string[] {
-    const dirs = (this.def.extraPaths ?? []).map(expandPath);
+    const dirs = [...(this.def.extraPaths ?? []).map(expandPath), ...userAgentBinDirs()];
 
     const root = (this.def.shortcutNames ?? [])
       .map(name => shortcutInstallRoot(name))
@@ -493,6 +504,9 @@ export class CliAdapter implements AgentProvider {
       } catch {
         /* 不存在就试下一个 */
       }
+    }
+    if (this.descriptor.id === 'opencode') {
+      return findOpenCodeCli();
     }
     return null;
   }
@@ -586,19 +600,57 @@ export class CliAdapter implements AgentProvider {
 
   async probe(): Promise<AgentStatus> {
     const now = new Date().toISOString();
+    const { id } = this.descriptor;
+    const isQoder = id === 'qoder' || id === 'qoder-cn';
+    const desktop = isQoder && isQoderDesktopSignedIn(os.homedir(), id)
+      ? { desktopSignedIn: true }
+      : {};
     const { binPath, blocked } = this.probeTarget(now);
-    if (!binPath) return blocked ?? (this.status as AgentStatus);
+    if (!binPath) {
+      this.status = { ...(blocked ?? (this.status as AgentStatus)), ...desktop };
+      if (id === 'opencode' && this.status.availability === 'not-installed') {
+        const path = findWindowsDesktopExecutable('OpenCode', 'OpenCode.exe', 'OpenCode.lnk');
+        if (path) {
+          this.status.desktopInstallations = [{ name: 'OpenCode 桌面版', path }];
+          this.status.statusSummary = '已检测到 OpenCode 桌面版';
+          this.status.statusDetail = '当前安装中未找到可供 Clab 调用的 OpenCode CLI。';
+          this.status.message = this.status.statusDetail;
+        }
+      }
+      return this.status;
+    }
 
     // P5：探测预算支持 per-agent 覆盖（shim 冷启动慢的 CLI，如 pi 实测 2992ms
     // 卡在默认 3s 边缘）。缺省仍是全局 3s。
     const probeBudget = this.def.probeBudgetMs ?? PROBE_VERSION_TIMEOUT_MS;
+    let auth = this.checkAuth();
+    // Qoder 国际版的模型列表能确认账号状态，也能识别已经失效的本地凭据。
+    // 国内版保留此前的缺失文件检查，等待真机验证。
+    const qoderAuth = isQoder && (id === 'qoder' || auth.unconfirmedFile) && this.target
+      ? runCapture(this.target, ['--list-models'], { timeoutMs: id === 'qoder' ? 10_500 : 9_000 })
+      : undefined;
+    let credentialVerified: true | undefined;
     const { version, raw, timedOut } = await probeVersion(binPath, probeBudget);
 
-    // 版本探测超时（不再连环试三个参数）：状态如实标成「未知」。
-    // 不能因为"没拿到版本号"就判不可用 —— CLI 本身可能是好的，只是启动慢；
-    // 也不能静默当可用 —— 用户需要知道后续可能变慢。
-    if (timedOut) {
+    if (qoderAuth && (!timedOut || id === 'qoder')) {
+      const result = await qoderAuth;
+      const signInRequired = result.code !== null && result.code !== 0 && !result.timedOut &&
+        /\bnot logged in\b|\blogin required\b|\bauthentication required\b|未登录|请先登录/i.test(
+          `${result.stdout}\n${result.stderr}`
+        );
+      if (signInRequired) {
+        auth = { ok: false, declared: true, hint: 'Qoder CLI 需要登录授权。' };
+      } else if (result.code === 0 && result.stdout.trim()) {
+        credentialVerified = true;
+        auth = { ok: true, declared: true, hint: 'Qoder CLI 已通过模型列表检查' };
+      }
+    }
+
+    // 版本号超时不应盖过 Qoder CLI 的登录结论或已保存的本机凭据。
+    const hasQoderAuthEvidence = id === 'qoder' && auth.declared && !auth.unconfirmedFile;
+    if (timedOut && !hasQoderAuthEvidence) {
       this.status = {
+        ...desktop,
         availability: 'unknown',
         installed: true,
         binaryPath: binPath,
@@ -609,11 +661,6 @@ export class CliAdapter implements AgentProvider {
       };
       return this.status;
     }
-
-    // 凭据启发式检查：只做低成本判断，不发起真实调用
-    // （提前到可达性检查之前：两条信息要在同一条 message 里一起给出，
-    //   否则用户只看到「网络不通」，填完 Key 才发现还有另一道门）
-    const auth = this.checkAuth();
 
     // 后端可达性检查：放在凭据判定**之前**给出结论。
     //
@@ -627,6 +674,7 @@ export class CliAdapter implements AgentProvider {
         // 缺凭据时把两件事一起说清：这个 Agent 现在有**两道**门要过。
         const authPart = auth.ok ? '' : ` 另外：${auth.hint}`;
         this.status = {
+          ...desktop,
           availability: 'unreachable',
           installed: true,
           binaryPath: binPath,
@@ -644,7 +692,10 @@ export class CliAdapter implements AgentProvider {
     if (!auth.ok) {
       availability = 'needs-auth';
       message = auth.hint;
-    } else if (!version && raw) {
+    } else if (id === 'qoder' && auth.unconfirmedFile) {
+      availability = 'unknown';
+      message = '暂未确认 Qoder CLI 的登录状态，可以点击连接检查。';
+    } else if (!credentialVerified && !version && raw) {
       // 能起来但输出里没有可识别的版本 —— 多半是原生二进制缺失
       // （Claude Code 的典型症状），或者是首次运行需要初始化
       availability = 'needs-setup';
@@ -662,11 +713,13 @@ export class CliAdapter implements AgentProvider {
     }
 
     this.status = {
+      ...desktop,
       availability,
       installed: true,
       binaryPath: binPath,
       version,
       message,
+      credentialVerified,
       probedAt: now,
     };
     return this.status;
@@ -705,8 +758,10 @@ export class CliAdapter implements AgentProvider {
    * 没有声明入口的 Agent（系统钥匙串登录等）仍然按可用处理 —— 但不假装
    * 「已登录」，文案会明确写「登录态未校验」，并由 recoveryHintFor 给出恢复路径。
    */
-  private checkAuth(): { ok: boolean; hint: string; declared: boolean } {
+  private checkAuth(): { ok: boolean; hint: string; declared: boolean; unconfirmedFile?: boolean } {
     const d = this.def;
+    const shared = boundProvider(d.descriptor.id);
+    if (shared) return { ok: true, declared: true, hint: `已绑定共享配置「${shared.name}」（未校验）` };
 
     if (d.authEnvs?.length) {
       const hit = d.authEnvs.find(name => {
@@ -726,26 +781,27 @@ export class CliAdapter implements AgentProvider {
     }
 
     if (d.authFiles?.length) {
+      const qoderConfigDir = d.descriptor.id === 'qoder' ? process.env.QODER_CONFIG_DIR?.trim() : undefined;
       const home = os.homedir();
-      const hit = d.authFiles.find(rel => {
+      const files = qoderConfigDir ? [path.join(qoderConfigDir, '.auth', 'user')] :
+        d.authFiles.map(rel => path.join(home, rel));
+      const hit = files.some(file => {
         try {
-          return fs.statSync(path.join(home, rel)).isFile();
+          return fs.statSync(file).isFile();
         } catch {
           return false;
         }
       });
       if (hit) {
-        return { ok: true, declared: true, hint: `已检测到凭据（未校验）：~/${hit}` };
+        return { ok: true, declared: true, hint: '已检测到本机登录凭据（未校验）' };
       }
 
-      // 声明了凭据文件但一个都不在 —— 这是**确定的**未登录，不是「检测不到」。
-      const files = d.authFiles.map(f => `~/${f}`).join('、');
+      // 候选文件缺失只说明这一种存储方式未命中。实际连接由厂商客户端验证。
       return {
-        ok: false,
+        ok: true,
         declared: true,
-        hint: `未检测到登录凭据（已检查 ${files}）。怎么恢复：${recoveryHintFor(
-          d.descriptor.id
-        )}`,
+        unconfirmedFile: true,
+        hint: '暂未确认本机登录态，连接时由 Agent 验证',
       };
     }
 
@@ -754,7 +810,7 @@ export class CliAdapter implements AgentProvider {
       return {
         ok: false,
         declared: true,
-        hint: `未检测到登录凭据（已检查环境变量 ${d.authEnvs.join(
+        hint: `${d.descriptor.apiKeyOnly ? '未配置 API Key' : '未检测到登录凭据'}（已检查环境变量 ${d.authEnvs.join(
           '、'
         )}）。怎么恢复：${recoveryHintFor(d.descriptor.id)}`,
       };
@@ -790,6 +846,11 @@ export class CliAdapter implements AgentProvider {
    * 却仍显示不可达」成为必然。
    */
   private effectiveBackendHosts(): string[] {
+    const shared = boundProvider(this.descriptor.id);
+    if (shared) {
+      const url = new URL(shared.baseUrl);
+      return url.hostname.includes(':') ? [] : [url.host + (!url.port && url.protocol === 'http:' ? ':80' : '')];
+    }
     const envName = this.def.backendHostOverrideEnv;
     const raw = envName ? (process.env[envName] ?? '').trim() : '';
     if (raw) {
@@ -805,12 +866,20 @@ export class CliAdapter implements AgentProvider {
 
   // ============= 调用 =============
 
-  async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
+  async *send(ctx: SendContext, applyEnvironment?: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv): AsyncIterable<AgentEvent> {
+    if (this.descriptor.id === 'qoder') {
+      const model = ctx.model || 'Auto';
+      if (!qoderModelSettings(model).enabled) {
+        yield { type: 'error', message: `Qoder 的 ${model} 已关闭。请在模型菜单中选择已开启的模型。` };
+        return;
+      }
+      ctx = { ...ctx, model };
+    }
     /**
      * 冷启动优化：不要再把首字等在一次进程探测上。
      *
      * 定位（findBin / 垫片解析）是纯同步的，先做掉；版本/凭据/网络探测
-     * 放到后台回填。探测结果只会影响「状态徽标」和错误提示，不影响
+     * 放到后台回填。探测结果可用于选取已知旧版 CLI 的兼容输出，不阻塞
      * 这一轮能不能发 —— 唯一例外是连可执行文件都定位不到，那就按原
      * 路径快速失败（这条路径不 spawn 任何东西）。
      */
@@ -840,6 +909,7 @@ export class CliAdapter implements AgentProvider {
     // `--input-format stream-json`。flag 位置只有 buildArgs 知道
     // （与 variadic 的 --allowedTools 有冲突），适配器只做「要不要双向」的决定。
     const bidi = this.spec.bidi === true;
+    const replyScope = bidi ? randomUUID() : '';
     // A223：简单 stdin 输入。与 bidi 共用「stdin 是管道」的进程形态，
     // 但语义不同：写完 prompt 立即 EOF，没有后续控制协议。
     const stdinPrompt = !bidi && this.spec.stdinPrompt === true;
@@ -853,7 +923,24 @@ export class CliAdapter implements AgentProvider {
      * 不多一个字节 —— 这是本项设置「零副作用」的定义方式。
      */
     const promptForCli = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
-    const args = this.spec.buildArgs(
+    const shared = applyEnvironment ? undefined : boundProvider(this.descriptor.id);
+    if (shared) ctx = { ...ctx, model: shared.model };
+    if (this.descriptor.id === 'zcode') {
+      yield { type: 'init', sessionId: ctx.sessionId, receipt: shared
+        ? { source: 'shared', providerName: shared.name, providerHost: new URL(shared.baseUrl).host, requestedModel: shared.model }
+        : { source: 'agent', providerName: 'ZCode 本机配置' } };
+    }
+    let version = this.status?.version;
+    if (shared && this.descriptor.id === 'zcode') {
+      const binary = this.status?.binaryPath ?? this.findBin();
+      if (!version && binary) version = (await probeVersion(binary, this.def.probeBudgetMs)).version;
+      if (!version || !/^\d+\.\d+\.\d+/.test(version) || this.spec.legacyOutput?.(version)) {
+        yield { type: 'error', message: '共享配置需要 ZCode 0.17.1 或更高版本，请检查本机引擎版本。' };
+        return;
+      }
+    }
+    const output = (version && this.spec.legacyOutput?.(version)) || this.spec;
+    const args = output.buildArgs(
       promptForCli,
       bidi ? { ...ctx, inputFormat: 'stream-json' as const } : ctx
     );
@@ -864,35 +951,64 @@ export class CliAdapter implements AgentProvider {
       type: 'init',
       sessionId: ctx.sessionId,
       model: ctx.model,
-      source: this.spec.parse === 'text' ? 'parsed_text' : 'structured_cli',
+      source: output.parse === 'text' ? 'parsed_text' : 'structured_cli',
     };
 
     const queue = new AsyncQueue<AgentEvent>();
     const target = this.target;
 
     let child: CliChild | BidiChild;
+    let cleanupProvider: (() => void) | undefined;
     try {
+      const cwd = ctx.cwd || process.cwd();
+      let env: NodeJS.ProcessEnv = {
+        ...childEnv(),
+        ...(ctx.historySearchTool ? { CLAB_KB_SESSION_ID: ctx.sessionId } : {}),
+        ...(target.env ?? {}),
+      };
+      if (this.descriptor.id === 'claude') {
+        env = applyEnvironment ? applyEnvironment(env) : claudeProfileEnv(env, ctx.model, shared
+          ? { key: shared.key, baseUrl: shared.baseUrl, model: shared.model, authType: shared.authType === 'bearer' ? 'bearer' : undefined }
+          : undefined);
+      }
+      if (this.descriptor.id === 'zcode' && shared) {
+        const native = zcodeProviderFile(shared);
+        env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = native.filename;
+        cleanupProvider = native.cleanup;
+      }
+      if (this.descriptor.id === 'gemini') {
+        const auth = prepareGeminiKeyEnvironment(env, cwd);
+        if (auth.needsAuthOverride) {
+          const binPath = this.status?.binaryPath ?? this.findBin();
+          const detectedVersion = version ?? (binPath ? (await probeVersion(binPath, this.def.probeBudgetMs)).version : undefined);
+          if (!supportsGeminiAuthOverride(detectedVersion)) {
+            throw new Error('Gemini CLI 保存了旧认证方式。请更新到 0.65.0 或更高版本，或在 Gemini CLI 中改用 API Key。');
+          }
+        }
+        env = auth.env;
+      }
       // 类型说明：三元表达式把 stdio 的字面量类型 widen 成了 string[]，
       // spawn 的返回值随之退化成 ChildProcess。两条分支的实际形状分别就是
       // CliChild / BidiChild，这里按事实收窄，别让后面每个调用点都写 `as`。
       child = spawn(target.command, [...target.prefixArgs, ...args], {
-        cwd: ctx.cwd || process.cwd(),
+        cwd,
         // target.env 是启动目标的一部分（如 Trae 的 ELECTRON_RUN_AS_NODE=1），
         // 必须垫在子进程环境之上 —— 少了它 Electron 会以 GUI 模式启动，
         // 挂一个看不见的窗口，stdout 永远不出东西。
         // A176：会话 id 由宿主注入，MCP 配置里不写死；kb.search 只信任这个环境变量。
-        env: {
-          ...childEnv(),
-          ...(ctx.sessionId ? { CLAB_KB_SESSION_ID: ctx.sessionId } : {}),
-          ...(target.env ?? {}),
-        },
+        env,
         shell: false,           // ★ 关键：不经过 shell
         windowsHide: true,
         // A106：stdin 需要写 prompt（bidi / stdinPrompt）时走管道；
         // 一次性模式仍是 'ignore' —— 部分 CLI 见 stdin 是 TTY 会进交互模式。
         stdio: needsStdin ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
       }) as CliChild | BidiChild;
+      if (cleanupProvider) {
+        child.once('close', cleanupProvider);
+        child.once('error', cleanupProvider);
+      }
     } catch (err) {
+      cleanupProvider?.();
       yield { type: 'error', message: `启动失败：${(err as Error).message}` };
       return;
     }
@@ -940,6 +1056,9 @@ export class CliAdapter implements AgentProvider {
     // 一次对话就能把 HTTP 请求永久挂住（codex 实测如此）。
     let killed: 'abort' | 'timeout' | 'fatal' | null = null;
     let fatalDetail = '';
+    let freeLimitDetail: string | undefined;
+    const freeLimitReader = this.descriptor.id === 'opencode' && isOpenCodeFreeModel(ctx.model)
+      ? openCodeFreeLimitReader(ctx.model) : undefined;
     /** A106：取消 SIGKILL 升级的函数；进程退出时调用 */
     let cancelKill: (() => void) | null = null;
     /** A205：本次 send() 是否已经结算；`close` 与有界兜底只允许结算一次 */
@@ -955,10 +1074,15 @@ export class CliAdapter implements AgentProvider {
       settleTimer.unref?.();
     };
 
+    const releaseRun = () => {
+      if (this.running.get(ctx.sessionId) === child) this.running.delete(ctx.sessionId);
+      if (this.armSettlers.get(ctx.sessionId) === armSettleTimer) this.armSettlers.delete(ctx.sessionId);
+    };
+
     const timeoutMs = this.spec.timeoutMs ?? (ENV_TOTAL_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
     // 静默判定只对流式协议（jsonl/text）生效：json-object 单次模式在进程
     // 结束前没有任何增量输出，静默判定必然误杀，只受总墙钟约束。
-    const streaming = this.spec.parse !== 'json-object';
+    const streaming = output.parse !== 'json-object';
     const idleMs = streaming
       ? this.spec.idleTimeoutMs ?? (ENV_IDLE_TIMEOUT_MS || DEFAULT_IDLE_TIMEOUT_MS)
       : 0;
@@ -1044,6 +1168,7 @@ export class CliAdapter implements AgentProvider {
     });
 
     let stderrBuf = '';
+    let zcodeSession: string | undefined;
     let lineBuf = '';
     /** 'json-object' 模式的 stdout 累积区（进程结束时整体解析） */
     let jsonBuf = '';
@@ -1163,7 +1288,7 @@ export class CliAdapter implements AgentProvider {
         requestId,
         () => ({ behavior: 'deny', reasonCode: 'timeout' }),
         PERMISSION_TIMEOUT,
-        ctx.sessionId,
+        replyScope,
         () => ({ behavior: 'deny', reasonCode: 'cancelled' })
       );
       if (decision.behavior === 'allow') {
@@ -1219,7 +1344,7 @@ export class CliAdapter implements AgentProvider {
     const handleJsonLine = (line: string) => {
       // A205：同上 —— 已中止就不再解析迟到的事件
       if (killed === 'abort') return;
-      const trimmed = line.trim();
+      const trimmed = (shared ? line.replaceAll(shared.key, '[redacted]') : line).trim();
       if (!trimmed) return;
       let obj: unknown;
       try {
@@ -1233,6 +1358,16 @@ export class CliAdapter implements AgentProvider {
       }
       // A106：双向模式下控制消息优先分流。它不是普通事件 —— 喂给 mapLine
       // 只会被当成无价值行丢掉，而那个请求就永远挂着（等它的是 8 分钟超时）。
+      if (this.descriptor.id === 'zcode') {
+        const nativeId = (obj as { sessionId?: unknown } | null)?.sessionId;
+        if (typeof nativeId === 'string') zcodeSession = nativeId;
+        const receipt = zcodeSelectionReceipt(obj, shared?.id);
+        if (receipt) queue.push({ type: 'init', sessionId: ctx.sessionId, receipt });
+      }
+      if (this.descriptor.id === 'claude') {
+        const receipt = claudeMessageReceipt(obj);
+        if (receipt) queue.push({ type: 'init', sessionId: ctx.sessionId, receipt });
+      }
       if (bidi) {
         const ask = classifyControlMessage(obj);
         if (ask) {
@@ -1249,7 +1384,7 @@ export class CliAdapter implements AgentProvider {
           type: 'init',
           sessionId: ctx.sessionId,
           resumeToken: token,
-          source: this.spec.parse === 'text' ? 'parsed_text' : 'structured_cli',
+          source: output.parse === 'text' ? 'parsed_text' : 'structured_cli',
         });
       }
       const mapped = mapLine?.(obj);
@@ -1298,12 +1433,12 @@ export class CliAdapter implements AgentProvider {
       // M01-adjacent：任何输出都证明进程活着 —— 重置静默看门狗。
       // 哪怕是 ANSI 噪音 / 空行也算：这里判的是「进程活性」不是「事件密度」。
       noteOutput();
-      if (this.spec.parse === 'jsonl') {
+      if (output.parse === 'jsonl') {
         lineBuf += chunk;
         const lines = lineBuf.split(/\r?\n/);
         lineBuf = lines.pop() ?? '';   // 最后一段可能是半行，留着
         for (const line of lines) handleJsonLine(line);
-      } else if (this.spec.parse === 'json-object') {
+      } else if (output.parse === 'json-object') {
         // 只累积不解析：整体是不是合法 JSON 要等进程结束才知道
         // （半截 JSON 逐行 parse 必然失败，然后按纯文本显示出来 —— 那就全毁了）
         jsonBuf += stripAnsi(chunk);
@@ -1314,7 +1449,17 @@ export class CliAdapter implements AgentProvider {
 
     child.stderr.on('data', (chunk: string) => {
       noteOutput(); // stderr 同样算「活着」（重连提示、进度条都走这里）
+      if (freeLimitReader) {
+        // OpenCode's verbose diagnostics can contain entire prompts and request bodies.
+        const limit = freeLimitReader(stripAnsi(chunk));
+        if (!killed && limit) {
+          freeLimitDetail = describeOpenCodeFreeLimit(limit);
+          stopAll('fatal');
+        }
+        return;
+      }
       stderrBuf += stripAnsi(chunk);
+      if (shared) stderrBuf = stderrBuf.replaceAll(shared.key, '[redacted]');
       // 保留尾部，避免无限增长
       if (stderrBuf.length > 8000) stderrBuf = stderrBuf.slice(-8000);
 
@@ -1367,8 +1512,7 @@ export class CliAdapter implements AgentProvider {
       // A106：进程已经退了，SIGKILL 升级没必要再执行
       cancelKill?.();
       cancelKill = null;
-      this.running.delete(ctx.sessionId);
-      this.armSettlers.delete(ctx.sessionId);
+      releaseRun();
 
       if (forced) {
         try {
@@ -1384,9 +1528,13 @@ export class CliAdapter implements AgentProvider {
       }
 
       // 冲刷 jsonl 残留
-      if (this.spec.parse === 'jsonl' && lineBuf.trim()) handleJsonLine(lineBuf);
+      if (output.parse === 'jsonl' && lineBuf.trim()) handleJsonLine(lineBuf);
       // json-object：把整个累积区当一个 JSON 走同一条管线（续接令牌 / 映射 / 用量）
-      if (this.spec.parse === 'json-object' && jsonBuf.trim()) handleJsonLine(jsonBuf);
+      if (output.parse === 'json-object' && jsonBuf.trim()) handleJsonLine(jsonBuf);
+      if (zcodeSession) {
+        const receipt = zcodeTurnReceipt(zcodeSession, started, shared?.id);
+        if (receipt) queue.push({ type: 'init', sessionId: ctx.sessionId, receipt });
+      }
 
       const elapsed = Date.now() - started;
 
@@ -1410,6 +1558,17 @@ export class CliAdapter implements AgentProvider {
         queue.close();
         return;
       }
+      if (shared && (killed === 'fatal' || code !== 0)) {
+        const diagnostic = stderrBuf + '\n' + lastStructuredError;
+        const status = /(?:status(?:Code)?\s*[:=]\s*|HTTP\s+)(401|402|403|429)\b/i.exec(diagnostic)?.[1];
+        if (status || /provider authentication failed/i.test(diagnostic)) {
+          const advice = status === '402' ? '请检查套餐余额。' : status === '429' ? '请检查限流或共享额度。' : '请检查密钥和该模型的调用权限。';
+          queue.push({ type: 'error', message: `共享配置「${shared.name}」调用 ${shared.model} 失败（${new URL(shared.baseUrl).host}${status ? '，HTTP ' + status : ''}）。${advice}` });
+          if (!sawDone) queue.push({ type: 'done', durationMs: elapsed });
+          queue.close();
+          return;
+        }
+      }
       if (killed === 'fatal') {
         // 同样的判死路径有两种原因，文案不能混：
         //   - 登录态缺失（agy 未登录时会打印授权 URL 然后干等 60 秒）
@@ -1420,7 +1579,7 @@ export class CliAdapter implements AgentProvider {
           : `${this.descriptor.name} 遇到不可恢复的错误，已终止：\n${fatalDetail || '未提供详细信息'}`;
         queue.push({
           type: 'error',
-          message: appendFailureAdvice(this.descriptor.id, base),
+          message: freeLimitDetail ?? appendFailureAdvice(this.descriptor.id, base),
         });
         queue.push({ type: 'done', durationMs: elapsed });
         queue.close();
@@ -1476,18 +1635,9 @@ export class CliAdapter implements AgentProvider {
       for await (const ev of queue) yield ev;
     } finally {
       unlinkAbort();
-      // A106：消费方提前收尾（客户端断开）时进程可能还活着 ——
-      // 走同一条优雅终止链，不让 CLI 成为没人管的孤儿。
-      if (!child.killed && this.running.has(ctx.sessionId)) {
-        terminateGracefully(child, TERM_GRACE_MS);
-      }
-      // A205：消费方提前走了也要保证「kill 之后不被残留管道拖住」
-      armSettleTimer();
-      this.armSettlers.delete(ctx.sessionId);
-      this.running.delete(ctx.sessionId);
-      // A106：双向模式的待答复权限请求随之作废（前端不等了）。
-      // A108：只作废本会话的 —— 同一 Agent 可能同时在别的会话里等答复
-      this.replies.clear(ctx.sessionId);
+      if (!settled) stopAll('abort');
+      releaseRun();
+      if (bidi) this.replies.clear(replyScope);
     }
   }
 
@@ -1509,5 +1659,10 @@ export class CliAdapter implements AgentProvider {
    */
   resolvePermission(requestId: string, decision: PermissionDecision): boolean {
     return this.replies.settle(requestId, decision);
+  }
+
+  dispose(): void {
+    for (const sessionId of this.running.keys()) this.abort(sessionId);
+    this.replies.clear();
   }
 }

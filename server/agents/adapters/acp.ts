@@ -23,13 +23,13 @@ import path from 'path';
 import { AsyncQueue, linkAbort } from '../channel.js';
 import {
   findExecutable,
+  userAgentBinDirs,
   resolveAnyLaunchTarget,
   isUnresolvedShim,
   isIdeLauncher,
   expandPath,
   shortcutInstallRoot,
   killProcessTree,
-  type LaunchTarget,
 } from '../probe.js';
 import type { AgentDefinition } from '../definitions.js';
 import { kbMcpServerSpec, KB_MCP_SERVER_NAME } from '../../kb/tool.js';
@@ -44,7 +44,11 @@ import type {
 import { decideAcpToolAccess } from '../toolPolicy.js';
 // 「该 Agent 永久」的落库查询（2026-11-12 变体 A）：命中即在弹卡前自动放行
 import { hasAgentGrant } from '../../permission-grants.js';
-import { appendFailureAdvice, recoveryHintFor } from '../recovery.js';
+import { appendFailureAdvice, classifyFailure, recoveryHintFor } from '../recovery.js';
+import { dataDirPath } from '../../paths.js';
+import { resolveVendorComponentBinary } from '../vendorComponents.js';
+import { detectAntigravityDesktop } from '../antigravityDesktop.js';
+import { ANTIGRAVITY_GOOGLE_CONNECTION_ERROR, antigravityNetworkEnv, googleLoginUnreachable } from '../antigravityNetwork.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import type { ScenarioTool } from '../../../shared/scenarios.js';
 import {
@@ -63,6 +67,7 @@ import {
 } from '../../../shared/model-route.js';
 import { applyModelRoute, resolveModelRoute } from '../../model-route-resolution.js';
 import { modelRoutesForAgent } from '../../modelRoutes.js';
+import type { ReasoningConfig } from '../modelCatalog.js';
 
 /**
  * 从 ACP 归一化后的选项里挑一个回给服务端。
@@ -88,6 +93,38 @@ interface AcpModelOption {
   modelId: string;
   name: string;
   description?: string;
+  reasoning?: ReasoningConfig;
+}
+
+const THOUGHT_LABELS: Record<string, string> = {
+  off: '关闭', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大',
+};
+
+function acpReasoningForModels(
+  models: AcpModelOption[],
+  available: unknown,
+  configs: readonly AcpConfigOptionLike[],
+  modelConfigId: string,
+  thoughtConfigId: string,
+  preferredModel: string | undefined,
+  preferredEffort: string | undefined,
+): AcpModelOption[] {
+  const selectedModel = configs.find(config => config?.id === modelConfigId)?.currentValue;
+  const thought = configs.find(config => config?.id === thoughtConfigId);
+  const reported = Array.isArray(available) ? available.filter(isAcpModelOption) : [];
+  return models.map(model => {
+    const values = model.modelId === selectedModel && Array.isArray(thought?.options)
+      ? thought.options.map(option => option?.value).filter(value => typeof value === 'string')
+      : Object.keys(THOUGHT_LABELS).filter(level =>
+        reported.some(option => option.modelId === `${model.modelId}-${level}`));
+    if (values.length === 0) return model;
+    const levels = [...new Set(values)].map(value => ({ value, label: THOUGHT_LABELS[value] ?? value }));
+    const declaredDefault = model.modelId === preferredModel ? preferredEffort : undefined;
+    return {
+      ...model,
+      reasoning: { levels, ...(declaredDefault && values.includes(declaredDefault) ? { defaultLevel: declaredDefault } : {}) },
+    };
+  });
 }
 
 /** ACP 上报的模型条目只认 modelId；name 缺失时退回 id，不凭空编展示名。 */
@@ -221,6 +258,7 @@ export class AcpPromptHardCapError extends Error {
 
 /** promptHardCapMs 缺省值相对 requestTimeoutMs 的倍数（90s × 20 = 30 分钟）。 */
 const PROMPT_HARD_CAP_FACTOR = 20;
+const ANTIGRAVITY_WORK_IDLE_FACTOR = 3;
 
 function resolveTimeoutMs(optionValue: number | undefined, fallback: number): number {
   if (typeof optionValue === 'number' && Number.isFinite(optionValue) && optionValue > 0) {
@@ -238,14 +276,26 @@ function resolveTimeoutMs(optionValue: number | undefined, fallback: number): nu
  * 请求超时专用错误。自愈逻辑靠 `instanceof` 区分「超时」（可自愈）与
  * 「进程退出 / 协议错误」（走各自的既有路径），不能靠解析错误字符串。
  */
+class AcpRpcError extends Error {
+  constructor(readonly code: number | undefined, message: string) {
+    super(`ACP 错误 ${code ?? ''}: ${message}`);
+  }
+}
+
 export class AcpRequestTimeoutError extends Error {
-  constructor(method: string) {
-    super(`ACP 请求超时：${method}`);
+  constructor(method: string, message = `ACP 请求超时：${method}`) {
+    super(message);
     this.name = 'AcpRequestTimeoutError';
   }
 }
 
+class AcpPromptCancelledError extends Error {}
+
 type Json = Record<string, unknown>;
+
+type PromptActivity =
+  | { type: 'thinking' | 'reply' }
+  | { type: 'tool'; id: string; running: boolean };
 
 /** 极简 JSON-RPC 2.0 stdio 客户端（换行分隔，非 LSP 的 Content-Length 分帧） */
 interface PendingRequest {
@@ -253,17 +303,21 @@ interface PendingRequest {
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
   method: string;
+  sessionId?: string;
   /** 活动续期：有产出就把窗口往后推，但总时长受 hardDeadline 限制 */
   renew?: {
     windowMs: number;
+    workWindowMs?: number;
     hardDeadline: number;
     startedAt: number;
     activityCount: number;
-    lastError: Error | null;
+    thinking?: boolean;
+    runningTools?: Set<string>;
+    waitingForPermission?: boolean;
   };
 }
 
-class JsonRpcStdio {
+export class JsonRpcStdio {
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
   private buf = '';
@@ -287,6 +341,8 @@ class JsonRpcStdio {
   constructor(private readonly child: ChildProcessWithoutNullStreams) {
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+    // 取消请求可能正好撞上子进程退出；连接的 close 回调负责结束在飞请求。
+    child.stdin.on('error', () => {});
     child.stdout.on('data', (chunk: string) => this.feed(chunk));
     child.on('close', code => {
       this.closed = true;
@@ -329,7 +385,7 @@ class JsonRpcStdio {
       clearTimeout(p.timer);
       if (msg.error) {
         const e = msg.error as { message?: string; code?: number };
-        p.reject(new Error(`ACP 错误 ${e.code ?? ''}: ${e.message ?? '未知'}`));
+        p.reject(new AcpRpcError(e.code, e.message ?? '未知'));
       } else {
         p.resolve(msg.result);
       }
@@ -344,12 +400,18 @@ class JsonRpcStdio {
     if (msg.method) this.onNotification?.(msg);
   }
 
-  /** 定时器到点：有触顶标记就报 hard-cap 文案，否则报普通请求超时。 */
-  private expire(id: number): void {
+  private expire(id: number, hitHardDeadline = false, work?: 'thinking' | 'tool'): void {
     const p = this.pending.get(id);
     if (!p) return;
     this.pending.delete(id);
-    p.reject(p.renew?.lastError ?? new AcpRequestTimeoutError(p.method));
+    if (hitHardDeadline && p.renew) {
+      p.reject(new AcpPromptHardCapError(Math.max(1, Math.round((Date.now() - p.renew.startedAt) / 60_000))));
+      return;
+    }
+    const detail = work === 'thinking' ? '模型推理' : work === 'tool' ? '工具执行' : undefined;
+    p.reject(new AcpRequestTimeoutError(p.method, detail
+      ? `Antigravity CLI 的${detail}长时间未回传进度，已超时停止。继续时可复用已保存的工具结果和文件（session/prompt）。`
+      : undefined));
   }
 
   /**
@@ -361,23 +423,25 @@ class JsonRpcStdio {
     method: string,
     params: Json,
     timeoutMs = DEFAULT_REQUEST_TIMEOUT,
-    renew?: { windowMs: number; hardCapMs: number }
+    renew?: { windowMs: number; hardCapMs: number; workWindowMs?: number }
   ): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error('ACP 进程未运行'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const startedAt = Date.now();
-      const timer = setTimeout(() => this.expire(id), timeoutMs);
+      const timer = setTimeout(() => this.expire(id, !!renew && renew.hardCapMs <= timeoutMs),
+        renew ? Math.min(timeoutMs, renew.hardCapMs) : timeoutMs);
       timer.unref?.();
       this.pending.set(id, {
         resolve, reject, timer, method,
+        sessionId: typeof params.sessionId === 'string' ? params.sessionId : undefined,
         ...(renew ? {
           renew: {
             windowMs: renew.windowMs,
+            workWindowMs: renew.workWindowMs,
             hardDeadline: startedAt + renew.hardCapMs,
             startedAt,
             activityCount: 0,
-            lastError: null as Error | null,
           },
         } : {}),
       });
@@ -388,46 +452,51 @@ class JsonRpcStdio {
   /**
    * 记录一条「这一轮还活着」的活动，重置所有可续期请求的空闲窗口。
    *
-   * 为什么按 method 而不是按 sessionId：JsonRpcStdio 是通用 stdio JSON-RPC
-   * 客户端，不认识 ACP 的会话语义；调用方（适配器）在确认这条通知属于当前
-   * 会话后才调它。同时只会有一条 session/prompt 在飞（send 是逐轮串行），
-   * 按 method 定位既不误伤别的 RPC，也不引入协议耦合。
+   * 按会话续期。等待用户审批时沿用单轮硬上限，收到答复后恢复空闲计时。
    *
    * @returns 实际被续期的请求数（0 = 没有可续期的在飞请求）
    */
-  noteActivity(method: string): number {
+  noteActivity(method: string, sessionId: string, waitingForPermission?: boolean, activity?: PromptActivity): number {
     let touched = 0;
     const now = Date.now();
     for (const [id, p] of this.pending) {
-      if (!p.renew || p.method !== method) continue;
-      if (now >= p.renew.hardDeadline) {
-        // 触顶：不再续期，把失败原因升级成「有产出但太久」的诚实文案。
-        // 让当前窗口自然到点，到点时 expire() 会读这个标记报 hard-cap 错误。
-        p.renew.lastError = new AcpPromptHardCapError(
-          Math.max(1, Math.round((now - p.renew.startedAt) / 60000))
-        );
-        touched++;
-        continue;
+      const renew = p.renew;
+      if (!renew || p.method !== method || p.sessionId !== sessionId || now >= renew.hardDeadline) continue;
+      if (waitingForPermission !== undefined) renew.waitingForPermission = waitingForPermission;
+      if (activity?.type === 'thinking' || activity?.type === 'reply') {
+        renew.thinking = activity.type === 'thinking';
+      } else if (activity?.type === 'tool') {
+        if (activity.running) {
+          const tools = (renew.runningTools ??= new Set());
+          if (!tools.has(activity.id)) renew.thinking = false;
+          tools.add(activity.id);
+        } else {
+          renew.runningTools?.delete(activity.id);
+        }
       }
       clearTimeout(p.timer);
-      p.renew.activityCount++;
-      const remaining = p.renew.hardDeadline - now;
-      const win = Math.min(p.renew.windowMs, remaining);
-      const t = setTimeout(() => {
-        // 这个窗口若正好把请求推到硬上限（remaining ≤ windowMs），到点时要报
-        // 「有产出但太久」而不是普通超时——否则用户看到的还是那句无助的超时。
-        if (Date.now() >= p.renew!.hardDeadline) {
-          p.renew!.lastError = new AcpPromptHardCapError(
-            Math.max(1, Math.round((Date.now() - p.renew!.startedAt) / 60000))
-          );
-        }
-        this.expire(id);
-      }, win);
-      t.unref?.();
-      p.timer = t;
+      renew.activityCount++;
+      const phase = renew.thinking ? 'thinking' : renew.runningTools?.size ? 'tool' : undefined;
+      const work = renew.workWindowMs ? phase : undefined;
+      const remaining = renew.hardDeadline - now;
+      const idleWindow = work ? renew.workWindowMs ?? renew.windowMs : renew.windowMs;
+      const window = renew.waitingForPermission ? remaining : idleWindow;
+      p.timer = setTimeout(() => this.expire(id, remaining <= window, work), Math.min(remaining, window));
+      p.timer.unref?.();
       touched++;
     }
     return touched;
+  }
+
+  cancelPrompt(sessionId: string): void {
+    for (const [id, p] of this.pending) {
+      if (p.method !== 'session/prompt' || p.sessionId !== sessionId) continue;
+      clearTimeout(p.timer);
+      this.pending.delete(id);
+      this.notify('session/cancel', { sessionId });
+      p.reject(new AcpPromptCancelledError());
+      return;
+    }
   }
 
   /** 供闸门读取：当前在飞 prompt 被续期的次数（0 = 从未活动续期）。 */
@@ -466,34 +535,49 @@ class JsonRpcStdio {
   }
 }
 
+export function resolveAcpBin(def: AgentDefinition): string | null {
+  const component = def.acp?.managedComponent;
+  const managed = component && resolveVendorComponentBinary(component);
+  if (managed) return managed;
+  const root = (def.shortcutNames ?? []).map(shortcutInstallRoot).find(Boolean);
+  const engines = (def.engineCandidates ?? []).map(candidate =>
+    path.resolve(expandPath(root ? candidate.replace('{root}', root) : candidate))
+  );
+  const dirs = [...(def.extraPaths ?? []).map(expandPath), ...engines.map(file => path.dirname(file)), ...userAgentBinDirs()];
+  return findExecutable(def.descriptor.command || 'hermes-acp', dirs) ?? engines.find(file => {
+    try { return fs.statSync(file).isFile(); } catch { return false; }
+  }) ?? null;
+}
+
 export class AcpAdapter implements AgentProvider {
   readonly descriptor: AgentDescriptor;
 
   private readonly def: AgentDefinition;
-  private target: LaunchTarget | null = null;
   private status: AgentStatus | null = null;
 
   /** 常驻 ACP 进程 */
   private child: ChildProcessWithoutNullStreams | null = null;
   private rpc: JsonRpcStdio | null = null;
   private starting: Promise<JsonRpcStdio> | null = null;
+  private readonly antigravityEnvs = new WeakMap<JsonRpcStdio, NodeJS.ProcessEnv>();
+  private readonly antigravityNetworkChecks = new WeakMap<JsonRpcStdio, Promise<boolean>>();
 
   /** 本应用的会话 ID → ACP 的 sessionId */
-  private acpSessions = new Map<string, string>();
+  private acpSessions = new Map<string, { id: string; historySearchTool: boolean }>();
   /** ACP sessionId → 当前正在消费的事件队列 */
   private streams = new Map<string, AsyncQueue<AgentEvent>>();
   /**
-   * ACP sessionId → 该轮对话的场景工具白名单。
+   * ACP sessionId → 该轮对话的工具权限。
    *
    * 权限请求是**服务端主动发来**的（`session/request_permission`），
    * 那时手里只有 acpSessionId，拿不到当初的 SendContext，
    * 所以必须在这里按会话存一份，否则白名单在 ACP 上无从判断。
    */
-  private allowlists = new Map<string, ScenarioTool[] | undefined>();
+  private turnPermissions = new Map<string, { allowedTools?: ScenarioTool[]; fullAccess: boolean }>();
   /** 待答复的权限请求：requestId → { rpcId, acpSessionId, options } */
   private pendingPerms = new Map<
     string,
-    { rpcId: unknown; options: PermissionOption[] }
+    { rpcId: unknown; sessionId: string; options: PermissionOption[] }
   >();
   private agentInfo: { name?: string; version?: string } | null = null;
   /** session/new 返回的模型清单，供前端选择（Hermes availableModels + DSH configOptions） */
@@ -544,54 +628,6 @@ export class AcpAdapter implements AgentProvider {
 
   // ============= 进程管理 =============
 
-  /**
-   * 快捷方式反推的安装根（ZCode / DSH 这类安装目录自选的桌面应用）。
-   * 没有 shortcutNames 或反推不到时返回 null。
-   */
-  private shortcutRoot(): string | null {
-    return (
-      (this.def.shortcutNames ?? [])
-        .map(name => shortcutInstallRoot(name))
-        .find((r): r is string => Boolean(r)) ?? null
-    );
-  }
-
-  /** engineCandidates 展开 `{root}` 后的文件完整路径（供「文件直接命中」兜底） */
-  private engineFiles(): string[] {
-    const root = this.shortcutRoot();
-    return (this.def.engineCandidates ?? []).map(cand => {
-      const filled = root && cand.includes('{root}') ? cand.replace('{root}', root) : cand;
-      return path.resolve(expandPath(filled));
-    });
-  }
-
-  /**
-   * 定位 ACP 可执行文件。
-   *
-   * hermes：命令名 + extraPaths 就够（bin 目录固定）。
-   * DSH：桌面版安装目录用户自选、exe 不在 PATH —— 与 CliAdapter 的
-   * searchDirs 同构：extraPaths + engineCandidates 所在目录（{root} 由
-   * 快捷方式反推），最后兜底逐个检查引擎候选文件本身。
-   */
-  private resolveBin(): string | null {
-    const root = this.shortcutRoot();
-    const dirs = (this.def.extraPaths ?? []).map(expandPath);
-    for (const cand of this.def.engineCandidates ?? []) {
-      const filled = root && cand.includes('{root}') ? cand.replace('{root}', root) : cand;
-      dirs.push(path.dirname(expandPath(filled)));
-    }
-    const hit = findExecutable(this.def.descriptor.command || 'hermes-acp', dirs);
-    if (hit) return hit;
-    for (const file of this.engineFiles()) {
-      try {
-        if (fs.statSync(file).isFile()) return file;
-      } catch {
-        /* 候选不存在就试下一个 */
-      }
-    }
-    return null;
-  }
-
   /** 启动 ACP 进程并完成 initialize（幂等；initialize 超时自愈：杀树重建后重试一次） */
   private ensureRpc(): Promise<JsonRpcStdio> {
     if (this.rpc && !this.rpc.isClosed) return Promise.resolve(this.rpc);
@@ -624,7 +660,7 @@ export class AcpAdapter implements AgentProvider {
         if (!(err instanceof AcpRequestTimeoutError)) throw err;
         if (attempt >= this.retryBudget) {
           throw attempt > 0
-            ? new Error(sessionTimeoutExhausted(this.descriptor.name, 'initialize'))
+            ? new AcpRequestTimeoutError('initialize', sessionTimeoutExhausted(this.descriptor.name, 'initialize'))
             : err; // 预算为 0：没重建过，诚实报原始超时，不谎称「已重启」
         }
         console.error('[ACP] initialize 超时，自动重启连接并重试一次');
@@ -634,17 +670,17 @@ export class AcpAdapter implements AgentProvider {
 
   /** 单次「spawn + initialize」。失败时回收这次拉起的进程（超时挂死进程不回收 = 每次重试都再拖满超时）。 */
   private async startRpcOnce(): Promise<JsonRpcStdio> {
-    const binPath = this.resolveBin();
+    const binPath = resolveAcpBin(this.def);
     if (!binPath) throw new Error(`未找到 ${this.def.descriptor.command}`);
 
-    this.target = resolveAnyLaunchTarget(binPath);
-    if (isUnresolvedShim(this.target, binPath)) {
+    const target = resolveAnyLaunchTarget(binPath);
+    if (isUnresolvedShim(target, binPath)) {
       throw new Error('无法解析 ACP 启动垫片（不退回 shell 执行）');
     }
     // A119：IDE 启动器守卫。ACP 是长连接，接错目标不会「报错」而是
     // 拉起一个 IDE 窗口然后 stdin 永远等不到 initialize 应答 ——
     // 表现成握手超时，比 CLI 那边更难定位。见 isIdeLauncher()。
-    if (isIdeLauncher(this.target)) {
+    if (isIdeLauncher(target)) {
       throw new Error(
         `${binPath} 是 IDE 的命令行入口，不是 ACP agent（它会拉起 IDE 窗口而不是走 stdio 协议）`
       );
@@ -659,15 +695,16 @@ export class AcpAdapter implements AgentProvider {
     // deleteEnv 最后剔除（DSH：NODE_OPTIONS 会干扰 exe-as-node 启动）。
     const spawnEnv: NodeJS.ProcessEnv = {
       ...process.env,
-      ...(this.target.env ?? {}),
+      ...(target.env ?? {}),
       ...(this.def.acp?.env ?? {}),
       NO_COLOR: '1',
       FORCE_COLOR: '0',
     };
     for (const key of this.def.acp?.deleteEnv ?? []) delete spawnEnv[key];
-    const child = spawn(this.target.command, [...this.target.prefixArgs, ...acpArgs], {
+    const env = this.descriptor.id === 'antigravity' ? await antigravityNetworkEnv(spawnEnv) : spawnEnv;
+    const child = spawn(target.command, [...target.prefixArgs, ...acpArgs], {
       cwd: process.cwd(),
-      env: spawnEnv,
+      env,
       shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -684,6 +721,7 @@ export class AcpAdapter implements AgentProvider {
     child.on('error', () => { /* 由 onClose 统一处理 */ });
 
     const rpc = new JsonRpcStdio(child);
+    if (this.descriptor.id === 'antigravity') this.antigravityEnvs.set(rpc, env);
     // 进程死亡时，在飞请求（initialize / session/new / prompt）的报错要带 stderr 尾部
     rpc.stderrTail = () => errTail;
     rpc.onNotification = msg => this.handleNotification(msg);
@@ -707,7 +745,7 @@ export class AcpAdapter implements AgentProvider {
       // 进程没了，会话映射与待答复的权限请求全部作废。
       // 留着它们，下次 send 会拿死 sessionId 去 prompt。
       this.acpSessions.clear();
-      this.allowlists.clear();
+      this.turnPermissions.clear();
       this.pendingPerms.clear();
     };
 
@@ -763,7 +801,7 @@ export class AcpAdapter implements AgentProvider {
     }
     this.streams.clear();
     this.acpSessions.clear();
-    this.allowlists.clear();
+    this.turnPermissions.clear();
     this.pendingPerms.clear();
   }
 
@@ -787,7 +825,12 @@ export class AcpAdapter implements AgentProvider {
 
     // 活动续期：这条通知证明该会话的 agent 还在产出，把 session/prompt
     // 的空闲窗口往后推。必须先过上面的归属检查——别的会话的通知不能给我续期。
-    this.rpc?.noteActivity('session/prompt');
+    if (this.descriptor.id === 'antigravity') {
+      const activity = antigravityPromptActivity(update);
+      if (activity) this.rpc?.noteActivity('session/prompt', sessionId, undefined, activity);
+    } else {
+      this.rpc?.noteActivity('session/prompt', sessionId);
+    }
 
     const ev = mapUpdate(update);
     if (Array.isArray(ev)) ev.forEach(item => queue.push(item));
@@ -800,6 +843,12 @@ export class AcpAdapter implements AgentProvider {
     if (msg.method === 'session/request_permission') {
       const acpSessionId = params.sessionId as string | undefined;
       const queue = acpSessionId ? this.streams.get(acpSessionId) : undefined;
+      if (!queue || !acpSessionId) {
+        this.rpc?.respond(msg.id, { outcome: { outcome: 'cancelled' } });
+        return;
+      }
+      const permissions = this.turnPermissions.get(acpSessionId);
+      this.rpc?.noteActivity('session/prompt', acpSessionId);
       const toolCall = (params.toolCall ?? {}) as Json;
       // P4：选项先归一化再使用。认不出的 kind 直接丢，不按 allow/deny 猜；
       // 归一化结果既用于回包选择，也原样发给前端渲染。
@@ -811,7 +860,7 @@ export class AcpAdapter implements AgentProvider {
       // 见 toolPolicy.ts 的 ACP_KIND_CATEGORY。
       const title = String(toolCall.title ?? toolCall.kind ?? 'tool');
       const gate = decideAcpToolAccess(
-        acpSessionId ? this.allowlists.get(acpSessionId) : undefined,
+        permissions?.allowedTools,
         toolCall.kind as string | undefined,
         title
       );
@@ -826,6 +875,12 @@ export class AcpAdapter implements AgentProvider {
             ? { outcome: { outcome: 'selected', optionId: reject.id } }
             : { outcome: { outcome: 'cancelled' } }
         );
+        return;
+      }
+
+      const allowOnce = permissions?.fullAccess && options.find(option => option.kind === 'allow_once');
+      if (allowOnce) {
+        this.rpc?.respond(msg.id, { outcome: { outcome: 'selected', optionId: allowOnce.id } });
         return;
       }
 
@@ -854,23 +909,16 @@ export class AcpAdapter implements AgentProvider {
       }
 
       const requestId = randomUUID();
-      this.pendingPerms.set(requestId, { rpcId: msg.id, options });
-
-      if (queue) {
-        queue.push({
-          type: 'permission_request',
-          requestId,
-          toolUseId: toolCall.toolCallId as string | undefined,
-          toolName: String(toolCall.title ?? toolCall.kind ?? 'tool'),
-          input: (toolCall.rawInput ?? {}) as Record<string, unknown>,
-          // 服务端一个选项都没给时保持缺省，UI 退回两按钮兜底
-          ...(options.length ? { options } : {}),
-        });
-      } else {
-        // 没有消费者就直接拒绝，避免 ACP 侧永久挂起
-        this.rpc?.respond(msg.id, { outcome: { outcome: 'cancelled' } });
-        this.pendingPerms.delete(requestId);
-      }
+      this.pendingPerms.set(requestId, { rpcId: msg.id, sessionId: acpSessionId, options });
+      this.rpc?.noteActivity('session/prompt', acpSessionId, true);
+      queue.push({
+        type: 'permission_request',
+        requestId,
+        toolUseId: toolCall.toolCallId as string | undefined,
+        toolName: title,
+        input: (toolCall.rawInput ?? {}) as Record<string, unknown>,
+        ...(options.length ? { options } : {}),
+      });
       return;
     }
 
@@ -888,56 +936,164 @@ export class AcpAdapter implements AgentProvider {
     this.rpc?.respondError(msg.id, -32601, `未实现的方法：${msg.method}`);
   }
 
+  private rememberModels(res: Json): void {
+    const available = (res.models as { availableModels?: unknown } | undefined)?.availableModels;
+    const config = res.configOptions ?? res.configurationOptions;
+    const configs: readonly AcpConfigOptionLike[] = Array.isArray(config) ? config : [];
+    const discovered = parseAcpModelConfigOptions(configs);
+    const routes = dedupeModelRoutes([...discovered, ...modelRoutesForAgent(this.descriptor.id)]);
+    if (routes.length > 0) this.modelRoutes = routes;
+    // Antigravity exposes the model and thought level separately in configOptions.
+    // Its legacy availableModels lists combinations of the same two values.
+    const sessionOptions = this.def.acp?.sessionOptions;
+    const legacy = sessionOptions && discovered.length ? undefined : available;
+    const merged = mergeAcpModelOptions(legacy, routes);
+    if (merged.length > 0) this.models = sessionOptions
+      ? acpReasoningForModels(merged, available, configs, sessionOptions.model, sessionOptions.reasoning,
+          this.def.defaultModel, sessionOptions.defaultReasoning)
+      : merged;
+  }
+
+  private async checkSession(rpc: JsonRpcStdio): Promise<void> {
+    const cwd = path.join(dataDirPath, 'acp-probe', this.descriptor.id);
+    fs.mkdirSync(cwd, { recursive: true });
+    const timeout = Math.min(30_000, this.requestTimeoutMs);
+    const result = await rpc.request('session/new', { cwd, mcpServers: [] }, timeout) as Json;
+    if (typeof result?.sessionId !== 'string' || !result.sessionId) {
+      throw new Error('ACP 未返回有效会话 ID');
+    }
+    try {
+      this.rememberModels(result);
+    } finally {
+      await rpc.request('session/close', { sessionId: result.sessionId }, Math.min(5_000, timeout)).catch(() => undefined);
+    }
+  }
+
+  private async explainSessionFailure(err: unknown, rpc?: JsonRpcStdio): Promise<string> {
+    const message = (err as Error).message;
+    const env = rpc && this.antigravityEnvs.get(rpc);
+    // agy conflates silent login network failures with an absent login.
+    if (!rpc || !env || !(err instanceof AcpRpcError) || err.code !== -32000 ||
+      !/Authentication required/i.test(message)) return message;
+    let check = this.antigravityNetworkChecks.get(rpc);
+    if (!check) {
+      check = googleLoginUnreachable(env).finally(() => this.antigravityNetworkChecks.delete(rpc));
+      this.antigravityNetworkChecks.set(rpc, check);
+    }
+    return (await check) ? ANTIGRAVITY_GOOGLE_CONNECTION_ERROR : message;
+  }
+
+  private async setSessionOptions(rpc: JsonRpcStdio, sessionId: string, ctx: SendContext): Promise<void> {
+    const options = this.def.acp?.sessionOptions;
+    if (!options) return;
+    const set = (configId: string, value: string) =>
+      rpc.request('session/set_config_option', { sessionId, configId, value }, this.requestTimeoutMs);
+    const mode = options.modes[ctx.permissionMode ?? 'default'] ?? options.modes.default;
+    if (mode) await set(options.mode, mode);
+
+    const preferred = this.models.find(model => model.modelId === this.def.defaultModel)?.modelId;
+    const requested = parseModelRouteValue(ctx.model)?.modelId ?? preferred;
+    // 旧 CLI 会话可能保存了模型和推理档位组合后的名称。
+    const legacy = requested?.match(/^(.*)-(low|medium|high|xhigh|max)$/);
+    const legacyModel = legacy && this.models.some(model => model.modelId === legacy[1]) ? legacy : null;
+    let configs: AcpConfigOptionLike[] | undefined;
+    if (requested) {
+      const requestedModel = legacyModel?.[1] ?? requested;
+      const response = await set(options.model, requestedModel) as Json;
+      const returned = response.configOptions ?? response.configurationOptions;
+      configs = Array.isArray(returned) && returned.length ? returned : undefined;
+      if (ctx.conversationOnly) {
+        const activeModel = configs?.find(config => config.id === options.model)?.currentValue;
+        if (activeModel !== requestedModel) throw new Error(`Antigravity 未确认模型 ${requestedModel}`);
+      }
+    }
+    const reasoning = ctx.reasoningEffort || legacyModel?.[2] || (requested && requested === preferred ? options.defaultReasoning : undefined);
+    if (reasoning && (!configs || configs.find(config => config.id === options.reasoning)?.options?.some(option => option.value === reasoning))) {
+      await set(options.reasoning, reasoning);
+    }
+  }
+
+  private async openSession(rpc: JsonRpcStdio, params: Json, resumeToken?: string | null): Promise<Json> {
+    if (resumeToken && this.def.acp?.resumeSessions) {
+      try {
+        const resumed = await rpc.request('session/resume', { ...params, sessionId: resumeToken }, this.requestTimeoutMs) as Json;
+        return { ...resumed, sessionId: resumeToken };
+      } catch (error) {
+        const stale = error instanceof AcpRpcError && (
+          error.code === -32601 || error.code === -32602 || /session.*(?:not found|does not exist|unknown)|unknown.*session/i.test(error.message)
+        );
+        if (!stale) throw error;
+      }
+    }
+    return await rpc.request('session/new', params, this.requestTimeoutMs) as Json;
+  }
+
   // ============= 探测 =============
 
   async probe(): Promise<AgentStatus> {
-    const now = new Date().toISOString();
-    const binPath = this.resolveBin();
+    const probedAt = new Date().toISOString();
+    const binPath = resolveAcpBin(this.def);
+    const desktopInstallations = this.descriptor.id === 'antigravity' ? detectAntigravityDesktop() : [];
+    const evidence = desktopInstallations.length ? { probedAt, desktopInstallations } : { probedAt };
 
     if (!binPath) {
       this.status = {
+        ...evidence,
         availability: 'not-installed',
         installed: false,
-        message: `未找到 \`${this.def.descriptor.command}\`。怎么恢复：${
-          this.def.descriptor.installHint ?? recoveryHintFor(this.descriptor.id)
-        }`,
-        probedAt: now,
+        ...(desktopInstallations.length ? {
+          message: '已检测到桌面应用，连接 Clab 所需的 Antigravity CLI（agy）未找到。',
+          statusSummary: '已检测到桌面应用',
+          statusDetail: '在下方下载运行组件，或安装 Google 官方 Antigravity CLI。',
+        } : {
+          message: `未找到 \`${this.def.descriptor.command}\`。怎么恢复：${
+            this.def.descriptor.installHint ?? recoveryHintFor(this.descriptor.id)
+          }`,
+        }),
       };
       return this.status;
     }
 
-    // 真正跑一次 initialize —— 这是唯一能确证「ACP 进程可用」的方式。
-    // 但 initialize 只证明「进程会说话」，它不验证凭据、也不验证
-    // session/new 能不能建出会话 —— 实测事故里 gateway 挂死时 initialize
-    // 一样能过，于是 probe 报「在线」而第一次发消息挂满默认 90 秒超时。
-    // 为什么不在这里真跑一次 session/new 验证：会真的建出 ACP 会话
-    // （泄漏），而 probe 只该问「活着吗」。所以把能力边界写进文案。
+    // initialize 检查协议。声明 probeSession 的 Agent 还会创建并关闭一个临时会话，
+    // 用于读取会话配置和区分运行时可达、缺少凭据这两种状态。
+    let rpc: JsonRpcStdio | undefined;
     try {
-      await this.ensureRpc();
+      rpc = await this.ensureRpc();
+      const checkedSession = Boolean(this.def.acp?.probeSession);
+      if (checkedSession) await this.checkSession(rpc);
       this.status = {
+        ...evidence,
         availability: 'ready',
         installed: true,
         binaryPath: binPath,
         version: this.agentInfo?.version,
-        message: this.agentInfo?.version
+        message: checkedSession ? 'ACP 连接及会话创建成功' : this.agentInfo?.version
           ? `ACP 握手成功（凭据未校验；会话创建未验证）：${this.agentInfo.name ?? 'agent'} v${this.agentInfo.version}`
           : 'ACP 握手成功（凭据未校验；会话创建未验证）',
         statusSummary: this.agentInfo?.version
           ? `ACP 握手成功：${this.agentInfo.name ?? 'agent'} v${this.agentInfo.version}`
           : 'ACP 握手成功',
-        statusDetail: '凭据未校验；会话创建未验证',
-        probedAt: now,
+        statusDetail: checkedSession ? '已通过 ACP 创建测试会话' : '凭据未校验；会话创建未验证',
       };
     } catch (err) {
+      const message = await this.explainSessionFailure(err, rpc);
+      const failure = classifyFailure(message);
+      const needsAuth = this.def.acp?.probeSession && failure === 'auth';
+      const network = this.descriptor.id === 'antigravity' && failure === 'network';
+      const timedOut = err instanceof AcpRequestTimeoutError;
+      if ((needsAuth || network) && this.rpc === rpc && this.streams.size === 0) this.destroyConnection();
       this.status = {
-        availability: 'needs-setup',
+        ...evidence,
+        availability: needsAuth ? 'needs-auth' : network ? 'unreachable' : timedOut ? 'unknown' : 'needs-setup',
         installed: true,
+        ...(timedOut ? { probeState: 'timeout' } : {}),
         binaryPath: binPath,
-        message: appendFailureAdvice(
+        version: this.agentInfo?.version,
+        ...(network ? { statusSummary: '网络不通', statusDetail: message } : {}),
+        message: network ? message : appendFailureAdvice(
           this.descriptor.id,
-          `ACP 握手失败：${(err as Error).message}`
+          `ACP 检查失败：${message}`
         ),
-        probedAt: now,
       };
     }
     return this.status;
@@ -957,21 +1113,29 @@ export class AcpAdapter implements AgentProvider {
     }
 
     // 取得（或新建）ACP 会话
-    let acpSessionId = this.acpSessions.get(ctx.sessionId);
+    const cached = ctx.conversationOnly ? undefined : this.acpSessions.get(ctx.sessionId);
+    const historySearchTool = !!(ctx.historySearchTool && !ctx.conversationOnly && this.def.acp?.resumeSessions);
+    let acpSessionId = cached?.id;
+    const resumeToken = ctx.resumeToken === undefined ? acpSessionId : ctx.resumeToken;
     const cwd = ctx.cwd || process.cwd();
+    if (acpSessionId && this.def.acp?.resumeSessions && (resumeToken !== acpSessionId || historySearchTool !== cached?.historySearchTool)) {
+      this.acpSessions.delete(ctx.sessionId);
+      await rpc.request('session/close', { sessionId: acpSessionId }, 5_000).catch(() => undefined);
+      acpSessionId = undefined;
+    }
 
     if (!acpSessionId) {
       // A176：ACP 的 stdio MCP 配置（env 必须是 [{name,value}] 数组）。
       // 会话 id 随进程环境注入，工具侧不接受调用方传 sessionId。
-      const kbSpec = kbMcpServerSpec(ctx.sessionId, this.descriptor.id);
-      const mcpServers = [
+      const kbSpec = historySearchTool ? kbMcpServerSpec(ctx.sessionId, this.descriptor.id) : undefined;
+      const mcpServers = kbSpec ? [
         {
           name: KB_MCP_SERVER_NAME,
           command: kbSpec.command,
           args: kbSpec.args,
           env: Object.entries(kbSpec.env).map(([name, value]) => ({ name, value })),
         },
-      ];
+      ] : [];
 
       // 超时自愈循环：第一次超时 → 杀整棵进程树 + 清映射 + 重建连接，再试一次
       //（预算 retryBudget=1，防死循环）。第二次仍超时才把诚实文案交给用户，
@@ -981,29 +1145,18 @@ export class AcpAdapter implements AgentProvider {
       // 一句死板报错，而且越试越糟。
       for (let attempt = 0; ; attempt++) {
         try {
-          const res = (await rpc.request('session/new', { cwd, mcpServers }, this.requestTimeoutMs)) as Json;
-          acpSessionId = res.sessionId as string;
-          this.acpSessions.set(ctx.sessionId, acpSessionId);
-
-          // Hermes 走 models.availableModels；DSH 0.2.2-rc.5 的 session/new
-          // 把它放在 configOptions[model].options 的 provider 分组里（实测
-          // models.availableModels 为空）。两者都收，前者排在前面保持旧行为。
-          const available = (res.models as { availableModels?: unknown } | undefined)?.availableModels;
-          const discovered = parseAcpModelConfigOptions(
-            (res.configOptions ?? res.configurationOptions) as readonly AcpConfigOptionLike[] | null | undefined
-          );
-          // 用户登记过的路由也属于这个 Agent；否则「设置里存好了」在菜单里
-          // 等于不存在。现场发现的排在前面，同名时保留 ACP 原文的展示名。
-          const routes = dedupeModelRoutes([
-            ...discovered,
-            ...modelRoutesForAgent(this.descriptor.id),
-          ]);
-          if (routes.length > 0) this.modelRoutes = routes;
-          const merged = mergeAcpModelOptions(available, routes);
-          if (merged.length > 0) this.models = merged;
+          const res = await this.openSession(rpc, { cwd, mcpServers }, resumeToken);
+          if (typeof res?.sessionId !== 'string' || !res.sessionId) throw new Error('ACP 未返回有效会话 ID');
+          acpSessionId = res.sessionId;
+          if (!ctx.conversationOnly) this.acpSessions.set(ctx.sessionId, { id: acpSessionId, historySearchTool });
+          this.rememberModels(res);
           break;
         } catch (err) {
           const timeout = err instanceof AcpRequestTimeoutError;
+          if (ctx.conversationOnly && timeout) {
+            yield { type: 'error', message: `创建 ACP 会话失败：${(err as Error).message}` };
+            return;
+          }
           if (timeout && attempt < SESSION_NEW_RETRY_BUDGET) {
             console.error('[ACP] session/new 超时，自动重启连接（杀进程树）并重试');
             try {
@@ -1027,9 +1180,13 @@ export class AcpAdapter implements AgentProvider {
             };
             return;
           }
+          const message = await this.explainSessionFailure(err, rpc);
+          if (message === ANTIGRAVITY_GOOGLE_CONNECTION_ERROR && this.rpc === rpc && this.streams.size === 0) {
+            this.destroyConnection();
+          }
           yield {
             type: 'error',
-            message: `创建 ACP 会话失败：${(err as Error).message}`,
+            message: `创建 ACP 会话失败：${message}`,
           };
           return;
         }
@@ -1040,8 +1197,19 @@ export class AcpAdapter implements AgentProvider {
     // 继续交给 ACP Agent 自己决定（Hermes 的既有行为不变）。
     // 归属闸在这里是硬要求：没在本次 session/new 里发现的路由宁可报错，
     // 也不能让 ACP 悄悄用默认模型回一句「成功」。
+    const closeConversation = () => {
+      if (ctx.conversationOnly) void rpc.request('session/close', { sessionId: acpSessionId }, 5_000).catch(() => undefined);
+    };
     const requestedRoute = parseModelRouteValue(ctx.model);
-    if (requestedRoute?.providerId) {
+    if (this.def.acp?.sessionOptions) {
+      try {
+        await this.setSessionOptions(rpc, acpSessionId, ctx);
+      } catch (err) {
+        closeConversation();
+        yield { type: 'error', message: `配置 ACP 会话失败：${(err as Error).message}` };
+        return;
+      }
+    } else if (requestedRoute?.providerId) {
       const resolved = resolveModelRoute(requestedRoute, {
         agentId: this.descriptor.id,
         availableRoutes: this.modelRoutes,
@@ -1070,6 +1238,10 @@ export class AcpAdapter implements AgentProvider {
       }
     }
 
+    if (ctx.signal?.aborted) {
+      closeConversation();
+      return;
+    }
     yield {
       type: 'init',
       sessionId: ctx.sessionId,
@@ -1078,30 +1250,41 @@ export class AcpAdapter implements AgentProvider {
       source: 'native',
     };
 
+    if (ctx.signal?.aborted) {
+      closeConversation();
+      return;
+    }
     const queue = new AsyncQueue<AgentEvent>();
     this.streams.set(acpSessionId, queue);
-    this.allowlists.set(acpSessionId, ctx.allowedTools);
+    this.turnPermissions.set(acpSessionId, {
+      allowedTools: ctx.allowedTools,
+      fullAccess: this.def.acp?.clientApprovesFullAccess === true && ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly,
+    });
 
     const acpSession = acpSessionId;
+    const prompt = rpc.request(
+      'session/prompt',
+      {
+        sessionId: acpSession,
+        prompt: [{ type: 'text', text: buildPrompt(ctx) }],
+      },
+      this.requestTimeoutMs,
+      {
+        windowMs: this.requestTimeoutMs,
+        hardCapMs: this.promptHardCapMs,
+        ...(this.descriptor.id === 'antigravity' && {
+          workWindowMs: this.requestTimeoutMs * ANTIGRAVITY_WORK_IDLE_FACTOR,
+        }),
+      }
+    );
     // ACP 的中止方式是发 session/cancel 通知（linkAbort 会处理「信号已中止」）
     const unlinkAbort = linkAbort(ctx.signal, () => {
-      rpc.notify('session/cancel', { sessionId: acpSession });
+      rpc.cancelPrompt(acpSession);
       queue.close();
     });
 
     // prompt 的返回是「整轮结束」，流式内容走 session/update 通知
-    rpc
-      .request(
-        'session/prompt',
-        {
-          sessionId: acpSessionId,
-          prompt: [{ type: 'text', text: buildPrompt(ctx) }],
-        },
-        this.requestTimeoutMs,
-        // 有产出就续期：慢任务（工具调用多、思考多轮）不再被固定 90s 误杀；
-        // 完全静默仍按 requestTimeoutMs 快速失败；总时长受 promptHardCapMs 封顶。
-        { windowMs: this.requestTimeoutMs, hardCapMs: this.promptHardCapMs }
-      )
+    void prompt
       .then(res => {
         const usage = (res as Json)?.usage as Json | undefined;
         queue.push({
@@ -1113,6 +1296,10 @@ export class AcpAdapter implements AgentProvider {
         queue.close();
       })
       .catch(err => {
+        if (err instanceof AcpPromptCancelledError) return;
+        if (err instanceof AcpRequestTimeoutError || err instanceof AcpPromptHardCapError) {
+          rpc.notify('session/cancel', { sessionId: acpSession });
+        }
         queue.push({ type: 'error', message: (err as Error).message });
         queue.push({ type: 'done', durationMs: Date.now() - started });
         queue.close();
@@ -1123,22 +1310,37 @@ export class AcpAdapter implements AgentProvider {
     } finally {
       unlinkAbort();
       this.streams.delete(acpSessionId);
-      this.allowlists.delete(acpSessionId);
+      this.turnPermissions.delete(acpSessionId);
+      for (const [id, pending] of this.pendingPerms) {
+        if (pending.sessionId !== acpSessionId) continue;
+        this.pendingPerms.delete(id);
+        rpc.respond(pending.rpcId, { outcome: { outcome: 'cancelled' } });
+      }
+      closeConversation();
     }
   }
 
   abort(sessionId: string): void {
-    const acpSessionId = this.acpSessions.get(sessionId);
+    const acpSessionId = this.acpSessions.get(sessionId)?.id;
     if (acpSessionId && this.rpc) {
-      this.rpc.notify('session/cancel', { sessionId: acpSessionId });
+      this.rpc.cancelPrompt(acpSessionId);
       this.streams.get(acpSessionId)?.close();
     }
+  }
+
+  resetSession(sessionId: string): void {
+    const acpSessionId = this.acpSessions.get(sessionId)?.id;
+    if (!acpSessionId) return;
+    this.acpSessions.delete(sessionId);
+    void this.rpc?.request('session/close', { sessionId: acpSessionId }, 5_000).catch(() => undefined);
   }
 
   resolvePermission(requestId: string, decision: PermissionDecision): boolean {
     const pending = this.pendingPerms.get(requestId);
     if (!pending || !this.rpc) return false;
     this.pendingPerms.delete(requestId);
+    const stillWaiting = Array.from(this.pendingPerms.values()).some(item => item.sessionId === pending.sessionId);
+    this.rpc.noteActivity('session/prompt', pending.sessionId, stillWaiting);
 
     // 按 id 精确回选；没带 id 就按行为找第一档；找不到一律 cancelled。
     // 绝不能「退回第一个选项」—— 服务端给的顺序里第一个可能是 reject。
@@ -1163,6 +1365,26 @@ export class AcpAdapter implements AgentProvider {
 }
 
 // ============= 协议 → 统一事件 映射 =============
+
+function antigravityPromptActivity(update: Json): PromptActivity | undefined {
+  switch (update.sessionUpdate) {
+    case 'agent_thought_chunk':
+    case 'agent_message_chunk':
+      if (extractText(update.content)?.trim()) {
+        return { type: update.sessionUpdate === 'agent_thought_chunk' ? 'thinking' : 'reply' };
+      }
+      return;
+    case 'tool_call':
+    case 'tool_call_update': {
+      const { status, toolCallId } = update;
+      if (typeof toolCallId === 'string' &&
+          (status === 'in_progress' || status === 'completed' || status === 'failed')) {
+        return { type: 'tool', id: toolCallId, running: status === 'in_progress' };
+      }
+      return;
+    }
+  }
+}
 
 /**
  * 把 ACP 的 session/update 映射成统一事件；返回 null 表示无需呈现

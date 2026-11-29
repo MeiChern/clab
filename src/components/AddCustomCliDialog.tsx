@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Check, Loader2, Play, Terminal, X } from 'lucide-react';
 import { Button } from 'tdesign-react';
 import { useTranslation, type MessageKey } from '../i18n';
+import type { RegisteredAgent } from '../types';
 import { api } from '../api';
 
 /**
@@ -29,6 +30,7 @@ interface AddCustomCliDialogProps {
   onClose: () => void;
   /** 保存成功后回调（上层刷新名册） */
   onSaved: () => void;
+  onStartChat?: (agent: RegisteredAgent) => void;
 }
 
 /** 与后端 SELECTABLE_CAPABILITIES 对齐（shared 化收益低——6 个词的枚举） */
@@ -52,7 +54,7 @@ interface TrialResult {
 
 const FIELD_LABEL: React.CSSProperties = { color: 'var(--td-text-color-secondary)' };
 
-export function AddCustomCliDialog({ open, editingId, onClose, onSaved }: AddCustomCliDialogProps) {
+export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartChat }: AddCustomCliDialogProps) {
   const { t } = useTranslation();
   const [name, setName] = useState('');
   const [command, setCommand] = useState('');
@@ -153,7 +155,7 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved }: AddCus
     }
   };
 
-  const save = async () => {
+  const save = async (startChat = false) => {
     setSaving(true);
     setError('');
     try {
@@ -171,8 +173,9 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved }: AddCus
         setError(String(data.error ?? ''));
         return;
       }
-      onSaved();
       onClose();
+      if (startChat && typeof data.agent?.id === 'string' && data.agent.status?.availability === 'ready') onStartChat?.(data.agent);
+      else onSaved();
     } catch (e: any) {
       setError(e?.message || '保存失败');
     } finally {
@@ -398,9 +401,11 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved }: AddCus
           <Button variant="outline" className="tc-btn-secondary" onClick={onClose}>
             {t('addcli.cancel')}
           </Button>
-          <Button theme="primary" className="tc-btn-brand" onClick={save} disabled={saving || !name.trim() || !command.trim()} data-add-cli-save>
+          <Button theme="primary" className="tc-btn-brand" onClick={() => void save()} disabled={saving || !name.trim() || !command.trim()} data-add-cli-save>
             {t('addcli.save')}
           </Button>
+          {!editingId && onStartChat && <Button variant="outline" onClick={() => void save(true)}
+            disabled={saving || !name.trim() || !command.trim()} data-add-cli-start>添加并发消息</Button>}
         </div>
       </div>
     </div>,

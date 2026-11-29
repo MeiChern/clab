@@ -1,93 +1,119 @@
 import { useEffect, useState } from 'react';
 import { Users } from 'lucide-react';
-import { AVATAR_PRESETS, avatarPresetOf, initialOf } from '../userProfile';
+import { AVATAR_PRESETS, avatarPresetOf } from '../userProfile';
 import { AgentAvatar } from './AgentAvatar';
+import { AVATAR_SIZE } from '../avatarStyle';
+import { useTranslation } from '../i18n';
 import type { RegisteredAgent } from '../types';
+import catAvatar from '../assets/user-avatars/cat.svg';
+import crabAvatar from '../assets/user-avatars/crab.svg';
+import foxAvatar from '../assets/user-avatars/fox.svg';
+import pandaAvatar from '../assets/user-avatars/panda.svg';
+import rabbitAvatar from '../assets/user-avatars/rabbit.svg';
+import seaOtterAvatar from '../assets/user-avatars/sea-otter.svg';
 
-/**
- * 用户头像 —— 设置页、群设置、会话列表三处共用。
- *
- * ## 为什么不用 AgentAvatar
- *
- * AgentAvatar 是给注册表里的 Agent 用的：它带 availability 状态点、
- * 要按 agentId 反查备注、还认 agent.icon 这套图标键。用户没有这些 ——
- * 用户不在注册表里，也没有「在线状态」。硬套会让这个组件背着一堆
- * 永远为 undefined 的分支。
- *
- * ## 兜底顺序
- *
- * 预设（emoji + 底色）> 昵称首字 > 「我」。
- * 没有昵称也没有选头像时显示「我」而不是「?」—— 「?」读起来像加载失败。
- */
+const PROFILE_AVATARS = [
+  { id: '', src: crabAvatar, labelKey: 'settings.profile.avatarDefault' },
+  { id: 'cat', src: catAvatar, labelKey: 'settings.profile.avatarCat' },
+  { id: 'fox', src: foxAvatar, labelKey: 'settings.profile.avatarFox' },
+  { id: 'panda', src: pandaAvatar, labelKey: 'settings.profile.avatarPanda' },
+  { id: 'rabbit', src: rabbitAvatar, labelKey: 'settings.profile.avatarRabbit' },
+  { id: 'sea-otter', src: seaOtterAvatar, labelKey: 'settings.profile.avatarSeaOtter' },
+] as const;
+
+/** 我的资料、聊天消息和本机会话共用同一个用户头像。 */
 export function UserAvatar({
   nickname,
   avatar,
   image,
-  size = 36,
   className,
   title,
 }: {
   nickname: string;
   avatar?: string;
-  /**
-   * A160：上传的图片头像。优先级 图片 > 预设 > 昵称首字 > 「我」。
-   * 图片是覆盖层 —— 移除后自动回到之前选的预设，不会变成空白。
-   */
+  /** 上传图片优先显示，移除后恢复已选的预设或默认螃蟹。 */
   image?: string;
-  size?: number;
   className?: string;
   title?: string;
 }) {
-  const customSrc = image?.trim();
-  const preset = avatarPresetOf(avatar);
-  const glyph = preset?.glyph ?? (nickname ? initialOf(nickname) : '我');
+  const size = AVATAR_SIZE;
+  const customSrc = image?.trim() || undefined;
+  const preset = PROFILE_AVATARS.find(option => option.id === avatar);
+  const legacyPreset = preset ? undefined : avatarPresetOf(avatar);
+  const src = customSrc ?? (legacyPreset ? undefined : preset?.src ?? crabAvatar);
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center rounded-full ${className ?? ''}`}
+      className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[var(--tc-avatar-radius)] ${className ?? ''}`}
       style={{
         width: size,
         height: size,
         fontSize: Math.round(size * 0.52),
         lineHeight: 1,
-        overflow: customSrc ? 'hidden' : undefined,
-        backgroundColor: customSrc
-          ? 'var(--agent-logo-tile)'
-          : preset?.color ?? 'var(--td-bg-color-secondarycontainer)',
-        // 无预设时用文字色：深色主题下这颗圆是浅底的（--agent-logo-tile 一族），
-        // 文字必须跟主题走，否则浅底上出现白字
-        color: preset && !customSrc ? undefined : 'var(--td-text-color-secondary)',
+        backgroundColor: customSrc ? 'var(--agent-logo-tile)' : legacyPreset?.color,
         border: '1px solid var(--tc-edge)',
         userSelect: 'none',
       }}
       title={title ?? (nickname || '我')}
       aria-label={nickname || '我'}
-      data-user-avatar={customSrc ? 'image' : preset?.id ?? (nickname ? 'initial' : 'me')}
+      data-user-avatar={customSrc ? 'image' : preset?.id || legacyPreset?.id || 'default'}
     >
-      {customSrc ? (
+      {src ? (
         <img
-          src={customSrc}
+          src={src}
           alt=""
           aria-hidden="true"
           draggable={false}
-          data-user-avatar-image
-          style={{ display: 'block', width: '100%', height: '100%', objectFit: 'cover' }}
+          data-user-avatar-image={customSrc ? '' : undefined}
+          className="block size-full object-cover"
         />
       ) : (
-        glyph
+        legacyPreset?.glyph
       )}
     </span>
   );
 }
 
-/** 供选择器用的平铺格子。选中态用一圈实线边 + 对勾，不靠底色 ——
- *  12 个格子并排时底色选中会让整片花掉 */
 export function AvatarPickerGrid({
   value,
   onChange,
+  forProfile = false,
 }: {
-  value: string;
+  value: string | undefined;
   onChange: (id: string) => void;
+  forProfile?: boolean;
 }) {
+  const { t } = useTranslation();
+  if (forProfile) {
+    return (
+      <div className="flex flex-wrap gap-x-3 gap-y-2" data-avatar-picker>
+        {PROFILE_AVATARS.map(({ id, labelKey }) => {
+          const active = id === value;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={active}
+              data-avatar-option={id || 'default'}
+              onClick={() => onChange(id)}
+              className="group flex w-[58px] flex-col items-center gap-1.5 rounded-lg px-1 py-1.5 text-caption focus-visible:outline-2 focus-visible:outline-offset-2"
+              style={{
+                color: active ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
+                outlineColor: 'var(--td-brand-color)',
+              }}
+            >
+              <UserAvatar
+                nickname={t(labelKey)}
+                avatar={id}
+                className={active ? 'outline-2 outline-offset-2 outline-[var(--td-brand-color)]' : undefined}
+              />
+              <span>{t(labelKey)}</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+
   return (
     <div className="grid grid-cols-6 gap-2" data-avatar-picker>
       {AVATAR_PRESETS.map(p => {
@@ -101,11 +127,11 @@ export function AvatarPickerGrid({
             aria-pressed={active}
             data-avatar-option={p.id}
             onClick={() => onChange(p.id)}
-            className="flex items-center justify-center rounded-full transition-transform hover:scale-105"
+            className="flex items-center justify-center rounded-[var(--tc-avatar-radius)]"
             style={{
-              width: 40,
-              height: 40,
-              fontSize: 21,
+              width: AVATAR_SIZE,
+              height: AVATAR_SIZE,
+              fontSize: Math.round(AVATAR_SIZE * 0.5),
               lineHeight: 1,
               backgroundColor: p.color,
               border: active ? '2px solid var(--td-brand-color)' : '1px solid var(--tc-edge)',
@@ -120,23 +146,7 @@ export function AvatarPickerGrid({
   );
 }
 
-/**
- * 群头像（A115；2026-11-12 起支持自定义图片与成员拼贴默认头像）。
- *
- * 需求「为群聊增加更换头像的功能」。会话列表、群聊头部、群设置三处
- * 原先各写了一份「多人群」图标圆 —— 现在收成这一个组件，换头像只改
- * `sessionFlags.avatar` 一处，三处一起变。
- *
- * ## 渲染优先级（2026-11-12 批准稿）
- *
- *   自定义上传图片 > 预设 emoji > **成员拼贴（新默认）** > `Users` 图标
- *
- * 拼贴取成员列表**前 4 位**（按建群时的 agentIds 顺序，不额外排序），
- * 每格用 `AgentAvatar` 渲染（状态点不渲染 —— 42px 塞 4 颗状态点会花掉，
- * 这是批准稿明确的取舍）。`members` 没传或为空时兜底仍是那颗 `Users`
- * 图标（与改造前完全一致），所以「没拉到成员」不是一个降级状态，
- * 不传 members 的调用点零回归。
- */
+/** 群头像优先显示上传图片、预设头像，然后使用成员拼贴。 */
 export interface GroupAvatarMember {
   id: string;
   name: string;
@@ -148,21 +158,10 @@ export interface GroupAvatarMember {
   color?: string;
 }
 
-/** 拼贴布局按人数定档。areas 里每个字母对应第几位成员的格子 */
-const COLLAGE_AREAS: Record<2 | 3 | 4, string> = {
-  // 3 人：左大右二（左格跨两行，右列上下各一格）
-  3: '"a b" "a c"',
-  // 2 人：上下均分 —— 一列两行（列数要跟着收成 1 列，见 gridStyle）
-  2: '"a" "b"',
-  // 4 人：2×2 均分
-  4: '"a b" "c d"',
-};
-
 export function GroupAvatar({
   avatar,
   image,
   members,
-  size = 42,
   className,
   title,
   onMemberClick,
@@ -175,9 +174,8 @@ export function GroupAvatar({
    * 已被服务端回收）同样落回下一优先级，不让用户看到一颗空圆。
    */
   image?: string;
-  /** 群成员（调用方按 session.agentIds 从注册表映射）；取前 4 位做拼贴 */
+  /** 群成员（调用方按 session.agentIds 从注册表映射）；取前 9 位做拼贴 */
   members?: GroupAvatarMember[];
-  size?: number;
   className?: string;
   title?: string;
   /**
@@ -187,6 +185,7 @@ export function GroupAvatar({
    */
   onMemberClick?: (memberId: string) => void;
 }) {
+  const size = AVATAR_SIZE;
   const preset = avatarPresetOf(avatar);
   const customSrc = image?.trim() ?? '';
   // 图片 404 时落回下一优先级。key 是 URL：换图时把「坏图」状态一起重置
@@ -194,76 +193,10 @@ export function GroupAvatar({
   useEffect(() => setImageBroken(false), [customSrc]);
 
   const showImage = !!customSrc && !imageBroken;
-  const collage = !showImage && !preset && members && members.length > 0 ? members.slice(0, 4) : null;
+  const collage = !showImage && !preset ? (members ?? []).slice(0, 9) : [];
+  const outer = `inline-flex shrink-0 items-center justify-center rounded-[var(--tc-avatar-radius)] ${className ?? ''}`;
 
-  // 拼贴格子里 AgentAvatar 的边长。外圈 1px 描边 + 格间 1px 间隙都吃掉直径：
-  //   1 人独占 = 内容盒（size − 2×边框）；≥2 人 = （内容盒 − 间隙）/ 2。
-  // 3 人左格是 19.5×41 的竖长格、2 人是 41×19.5 的横长格 —— AgentAvatar
-  // 只出正方形圆，格子用 flex 居中兜住，长边露出的底衬就是格子的
-  // --tc-surface-chrome，与效果稿「contain 居中 + 浅底衬」同一观感。
-  const cellSize =
-    collage && collage.length > 1 ? (size - 3) / 2 : Math.max(0, size - 2);
-
-  const cell = (m: GroupAvatarMember, i: number) => {
-    // 1 人时独占整颗圆（自动放置，不引用具名 area）
-    const area =
-      collage && collage.length === 4
-        ? ['a', 'b', 'c', 'd'][i]
-        : collage && collage.length > 1
-          ? ['a', 'b', 'c'][i]
-          : undefined;
-    return (
-      <div
-        key={m.id}
-        data-group-avatar-cell={m.id}
-        style={{
-          gridArea: area,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          overflow: 'hidden',
-          backgroundColor: 'var(--tc-surface-chrome)',
-        }}
-      >
-        {onMemberClick ? (
-          <button
-            type="button"
-            onClick={() => onMemberClick(m.id)}
-            // 群聊头部的成员位标记：与旧的成员堆叠共用同一个锚点，
-            // 「点头像看该成员详情」的手势不变（p7 闸门按它点）
-            data-member-avatar={m.id}
-            title={m.name}
-            aria-label={`查看 ${m.name} 的详情`}
-            className="flex items-center justify-center rounded-full"
-          >
-            <AgentAvatar
-              id={m.id}
-              name={m.name}
-              icon={m.icon}
-              src={m.src}
-              color={m.color}
-              size={cellSize}
-              showStatus={false}
-            />
-          </button>
-        ) : (
-          <AgentAvatar
-            id={m.id}
-            name={m.name}
-            icon={m.icon}
-            src={m.src}
-            color={m.color}
-            size={cellSize}
-            showStatus={false}
-          />
-        )}
-      </div>
-    );
-  };
-
-  const outer = `inline-flex shrink-0 items-center justify-center rounded-full ${className ?? ''}`;
-
-  // ── ① 自定义图片：整圆 cover 铺满 ──
+  // ── ① 自定义图片 ──
   if (showImage) {
     return (
       <span
@@ -318,35 +251,64 @@ export function GroupAvatar({
     );
   }
 
-  // ── ③ 成员拼贴：新默认。圆形裁切 + 1px 格隙 + --tc-edge 外圈 ──
-  if (collage) {
-    const n = collage.length;
+  if (collage.length) {
+    const columns = Math.ceil(Math.sqrt(collage.length));
+    const firstRowCount = collage.length % columns || columns;
+    const rows = [collage.slice(0, firstRowCount)];
+    for (let i = firstRowCount; i < collage.length; i += columns) {
+      rows.push(collage.slice(i, i + columns));
+    }
+    const tileSize = (size - 4 - (columns - 1)) / columns;
+
     return (
       <span
-        className={`shrink-0 rounded-full ${className ?? ''}`}
+        className={`${outer} flex-col gap-px overflow-hidden select-none`}
         style={{
           width: size,
           height: size,
-          display: 'grid',
-          // 2 人是上下两行（一列），1 人独占，3/4 人两列
-          gridTemplateColumns: n >= 3 ? '1fr 1fr' : '1fr',
-          gridTemplateRows: n === 1 ? '1fr' : '1fr 1fr',
-          ...(n > 1 ? { gridTemplateAreas: COLLAGE_AREAS[n as 2 | 3 | 4] } : {}),
-          gap: 1,
-          overflow: 'hidden',
-          // 格隙与格子底衬之间要分得出界线：容器底走内容面（效果稿的 --content），
-          // 1px 格隙就是它透出来的细线
-          backgroundColor: 'var(--tc-surface-content)',
+          backgroundColor: 'var(--tc-surface-chrome)',
           border: '1px solid var(--tc-edge)',
-          userSelect: 'none',
         }}
         title={title}
-        aria-hidden={!title ? true : undefined}
+        aria-hidden={!title && !onMemberClick ? true : undefined}
         aria-label={title}
         data-group-avatar="collage"
         data-group-avatar-collage=""
       >
-        {collage.map((m, i) => cell(m, i))}
+        {rows.map(row => (
+          <span key={row[0].id} className="flex gap-px">
+            {row.map(member => {
+              const tile = (
+                <AgentAvatar
+                  id={member.id}
+                  name={member.name}
+                  icon={member.icon}
+                  src={member.src}
+                  color={member.color}
+                  tileSize={tileSize}
+                  showStatus={false}
+                />
+              );
+              return onMemberClick ? (
+                <button
+                  key={member.id}
+                  type="button"
+                  onClick={() => onMemberClick(member.id)}
+                  data-group-avatar-cell={member.id}
+                  data-member-avatar={member.id}
+                  aria-label={`查看 ${member.name} 的详情`}
+                  className="shrink-0 rounded-[2px] focus-visible:outline-1 focus-visible:outline-inset"
+                >
+                  {tile}
+                </button>
+              ) : (
+                <span key={member.id} data-group-avatar-cell={member.id}>
+                  {tile}
+                </span>
+              );
+            })}
+          </span>
+        ))}
       </span>
     );
   }

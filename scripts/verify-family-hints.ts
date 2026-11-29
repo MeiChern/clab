@@ -31,6 +31,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  isQoderDesktopSignedIn,
   probeFamilyHints,
   probeKimiRegion,
   probeQoderCn,
@@ -93,6 +94,16 @@ function makeZcodeDb(home: string, rows: Array<[string, string, number]>) {
 }
 
 // ============= [1] 空 home：一个提示都不该有 =============
+{
+  const home = makeHome();
+  touch(home, '.qoder/.qoder-app-status.json', JSON.stringify({ product: 'qoder', logged_in: true }));
+  touch(home, '.qoder-cn/.qoder-app-status.json', JSON.stringify({ product: 'qoder', logged_in: true }));
+  ok(isQoderDesktopSignedIn(home, 'qoder'), '识别 Qoder 桌面端保存的登录记录');
+  ok(!isQoderDesktopSignedIn(home, 'qoder-cn'), 'Qoder 国际版登录记录不能作为 CN 授权');
+  touch(home, '.qoder/.qoder-app-status.json', JSON.stringify({ product: 'qoder', logged_in: false }));
+  ok(!isQoderDesktopSignedIn(home, 'qoder'), '桌面端退出账号后不再显示已登录');
+}
+
 section('[1] 空 home：不返回任何提示（不造「未知」占位）');
 {
   const home = makeHome();

@@ -320,14 +320,14 @@ console.log('\n[4] 打包产物不再含「深度求索」');
 // 注意：通讯录没有独立路由（`/contacts` 不存在，深链只有 chat/projects/
 // extensions/settings）。所以先落在 `/`（默认聊天栏），再点导航栏的
 // 「通讯录」切过去。早先这里直接 goto `/contacts` 会落进 SPA 兜底页，
-// `[data-agent-row]` 永远等不到。
+// `[data-agent-profile]` 永远等不到。
 console.log('\n[4b] Agent 资料页正文列宽 760px');
 {
   const { ctx, page } = await newPage();
   await page.goto(base + '/', { waitUntil: 'networkidle' });
   await page.locator('[data-nav-rail] button[aria-label="通讯录"]').click();
-  await page.waitForSelector('[data-agent-row]', { timeout: 10000 });
-  await page.locator('[data-agent-row]').first().click();
+  await page.waitForSelector('[data-agent-profile]', { timeout: 10000 });
+  await page.locator('[data-agent-profile]').first().click();
   await page.waitForSelector('[data-agent-detail-col]', { timeout: 8000 });
   const detailWidth = await page.evaluate(() => {
     const el = document.querySelector('[data-agent-detail-col]');

@@ -1,33 +1,6 @@
 /**
- * 应用 Logo 资产生成线 —— **唯一真源是 `build/logo-source.png`**。
- *
- * ## 2026-10-29：从「几何 SVG」换成「位图源」
- *
- * 上一版这里画的是**天火同人**（周易第十三卦）六爻：纯黑白、参数化 rect、
- * 由 `GEOM` / `LINES` 唯一描述，`AppLogo.tsx` 手写同一套几何，`verify-logo.mjs`
- * 做逐字段契约断言。用户随后要求改用设计稿 `科技猫咪徽章助手.png`
- * （彩色插画：猫趴在蓝色徽章里、深蓝描边、透明底），于是整条链的输入从
- * 「参数化几何」变成「一张位图」。
- *
- * 这次替换的连带影响（改之前先知道，否则会漏）：
- *   1. **没有几何契约了**。位图没有 rect 可断言，`verify-logo.mjs` 的资产层
- *      改成验「同一源图 → 各尺寸产物的色彩指纹一致」，不再是坐标比对。
- *   2. **小尺寸必须单独增强**。实测源图缩到 16px 只剩一团色块、24px 勉强
- *      能看出是个头 —— 这是彩色插画的物理限制，不是缩放的锅。所以 ≤24px
- *      走 `SMALL_BOOST`（提对比 + 提饱和），把「蓝环 + 白脸」这两个识别点保住。
- *   3. **明暗不再靠反转**。旧徽章是黑底白爻，深色主题下必须翻成白底黑爻；
- *      新图自带深蓝描边，实测在 #FFFFFF / #1A1A1A / #808080 三种底上都成立
- *      （深色底反而对比更强）。所以**一张图吃两种主题**，只在界面内对暗色
- *      做一点点提亮（见 index.css 的 `:root.dark [data-app-logo]`）。
- *
- * ## 保留的部分
- *
- * 栅格化（Chrome）+ 手写 ICO 容器 + 产物自检**原样保留**：ICO 的多尺寸容器
- * 是本机唯一能让 Windows 在 16/20/24/32 各档都不糊的手段；而 Pillow 不在
- * 用户机器的 venv 里（脚本必须能在裸 `npm run` 下跑），所以不用 Pillow。
- *
- * 用法：node scripts/make-icons.mjs
- * 依赖：playwright-core（devDependency）+ 本机 Chrome。
+ * 从 build/logo-source.png 生成应用标记、favicon 和 Windows 多尺寸 ICO。
+ * 用法：node scripts/make-icons.mjs，依赖 playwright-core 和本机 Chrome。
  */
 
 import { chromium } from 'playwright-core';
@@ -44,33 +17,12 @@ const CHROME = process.env.CLAB_CHROME || 'C:\\Program Files\\Google\\Chrome\\Ap
 /** 唯一设计源。换 logo 就换这个文件，再跑本脚本。 */
 export const SRC = path.join(ROOT, 'build/logo-source.png');
 
-/**
- * 小尺寸增强参数（≤24px）。
- *
- * 实测：源图 1254px 直接下采样到 16px，胡须与瞳孔被抗锯齿抹平，只剩
- * 「蓝环 + 一团白」；24px 能看出轮廓但眼睛是两个模糊的黑点。提对比 +
- * 提饱和之后，16px 至少还能读出「深蓝环包着白脸」这个形状，24px 能分辨
- * 五官位置 —— 这是这个尺寸的物理上限，再调也不会更清楚。
- */
-export const SMALL_MAX = 24;
-const SMALL_BOOST = { contrast: 1.15, saturate: 1.1, brighten: 1.02 };
-
 /* ── 栅格化 ─────────────────────────────────────────────────────── */
 
 let page;
 
-/**
- * 把源 PNG 缩放到目标尺寸，返回 PNG Buffer。
- *
- * 为什么走 Chrome 而不是 Node 里的图像库：项目没有 sharp/jimp 依赖，
- * 而 Chrome 的 `imageSmoothingQuality='high'` 是浏览器里质量最好的一档
- * 下采样（接近 LANCZOS），且 `ctx.filter` 能直接做对比/饱和增强 ——
- * 不用为了 16px 的锐化再引一个图像处理依赖。
- *
- * 走 canvas → toDataURL 而不是 page.screenshot：画布本身就是透明的，
- * 源图的 alpha 通道原样保留（不会出现「圆角处一圈白角」）。
- */
-async function rasterPng(size, boost) {
+/** 把满版 PNG 缩放到各标称尺寸，统一裁出透明圆角。 */
+async function raster(size) {
   const b64 = (await readFile(SRC)).toString('base64');
   await page.setViewportSize({ width: size, height: size });
   await page.setContent(
@@ -80,7 +32,7 @@ async function rasterPng(size, boost) {
       `</style></head><body><canvas id="c" width="${size}" height="${size}"></canvas></body></html>`
   );
   const dataUrl = await page.evaluate(
-    async ([src, px, b]) => {
+    async ([src, px]) => {
       const img = new Image();
       img.src = 'data:image/png;base64,' + src;
       await img.decode();
@@ -88,13 +40,13 @@ async function rasterPng(size, boost) {
       const ctx = c.getContext('2d');
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      if (b) {
-        ctx.filter = `contrast(${b.contrast}) saturate(${b.saturate}) brightness(${b.brighten})`;
-      }
+      ctx.beginPath();
+      ctx.roundRect(0, 0, px, px, px * 0.22);
+      ctx.clip();
       ctx.drawImage(img, 0, 0, px, px);
       return c.toDataURL('image/png');
     },
-    [b64, size, boost ?? null]
+    [b64, size]
   );
   return Buffer.from(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64');
 }
@@ -155,11 +107,6 @@ const SIZES_ICO = [16, 24, 32, 48, 64, 128, 256];
 /** 托盘单独一套：Windows 托盘按 DPI 取 16/20/24/32，不含大尺寸 */
 const SIZES_TRAY = [16, 20, 24, 32];
 
-/** 小尺寸自动套增强，大尺寸原样 */
-function raster(size) {
-  return rasterPng(size, size <= SMALL_MAX ? SMALL_BOOST : undefined);
-}
-
 async function main() {
   if (!existsSync(SRC)) {
     console.error(`✗ 找不到设计源：${SRC}`);
@@ -203,7 +150,7 @@ async function main() {
     const png256 = pngSize(await readFile(path.join(ROOT, 'build/icon.png')));
     const png512 = pngSize(await readFile(path.join(ROOT, 'src/assets/app-icon.png')));
 
-    console.log(`✓ 设计源 build/logo-source.png（彩色徽章，透明底）`);
+    console.log(`✓ 设计源 build/logo-source.png（紫底招潮蟹）`);
     console.log(`✓ build/icon.ico        尺寸 [${gotIco}]`);
     console.log(`✓ build/tray-icon.ico   尺寸 [${gotTray}]`);
     console.log(`✓ build/icon.png        ${png256?.width}x${png256?.height}`);

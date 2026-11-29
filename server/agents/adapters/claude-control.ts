@@ -74,12 +74,12 @@ export function buildStdinUserMessage(prompt: string): string {
   });
 }
 
-/**
- * 把一行 stdout JSON 归类成控制请求；不是控制消息返回 null。
- *
- * 与普通事件流的分流点：普通事件没有 `type:"control_request"`，
- * 控制消息也没有 `type:"assistant"/"result"`，两者不会误判。
- */
+export const CLAUDE_STDIO_APPROVAL_ARGS = [
+  '--input-format', 'stream-json', '--permission-prompt-tool', 'stdio',
+  '--setting-sources', '', '--strict-mcp-config',
+] as const;
+
+/** 把一行 stdout JSON 归类成控制请求；普通事件返回 null。 */
 export function classifyControlMessage(obj: unknown): ControlAsk | null {
   const o = obj as {
     type?: unknown;

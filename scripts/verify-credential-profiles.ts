@@ -17,6 +17,7 @@ import './lib/temp-data-dir.js';
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 let total = 0;
 const failures: string[] = [];
@@ -238,6 +239,48 @@ console.log('\n[6] 非法输入边界');
   }
   ok(threw, '超长账号名被拒（不写进文件）');
   ok(raw().doubao === undefined, '被拒的保存没有留下半条数据');
+}
+
+console.log('\n[7] CC Switch 的 Claude 网关导入');
+{
+  const fixture = path.join(process.env.CLAB_DATA_DIR!, 'cc-switch.db');
+  const cc = new DatabaseSync(fixture);
+  cc.exec('CREATE TABLE providers (id, name, app_type, settings_config, is_current)');
+  const put = cc.prepare('INSERT INTO providers VALUES (?, ?, ?, ?, 0)');
+  const providerEnv = { ANTHROPIC_BASE_URL: 'https://gateway.example/anthropic/',
+    ANTHROPIC_AUTH_TOKEN: 'fixture-bearer-token', ANTHROPIC_MODEL: 'fixture-model' };
+  put.run('gateway', 'Fixture gateway', 'claude', JSON.stringify({ env: providerEnv }));
+  put.run('broken', 'Invalid gateway', 'claude', JSON.stringify({ env: { ...providerEnv, ANTHROPIC_BASE_URL: 'file:///tmp/key' } }));
+  put.run('other', 'Other app', 'codex', JSON.stringify({ env: providerEnv }));
+  cc.close();
+  const { readCcSwitchClaudeProfiles } = await import('../server/cc-switch-import.js');
+  const { claudeProfileEnv } = await import('../server/agents/claudeCredentials.js');
+  const source = fs.readFileSync(fixture);
+  const providers = readCcSwitchClaudeProfiles(fixture);
+  eq(providers.map(provider => provider.id), ['gateway'], '只列出有明确网关与凭据的 Claude 账号');
+  const provider = providers[0];
+  saveCredential('claude', { name: 'Console', key: 'fixture-console-key' });
+  const imported = saveCredential('claude', { ...provider, keepExisting: true });
+  eq([imported.activeProfile, imported.gatewayHost, imported.defaultModel],
+    ['Fixture gateway', 'gateway.example', 'fixture-model'], '导入后证实实际服务商和默认模型');
+  const saved = getRawCredential('claude');
+  const env = { ANTHROPIC_API_KEY: 'other-key', ANTHROPIC_BASE_URL: 'https://other.example', ANTHROPIC_MODEL: 'other-model' };
+  const routed = claudeProfileEnv(env);
+  eq([routed.ANTHROPIC_BASE_URL, routed.ANTHROPIC_MODEL, routed.ANTHROPIC_API_KEY, routed.ANTHROPIC_AUTH_TOKEN],
+    ['https://gateway.example/anthropic', 'fixture-model', undefined, providerEnv.ANTHROPIC_AUTH_TOKEN],
+    '在子进程中切换网关、模型与 Bearer 认证');
+  eq(readonlyEndpointOf('claude')?.headers.authorization, 'Bearer fixture-bearer-token', '只读验证使用相同认证方式');
+  saveCredential('claude', { ...provider, keepExisting: true });
+  ok(listProfiles('claude').profiles.length === 2 && source.equals(fs.readFileSync(fixture)), '重复导入不新增账号，CC Switch 原库不写入');
+  let conflict = false;
+  try { saveCredential('claude', { ...provider, name: 'Console', keepExisting: true }); }
+  catch { conflict = true; }
+  ok(conflict, '同名的已有账号不会被覆盖');
+  switchProfile('claude', 'Console');
+  eq(claudeProfileEnv(env).ANTHROPIC_API_KEY, 'fixture-console-key', '可立即切换回旧账号');
+  eq(claudeProfileEnv(env, undefined, saved).ANTHROPIC_BASE_URL, 'https://gateway.example/anthropic',
+    '已经开始的调用保留原网关');
+  clearCredential('claude');
 }
 
 for (const k of Object.keys(envBackup)) {

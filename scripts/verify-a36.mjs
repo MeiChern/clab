@@ -7,7 +7,7 @@
  *   [4] 步骤行：动词 / 等宽内容 / diff / 耗时 / 行状态
  *   [5] 思考行：流内兄弟行，点开看原文（不再有「思考全文」面板）
  *   [6] 长步骤流：无分组、无限高容器（参考页形态）
- *   [7]/[7b] 后台任务胶囊（不变）
+ *   [7]/[7b] 侧边栏显示仍在执行的会话，停止后立即更新
  *   [8]/[8b] 群聊各自一条流程；未回传 / 已隐去
  *   [9] 改版接线（源码级）
  *
@@ -16,11 +16,11 @@
  */
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = resolve(process.env.CLAB_UI_CHECK_DIST || join(ROOT, 'dist'));
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -94,7 +94,7 @@ const MESSAGES = [
         input: { file_path: 'D:/work/demo/app/src/new.ts', content: lines(30, 'x') },
         output: 'created', startedAt: now - 1100, endedAt: now - 800,
       },
-      // 本轮结束仍停在 running → 后台任务
+      // 本轮结束仍停在 running → 原消息标记未回传
       {
         id: 'b7', type: 'tool', toolId: 't5', name: 'Bash', status: 'running',
         input: { command: 'ls -la' }, output: '', startedAt: now - 700,
@@ -208,6 +208,7 @@ async function newPage() {
     if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
     if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: AGENTS });
     if (/\/api\/models/.test(url)) return json({ models: MODELS });
+    if (/\/api\/sessions\/[^/]+\/forwards(\?|$)/.test(url)) return json({ forwards: [] });
     if (/\/api\/sessions\/[^/]+$/.test(url)) {
       const id = url.split('/api/sessions/')[1].split('?')[0];
       return json({ session: SESSIONS.find(s => s.id === id) ?? SESSIONS[0], messages: MESSAGES.filter(m => m.session_id === id) });
@@ -258,6 +259,8 @@ console.log('\n[2] 完成态默认收成一条摘要，点摘要线展开步骤�
   ok(await summary.count() > 0, '摘要线存在（步骤区的折叠开关）');
   ok((await summary.getAttribute('aria-expanded')) === 'false', '完成态默认折叠（aria-expanded=false）');
   ok((await page.locator('[data-flow-steps]').count()) === 0, '折叠态下步骤流不挂载');
+  const collapsedSummary = (await summary.innerText()).replace(/\n/g, ' ');
+  ok(collapsedSummary.includes('6 步'), '折叠时摘要保留步数', collapsedSummary);
 
   // 收起态才是日常视图（长会话里绝大多数消息都是收起状态），单独留一张图
   await page.screenshot({ path: join(OUT, 'a36-collapsed.png'), fullPage: false });
@@ -276,7 +279,6 @@ console.log('\n[2] 完成态默认收成一条摘要，点摘要线展开步骤�
   const summaryText = ((await summary.innerText()) ?? '').replace(/\n/g, ' ');
   ok(summaryText.includes('改了 2 个文件'), '摘要线：改了 N 个文件（结果语义）', summaryText);
   ok(summaryText.includes('结果未回传'), '摘要线结果档如实（b7 未回传 → 不谎称成功）', summaryText);
-  ok(summaryText.includes('6 步'), '步数 = 工具 5 + 思考 1（参考页口径）', summaryText);
   ok(!summaryText.includes('已工作'), '旧「已工作」收纳线文案退役', summaryText);
 
   const flow = page.locator('[data-flow]').first();
@@ -294,20 +296,21 @@ console.log('\n[2] 完成态默认收成一条摘要，点摘要线展开步骤�
       verb: r.getAttribute('data-flow-verb'),
       line: r.querySelector('.pf-target')?.textContent ?? '',
       diff: r.querySelector('.pf-diff')?.getAttribute('data-flow-diff') ?? null,
-      mono: (() => {
-        const el = r.querySelector('.pf-target');
-        return el ? getComputedStyle(el).fontFamily.toLowerCase() : '';
-      })(),
     }));
   });
   ok(steps.length === 5, '5 个工具步骤各自一行（思考行不算工具步）', String(steps.length));
   const verbs = steps.map(s => s.verb);
   ok(verbs.join(',') === '编辑,已读取,检查,写入,执行', '动作词按工具语义归一', verbs.join(','));
   ok(steps[0].line === 'SettingsPage.tsx', '文件步骤单行显示文件名', steps[0].line);
-  ok(steps[2].line === 'npm run build', '命令步骤单行显示命令本身', steps[2].line);
-  ok(/mono|consolas|courier/.test(steps[2].mono), '命令用等宽字体', steps[2].mono.split(',')[0]);
-  // 参考页口径：target 全等宽（文件名与命令同用 mono，不区分文件族）
-  ok(/mono|consolas|courier/.test(steps[0].mono), '所有步骤内容等宽（参考页 target 全等宽）', steps[0].mono.split(',')[0]);
+  ok(steps[2].line === '构建前端', '命令步骤优先显示操作说明', steps[2].line);
+  const commandStep = page.locator('[data-flow-row="t3"]');
+  await commandStep.getByRole('button').click();
+  const sourceCommand = commandStep.locator('[data-flow-command]');
+  ok(await sourceCommand.innerText() === 'npm run build', '点开单步显示原始命令');
+  ok(await commandStep.locator('[data-flow-output]').innerText() === 'built in 2m 12s', '同一步显示已保存的输出');
+  const commandFont = await sourceCommand.evaluate(el => getComputedStyle(el).fontFamily.toLowerCase());
+  ok(/mono|consolas|courier/.test(commandFont), '原始命令用等宽字体', commandFont.split(',')[0]);
+  await commandStep.getByRole('button').click();
   ok(steps[0].diff === '+109 -16', '编辑行显示真实 diff', String(steps[0].diff));
   ok(steps[1].diff === '±0', '无 diff 数据的文件步骤显示 ±0（不是留空）', String(steps[1].diff));
   ok(steps[3].diff === '+30', '写入行只报新增（不编造删除）', String(steps[3].diff));
@@ -359,10 +362,11 @@ console.log('\n[2] 完成态默认收成一条摘要，点摘要线展开步骤�
   // 点开构建后的那条思考：参考页形态 = 左竖线思考原文，不再有「思考全文」面板
   const thinkRow5 = page.locator('[data-flow-row="b5"]');
   await thinkRow5.locator('.pf-step-head').first().click();
-  await page.waitForTimeout(300);
   const note = thinkRow5.locator('[data-flow-think-note]').first();
   ok((await note.count()) === 1, '点开后出现思考原文（参考页左竖线形态）');
-  ok(((await note.innerText()) ?? '').includes('构建过了'), '思考原文如实展示', ((await note.innerText()) ?? '').slice(0, 40));
+  const noteShown = await note.getByText('构建过了', { exact: false }).first()
+    .waitFor({ timeout: 5000 }).then(() => true, () => false);
+  ok(noteShown, '思考原文如实展示');
 
   // 整轮归并后，流程之外不应再有游离的思考块
   const outsideThinking = await page.evaluate(
@@ -396,40 +400,31 @@ console.log('\n[6] 长步骤流：16 行全渲染，分组/限高容器随旧方
   await ctx.close();
 }
 
-// ============= [7] 后台任务胶囊 =============
-console.log('\n[7] 后台任务胶囊');
+// ============= [7] 侧边栏运行状态 =============
+console.log('\n[7] 侧边栏运行状态');
 {
   const { ctx, page } = await newPage();
   await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
-  await page.waitForTimeout(1200);
-
-  const pill = page.locator('[data-bg-tasks]').first();
-  ok(await pill.count() > 0, '出现后台任务胶囊');
-  const text = (await pill.textContent().catch(() => '')) ?? '';
-  ok(text.includes('任务未结束'), '文案按来源分档（真 run + 未回结果混在一起时说「未结束」，不谎称「运行中」）', text.trim());
-  ok((await pill.getAttribute('data-bg-tasks-runs')) === '1', '来源一：别的会话还在跑的 run = 1');
-  ok((await pill.getAttribute('data-bg-tasks-lingering')) === '1', '来源二：本轮未收到完成事件的工具 = 1');
-  ok((await pill.getAttribute('data-bg-tasks')) === '2', '两者合并成 2', await pill.getAttribute('data-bg-tasks'));
-
-  await pill.click();
-  await page.waitForTimeout(600);
-  ok(page.url().includes('/chat/s3'), '点「查看」跳到那个还在跑的会话', page.url().replace(base, ''));
+  const running = page.locator('[data-task-section="chat.tasks.running"] + [data-conversation-item="s3"]');
+  await running.waitFor();
+  ok(await page.locator('[data-bg-tasks]').count() === 0, '对话区无后台任务胶囊');
+  await running.locator(':scope > [role="button"]').click();
+  await page.waitForURL('**/chat/s3');
+  ok(page.url().includes('/chat/s3'), '从侧边栏能打开仍在运行的会话', page.url().replace(base, ''));
 
   await ctx.close();
 }
 
-// ============= [7b] 停止后 pill 立刻重拉 =============
-console.log('\n[7b] 停止后 pill 立即重拉（不等 5 秒轮询）');
+// ============= [7b] 停止后侧边栏立即重拉 =============
+console.log('\n[7b] 停止后侧边栏立即重拉（不等 5 秒轮询）');
 {
   bgRunsEmpty = false;
   const { ctx, page } = await newPage();
   await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
   await page.waitForTimeout(1000);
 
-  const pill = page.locator('[data-bg-tasks]').first();
-  const runsAttr = async () => ((await pill.count()) ? await pill.getAttribute('data-bg-tasks-runs') : null);
-  const r0 = await runsAttr();
-  ok(r0 === '1', '初始：后台 run = 1（先证明有东西可减）', String(r0));
+  const running = page.locator('[data-task-section="chat.tasks.running"] + [data-conversation-item="s3"]');
+  ok(await running.isVisible(), '初始：长任务位于运行中分组');
 
   /**
    * 先让轮询跑过一次，把下一次轮询推到约 4.5 秒之后。
@@ -447,30 +442,21 @@ console.log('\n[7b] 停止后 pill 立即重拉（不等 5 秒轮询）');
      才真的说明是事件起的作用 —— 等价于把监听删掉再跑一次的反向探针，
      但不用重新 build。 */
   await page.waitForTimeout(2000);
-  const r1 = await runsAttr();
-  ok(r1 === '1', '不派发事件时 2 秒内不会自己更新（轮询还没到）', String(r1));
+  ok(await running.isVisible(), '不派发事件时 2 秒内不会自己更新（轮询还没到）');
 
   const t0 = Date.now();
   await page.evaluate(() => window.dispatchEvent(new Event('clab:runs-changed')));
   let changed = true;
-  await page
-    .waitForFunction(
-      () => document.querySelector('[data-bg-tasks]')?.getAttribute('data-bg-tasks-runs') === '0',
-      { timeout: 2000 }
-    )
+  await running
+    .waitFor({ state: 'detached', timeout: 2000 })
     .catch(() => { changed = false; });
   const dt = Date.now() - t0;
 
   ok(changed, '事件触发后立刻重拉到空列表', `${dt}ms`);
   ok(dt < 2000, '远早于 5s 轮询间隔（证明靠的是事件，不是轮询）', `${dt}ms`);
-  // 肯定式：胶囊本身还在（s1 还有 1 个未回结果的工具块），不是整块消失造成的假绿
-  ok((await pill.count()) > 0, '胶囊仍在（只有 run 那一项被减掉）');
-
-  /* 文案必须跟着来源变：此时 run 已经没了，只剩 interrupted 块。
-     还写「后台任务运行中」就是在说「有个任务还在跑」—— 而它早就结束了，
-     而且这个提示永久消不掉（块已落库）。 */
-  const onlyLingering = ((await pill.textContent()) ?? '').trim();
-  ok(onlyLingering.includes('未回结果'), '只剩工具块时改说「未回结果」，不谎称运行中', onlyLingering);
+  ok(await page.locator('[data-conversation-item="s3"]').isVisible(), '停止后会话仍在侧边栏');
+  const summary = await page.locator('#msg-m2 [data-flow-summary]').innerText();
+  ok(summary.includes('结果未回传'), '原消息保留未回传状态', summary);
 
   bgRunsEmpty = false;
   await ctx.close();
@@ -541,7 +527,7 @@ console.log('\n[9] 改版接线：单聊过程回合走 ProcessFlow（源码级�
   const chat = await readFile(join(ROOT, 'src/components/ChatMessages.tsx'), 'utf8');
   ok(chat.includes('<ProcessFlow'), 'ChatMessages 挂载 ProcessFlow（一轮 = 一条流）');
   ok(chat.includes('durationMs={message.durationMs}'), '流程时钟接服务端盖章的整轮时长');
-  ok(chat.includes('procFlowTurn'), '答案锚点拆段路径已被流程回合判定短路');
+  ok(chat.includes('if (!imageMode && hasInlineProcess(blocks))'), '支持的回复整轮走行内流程');
   const flow = await readFile(join(ROOT, 'src/components/ProcessFlow.tsx'), 'utf8');
   // 剥掉注释再判：封存说明的注释里会**提到**旧方案的名字，那不算借鉴。
   // 用 indexOf 手工剥，不在验证脚本里写正则字面量（转义层次太容易错）。

@@ -440,39 +440,30 @@ console.log('\n[7] 成员邀请：面板 → 点人入群 → PATCH');
   await open(page, `/chat/${GID}?glass=1`);
   await page.waitForTimeout(400);
 
-  // ⚠️ A72 起群成员栏默认折叠，`[data-member-row]` / `[data-invite-toggle]`
-  // 都不在 DOM 里（折叠态只渲染 10px 悬停热区）。先点展开再验 ——
-  // 否则第一句就数到 0，后面的点击全部超时，读起来像「邀请功能坏了」。
-  const expandBtn28 = page.locator('[aria-label="展开群成员"]');
-  if (await expandBtn28.count()) {
-    await expandBtn28.click();
-    await page.waitForTimeout(450); // 等展开动画结束
-  }
+  await page.locator('[data-chat-more]').click();
 
-  ok(await page.locator('[data-member-row]').count() === 2, '初始两名成员', String(await page.locator('[data-member-row]').count()));
+  ok(await page.locator('[data-settings-member]').count() === 2, '初始两名成员', String(await page.locator('[data-settings-member]').count()));
 
-  await page.locator('[data-invite-toggle]').click();
+  await page.locator('[data-settings-invite-toggle]').click();
   await page.waitForTimeout(300);
-  ok(await page.locator('[data-invite-panel]').count() === 1, '点「邀请成员」弹出面板');
-  ok(await page.locator('[data-invite-item="claude"]').count() === 1, '未加入的 Agent 在面板里');
+  ok(await page.locator('[data-settings-invite-list]').count() === 1, '点「邀请成员」弹出面板');
+  ok(await page.locator('[data-settings-invite-item="claude"]').count() === 1, '未加入的 Agent 在面板里');
   // 未就绪的必须标出来：邀请一个连不上的进来，下次编排整轮失败
-  const qoderText = await page.locator('[data-invite-item="qoder"]').innerText().catch(() => '');
-  ok(/未登录/.test(qoderText), '未就绪的 Agent 带可用性标注', qoderText.replace(/\s+/g, ' '));
+  const qoderText = await page.locator('[data-settings-invite-item="qoder"]').innerText().catch(() => '');
+  ok(/未登录|未就绪/.test(qoderText), '未就绪的 Agent 带可用性标注', qoderText.replace(/\s+/g, ' '));
 
-  await page.locator('[data-invite-item="claude"]').click();
+  await page.locator('[data-settings-invite-item="claude"] button').click();
   await page.waitForTimeout(400);
-  ok(await page.locator('[data-member-row]').count() === 3, '点完人就在群里了', String(await page.locator('[data-member-row]').count()));
-  ok(await page.locator('[data-invite-panel]').count() === 0, '邀请后面板自动收起');
+  ok(await page.locator('[data-settings-member]').count() === 3, '点完人就在群里了', String(await page.locator('[data-settings-member]').count()));
+  ok(await page.locator('[data-settings-invite-item="claude"]').count() === 0, '已邀请的成员从候选名单中移除');
   const last = patches[patches.length - 1];
   ok(!!last && last.method === 'PATCH' && Array.isArray(last.agentIds) && last.agentIds.includes('claude') && last.agentIds.length === 3, 'PATCH 带上了三名成员', JSON.stringify(last));
 
-  // 点面板外面要收得住（pointerdown 关面板，见 GroupMemberPanel 注释）
-  await page.locator('[data-invite-toggle]').click();
-  await page.waitForTimeout(250);
-  ok(await page.locator('[data-invite-panel]').count() === 1, '面板能再打开');
+  // 点面板外面要收得住（点击群设置之外）
+  ok(await page.locator('[data-settings-invite-list]').count() === 1, '可继续邀请其他成员');
   await page.mouse.click(500, 500);
   await page.waitForTimeout(300);
-  ok(await page.locator('[data-invite-panel]').count() === 0, '点外面收起面板');
+  ok(await page.locator('[data-settings-invite-list]').count() === 0, '点外面收起面板');
   await ctx.close();
 }
 
@@ -485,79 +476,55 @@ console.log('\n[8] 成员移出：PATCH + 最后一人被锁');
   await open(page, `/chat/${GID}?glass=1`);
   await page.waitForTimeout(400);
 
-  // 与 [7] 同因：A72 起成员栏默认折叠，`[data-invite-toggle]` 不在 DOM 里。
-  // 先展开再操作。（[7] 已加过一次，这里换的是新 context，得再来一遍。）
-  const expandBtn8 = page.locator('[aria-label="展开群成员"]');
-  if (await expandBtn8.count()) {
-    await expandBtn8.click();
-    await page.waitForTimeout(450); // 等展开动画结束
-  }
+  await page.locator('[data-chat-more]').click();
 
   // 先邀请 claude 进来，凑够三个人，才好测「减到一人」
-  await page.locator('[data-invite-toggle]').click();
+  await page.locator('[data-settings-invite-toggle]').click();
   await page.waitForTimeout(200);
-  await page.locator('[data-invite-item="claude"]').click();
+  await page.locator('[data-settings-invite-item="claude"] button').click();
   await page.waitForTimeout(300);
-  ok(await page.locator('[data-member-row]').count() === 3, '凑到三名成员');
+  ok(await page.locator('[data-settings-member]').count() === 3, '凑到三名成员');
 
-  // hover 整行让删除按钮显形（默认 opacity-0，防误触）
-  await page.locator('[data-member-row="claude"]').hover();
-  await page.locator('[data-remove-member="claude"]').click();
+  await page.locator('[data-settings-member="claude"]').hover();
+  await page.locator('[data-settings-remove-member="claude"]').click();
   await page.waitForTimeout(350);
-  ok(await page.locator('[data-member-row]').count() === 2, '移出后剩两名', String(await page.locator('[data-member-row]').count()));
-  ok(await page.locator('[data-member-row="claude"]').count() === 0, '被移出的那一行消失');
+  ok(await page.locator('[data-settings-member]').count() === 2, '移出后剩两名', String(await page.locator('[data-settings-member]').count()));
+  ok(await page.locator('[data-settings-member="claude"]').count() === 0, '被移出的那一行消失');
   const last = patches[patches.length - 1];
   ok(!!last && last.agentIds?.length === 2 && !last.agentIds.includes('claude'), 'PATCH 里不再有他', JSON.stringify(last));
 
   // 再移出一个 → 只剩一人，此时最后一个删除按钮必须被锁
-  await page.locator('[data-member-row="opencode"]').hover();
-  await page.locator('[data-remove-member="opencode"]').click();
+  await page.locator('[data-settings-member="opencode"]').hover();
+  await page.locator('[data-settings-remove-member="opencode"]').click();
   await page.waitForTimeout(350);
-  ok(await page.locator('[data-member-row]').count() === 1, '再移出一个后只剩一人', String(await page.locator('[data-member-row]').count()));
-  const disabled = await page.locator('[data-remove-member]').first().isDisabled();
+  ok(await page.locator('[data-settings-member]').count() === 1, '再移出一个后只剩一人', String(await page.locator('[data-settings-member]').count()));
+  const disabled = await page.locator('[data-settings-remove-member]').first().isDisabled();
   ok(disabled, '最后一名成员的「移出」被禁用（空群发不了消息）');
-  const title = await page.locator('[data-remove-member]').first().getAttribute('title');
+  const title = await page.locator('[data-settings-remove-member]').first().getAttribute('title');
   ok(title === '至少保留一位成员', '禁用原因写在 title 上', String(title));
   await ctx.close();
 }
 
-// ============= [9] 邀请浮层的底色下限 =============
-console.log('\n[9] 邀请浮层：A27 浮层规格也管这个新浮层');
+// ============= [9] 群设置内的候选名单 =============
+console.log('\n[9] 邀请名单在群设置内展开');
 {
   const ctx = await newContext(100, false);
   const page = await ctx.newPage();
   watch(page);
   await open(page, `/chat/${GID}?glass=1`);
   await page.waitForTimeout(400);
-  // 同 [7]/[8]：成员栏默认折叠，先展开才点得到「邀请成员」
-  const expandBtn9 = page.locator('[aria-label="展开群成员"]');
-  if (await expandBtn9.count()) {
-    await expandBtn9.click();
-    await page.waitForTimeout(450);
-  }
-  await page.locator('[data-invite-toggle]').click();
+  await page.locator('[data-chat-more]').click();
+  await page.locator('[data-settings-invite-toggle]').click();
   await page.waitForTimeout(350);
 
-  const m = await page.evaluate(() => {
-    const el = document.querySelector('[data-invite-panel]');
-    if (!el) return { found: false };
-    const alphaOf = c => {
-      const mm = c.match(/rgba?\(([^)]*)\)/);
-      if (!mm) return 0;
-      const parts = mm[1].split(/[,/]/).map(s => s.trim()).filter(Boolean);
-      return parts.length >= 4 ? Number(parts[3]) : 1;
-    };
-    let inv = 1;
-    const chain = [];
-    for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
-      const a = alphaOf(getComputedStyle(n).backgroundColor);
-      if (a > 0) { inv *= 1 - a; chain.push(a.toFixed(2)); }
-      if (1 - inv > 0.995) break;
-    }
-    return { found: true, effAlpha: Number((1 - inv).toFixed(3)), chain };
-  });
-  ok(m.found, '邀请面板出现');
-  ok(m.found && m.effAlpha >= 0.88, '有效底色 alpha ≥ 0.88（浮层不能透出正文）', `实测 ${m.effAlpha}（${m.chain.join(' \u00d7 ')}）`);
+  const list = page.locator('[data-settings-invite-list]');
+  ok(await list.isVisible(), '邀请名单出现');
+  ok(await list.evaluate(el => {
+    const panel = el.closest('[data-group-settings] aside');
+    const bounds = panel?.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    return !!bounds && rect.left >= bounds.left && rect.right <= bounds.right;
+  }), '邀请名单宽度在群设置内');
   await page.screenshot({ path: join(OUT, 'a28-invite-panel-light.png') });
   await ctx.close();
 }

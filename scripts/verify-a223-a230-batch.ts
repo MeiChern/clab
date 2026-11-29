@@ -139,13 +139,13 @@ function contractChecks(mutate?: (src: string, file: string) => string): void {
     });
   }
   if (!probe) {
-    check('A224 调度器：错过窗口不补跑 + 同任务不重叠', () => {
+    check('A224 调度器：逐任务补跑策略与执行互斥', () => {
       const src = S('server/scheduler.ts');
-      assert.ok(src.includes("'missed'") && src.includes('running.has(task.id)'));
+      assert.ok(src.includes("'missed'") && src.includes('if (task.catchUp)') && src.includes('running.has(id)'));
     });
-    check('A225 群聊路由：汇合在 finally（编排抛错也要收检出）', () => {
-      // F0-02③：群聊路由已迁 routes/chat.ts
-      assert.match(S('server/routes/chat.ts'), /finally \{\n[\s\S]*?mergeWorktree/);
+    check('A225 群聊路由：待审查的工作树保留，兼容旧的汇合路径', () => {
+      assert.match(S('server/routes/chat.ts'),
+        /finally \{\r?\n[\s\S]*?if \(releaseWorkspace\.length\)[\s\S]*?else if \(orchestrationFinished\)[\s\S]*?mergeWorktree/);
     });
     check('A227 打断追加：旧轮 finally 不得无条件摘掉新轮的把手', () => {
       assert.match(S('src/hooks/useChat.ts'), /turnsRef\.current\.get\(turn\.sessionId\) === turn/);

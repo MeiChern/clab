@@ -1,11 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowRight, ChevronDown, ChevronRight, Search, Users, X, Check } from 'lucide-react';
+import { ArrowRight, ChevronDown, ChevronRight, Search, X, Check } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
+import { GroupAvatar, groupAvatarMembersOf } from './UserAvatar';
 import { useAgentRemarks } from '../agentRemarks';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { useTranslation } from '../i18n';
-import { agentStatusViewOf, availabilityLabelOf, type RegisteredAgent, type Session } from '../types';
+import { useSessionFlags } from '../sessionFlags';
+import { agentStatusViewOf, availabilityLabelOf, ORCHESTRATION_META, type OrchestrationMode, type RegisteredAgent, type Session } from '../types';
+
+const WORK_MODES = [
+  { mode: 'dispatch', label: 'newGroup.modeGeneral' },
+  { mode: 'research', label: 'newGroup.modeResearch' },
+  { mode: 'debate', label: 'newGroup.modeReview' },
+  { mode: 'supervisor', label: 'newGroup.modeDelivery' },
+] as const;
+
+export type CreateGroup = (
+  agentIds: string[],
+  options: { title: string; mode: OrchestrationMode },
+) => Promise<boolean>;
 
 /**
  * 发起群聊弹窗（A45 反馈：会话栏的「+」要弹出「发起群聊 / 重新探测」，
@@ -51,6 +65,9 @@ export function NewGroupDialog({
   const [keyword, setKeyword] = useState('');
   /** 勾选顺序无关，但已选名单按勾选先后排 —— 用户刚点的人在最后，能立刻看到 */
   const [selected, setSelected] = useState<string[]>([]);
+  const [mode, setMode] = useState<OrchestrationMode>('dispatch');
+  const [groupName, setGroupName] = useState('');
+  const [creating, setCreating] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(false);
   const [contactsOpen, setContactsOpen] = useState(true);
   /** C-1：视口 <1100px 时右栏收起，已选名单落到底部已选条 */
@@ -59,6 +76,7 @@ export function NewGroupDialog({
   const leftScrollRef = useRef<HTMLDivElement>(null);
 
   const remarks = useAgentRemarks();
+  const flags = useSessionFlags();
   /** 显示名：备注优先 —— 与会话列表、通讯录、聊天头部同一套口径 */
   const nameOf = (a: RegisteredAgent) => remarks[a.id] || a.name;
 
@@ -67,6 +85,8 @@ export function NewGroupDialog({
     if (!open) return;
     setKeyword('');
     setSelected([]);
+    setMode('dispatch');
+    setGroupName('');
     setGroupsOpen(false);
     setContactsOpen(true);
   }, [open]);
@@ -141,9 +161,14 @@ export function NewGroupDialog({
   const toggle = (id: string) =>
     setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
 
-  const submit = () => {
-    if (selected.length === 0) return;
-    onCreate(selected);
+  const submit = async () => {
+    if (selected.length === 0 || creating) return;
+    setCreating(true);
+    try {
+      if (await onCreate(selected, { title: groupName.trim(), mode })) onClose();
+    } finally {
+      setCreating(false);
+    }
   };
 
   if (!open) return null;
@@ -183,7 +208,6 @@ export function NewGroupDialog({
           src={a.logoUrl}
           color={a.color}
           availability={a.status.availability}
-          size={32}
         />
         <span className="min-w-0 flex-1 truncate text-body" style={{ color: 'var(--td-text-color-primary)' }}>
           {nameOf(a)}
@@ -218,6 +242,39 @@ export function NewGroupDialog({
            固定外框（A138：尺寸不许跟内容走），内容多了自己滚。 */
         className="tc-dialog flex h-[min(600px,calc(100vh-48px))] w-[min(720px,calc(100vw-48px))] flex-col overflow-hidden rounded-2xl"
       >
+        <div className="shrink-0 space-y-2 border-b border-[var(--tc-divider)] px-5 py-3">
+          <div role="group" aria-label={t('newGroup.workMode')} className="flex flex-wrap items-center gap-1.5">
+            {WORK_MODES.map(preset => (
+              <button
+                key={preset.mode}
+                type="button"
+                aria-pressed={mode === preset.mode}
+                data-group-preset={preset.mode}
+                className={`tc-list-item rounded-md px-2.5 py-1.5 text-caption${mode === preset.mode ? ' is-active' : ''}`}
+                onClick={() => {
+                  const previous = WORK_MODES.find(option => option.mode === mode);
+                  if (!groupName || (previous && groupName === t(previous.label))) {
+                    setGroupName(preset.mode === 'dispatch' ? '' : t(preset.label));
+                  }
+                  setMode(preset.mode);
+                }}
+              >
+                {t(preset.label)}
+              </button>
+            ))}
+          </div>
+          {mode !== 'dispatch' && (
+            <p className="text-caption text-[var(--td-text-color-secondary)]">{ORCHESTRATION_META[mode].description}</p>
+          )}
+          <input
+            value={groupName}
+            maxLength={100}
+            onChange={e => setGroupName(e.target.value)}
+            aria-label={t('newGroup.name')}
+            placeholder={t('newGroup.name')}
+            className="w-full rounded-md bg-[var(--tc-fill-hover)] px-2.5 py-1.5 text-body"
+          />
+        </div>
         {/* ── 中段：左栏（挑人）+ 宽屏右栏（已选）── */}
         <div className="flex min-h-0 flex-1">
           <div
@@ -307,15 +364,11 @@ export function NewGroupDialog({
                           data-existing-group={g.id}
                           className="tc-list-item flex w-full items-center gap-2.5 px-5 py-2.5 text-left"
                         >
-                          <span
-                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-                            style={{
-                              backgroundColor: 'var(--tc-surface-raised)',
-                              color: 'var(--td-text-color-secondary)',
-                            }}
-                          >
-                            <Users size={16} />
-                          </span>
+                          <GroupAvatar
+                            avatar={flags[g.id]?.avatar}
+                            image={flags[g.id]?.avatarImage}
+                            members={groupAvatarMembersOf(g.agentIds, getAgent)}
+                          />
                           <span className="min-w-0 flex-1">
                             <span
                               className="block truncate text-body font-medium"
@@ -459,7 +512,6 @@ export function NewGroupDialog({
                             src={a?.logoUrl}
                             color={a?.color}
                             availability={a?.status.availability}
-                            size={32}
                             showStatus={false}
                           />
                           <span
@@ -525,7 +577,6 @@ export function NewGroupDialog({
                         src={a?.logoUrl}
                         color={a?.color}
                         availability={a?.status.availability}
-                        size={20}
                         showStatus={false}
                       />
                       <button
@@ -569,7 +620,8 @@ export function NewGroupDialog({
             <button
               type="button"
               onClick={submit}
-              disabled={selected.length === 0}
+              disabled={selected.length === 0 || creating}
+              aria-busy={creating}
               /* A139：禁用态必须说明「为什么点不了」。原来只有一颗灰按钮 ——
                  用户（尤其第一次用的人）看不出是「还没选人」还是「坏了」。
                  `title` 是鼠标侧的解释，界面侧的解释写在右栏空态 /
@@ -597,7 +649,7 @@ interface NewGroupDialogProps {
   getAgent: (id: string | undefined) => RegisteredAgent | undefined;
   onClose: () => void;
   /** 点「完成」：把勾选到的成员 id 交给上层建群 */
-  onCreate: (agentIds: string[]) => void;
+  onCreate: CreateGroup;
   /** 点已有群：直接进那个群，关掉弹窗 */
   onOpenGroup: (sessionId: string) => void;
 }

@@ -16,9 +16,39 @@ import {
 } from '../agent-credentials.js';
 import { findDef } from '../agents/definitions.js';
 import { registry } from '../agents/registry.js';
+import { recheckUpdatedCredentials } from '../agents/canary.js';
 import { invalidateAllModelCaches } from '../model-cache.js';
+import { readCcSwitchClaudeProfiles } from '../cc-switch-import.js';
+import { boundProvider } from '../shared-providers.js';
 
 export function registerAgentCredentialRoutes(app: Express): void {
+  app.get('/api/agent-credentials/claude/cc-switch', (_req, res) => {
+    try {
+      const providers = readCcSwitchClaudeProfiles().map(({ id, name, host, current, model }) => ({ id, name, host, current, model }));
+      res.json({ providers });
+    } catch {
+      res.status(500).json({ error: '无法读取本机 CC Switch 配置。' });
+    }
+  });
+
+  app.post('/api/agent-credentials/claude/cc-switch', async (req, res) => {
+    try {
+      const { id, name } = req.body ?? {};
+      if (typeof id !== 'string' || (name !== undefined && typeof name !== 'string')) {
+        return res.status(400).json({ error: '请选择要导入的服务商。' });
+      }
+      const provider = readCcSwitchClaudeProfiles().find(row => row.id === id);
+      if (!provider) return res.status(404).json({ error: 'CC Switch 中找不到该服务商配置。' });
+      const { baseUrl, key, model, authType } = provider;
+      const credential = saveCredential('claude', { name: name?.trim() || provider.name, baseUrl, key, model, authType, keepExisting: true });
+      invalidateAllModelCaches('importCcSwitchClaude');
+      res.json({ credential });
+      void registry.probeOne('claude', true).catch(() => {});
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : '导入 CC Switch 配置失败。' });
+    }
+  });
+
   /**
    * 列出可在应用内配置凭据的 Agent。
    *
@@ -27,7 +57,9 @@ export function registerAgentCredentialRoutes(app: Express): void {
    */
   app.get("/api/agent-credentials", (req, res) => {
     try {
-      res.json({ credentials: listCredentials() });
+      const shared = boundProvider('claude');
+      res.json({ credentials: listCredentials().map(item => item.agentId === 'claude' && shared
+        ? { ...item, sharedProviderName: shared.name } : item) });
     } catch (error: any) {
       console.error("[Credentials] list error:", error);
       res.status(500).json({ error: error?.message || "读取凭据失败" });
@@ -64,6 +96,7 @@ export function registerAgentCredentialRoutes(app: Express): void {
       // 所有模型缓存都应该是干净的」这个不变量来看，统一失效更安全。
       invalidateAllModelCaches(`saveCredential(${agentId})`);
       const agent = await registry.probeOne(agentId, true);
+      recheckUpdatedCredentials(agentId);
       res.json({ credential, agent });
     } catch (error: any) {
       console.error("[Credentials] save error:", error);
@@ -109,6 +142,7 @@ export function registerAgentCredentialRoutes(app: Express): void {
       // 换账号 = 换了可见的 provider / 模型，缓存必须一起作废（P1 统一失效入口）
       invalidateAllModelCaches(`switchProfile(${agentId})`);
       const agent = await registry.probeOne(agentId, true);
+      recheckUpdatedCredentials(agentId);
       res.json({ credential, agent });
     } catch (error: any) {
       console.error("[Credentials] switch error:", error);

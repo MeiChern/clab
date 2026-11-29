@@ -40,7 +40,7 @@ import { ChevronLeft } from 'lucide-react';
  *
  * ## 例外：通讯录不用本组件
  *
- * 通讯录（ContactsPanel）按 IM 通讯录的版式做：顶部是「搜索胶囊 + Tab」，
+ * 通讯录（ContactsPanel）顶部是搜索框和接入方式筛选，
  * 没有标题行，所以不复用本组件。消息列表、会话头部（compact）、资料页在用。
  *
  * ## 紧凑变体（compact）
@@ -219,6 +219,7 @@ export function PanelHeader({
 
         <div
           className="flex min-w-0 flex-1 flex-col"
+          data-panel-header-title
           // compact 是单行结构，没有副标题来占位，块高不锁 44px
           // dense 仍锁块高（双行结构不变），只是从 44 收到 36 ——
           // 36 装得下 17px/1.5 的标题行（25.5px），副标题也还有位置。
@@ -266,6 +267,7 @@ export function PanelHeader({
         {actions && (
           <div
             className="flex shrink-0 items-center gap-2"
+            data-panel-header-actions
             // `alignSelf: flex-start` 覆盖父级 items-center：让操作区贴住标题行
             // 顶部。`-1px` 是标题 17px/1.5 行高的光学中心与 28px 按钮中心的差。
             style={actionsAlign === 'title' ? { alignSelf: 'flex-start', marginTop: -1 } : undefined}

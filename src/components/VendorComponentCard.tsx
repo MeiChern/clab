@@ -14,7 +14,7 @@ import { api } from '../api';
 import { useTranslation } from '../i18n';
 
 interface VendorComponentStatus {
-  id: 'codex' | 'claude';
+  id: string;
   label: string;
   agentIds: string[];
   approxBytes: number;
@@ -62,7 +62,7 @@ export function VendorComponentRow({
       const prevState = prevStateRef.current;
       setComponent(hit);
       prevStateRef.current = hit?.state ?? null;
-      if (prevState === 'downloading' && hit?.installed) onInstalledRef.current?.();
+      if (prevState && prevState !== 'installed' && hit?.installed) onInstalledRef.current?.();
     } catch {
       /* 服务端不可达时不渲染这一行，不制造假状态 */
     }

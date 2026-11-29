@@ -39,6 +39,10 @@ function bridge(): ClabBridge | undefined {
   return (window as unknown as { clab?: ClabBridge }).clab;
 }
 
+export function localFilePath(file: File): string {
+  return bridge()?.getFilePath?.(file) || '';
+}
+
 /**
  * 打开系统目录选择对话框。
  *

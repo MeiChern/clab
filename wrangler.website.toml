@@ -1,0 +1,11 @@
+name = "clab-website"
+compatibility_date = "2026-11-29"
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "clab.work"
+custom_domain = true
+
+[assets]
+directory = "./website"

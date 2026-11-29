@@ -6,7 +6,7 @@
  * 那样就是几十个请求；而这张表本身很小（一次验证一行）。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 
 export type VerifyStatus = 'pass' | 'fail' | 'timeout' | 'error';
@@ -24,30 +24,43 @@ export interface VerificationRow {
   duration_ms: number | null;
   output: string | null;
   output_truncated: number;
+  workspace_version?: string | null;
   created_at: string;
 }
 
-export function useVerifications(sessionId: string | null | undefined) {
-  const [rows, setRows] = useState<VerificationRow[]>([]);
+const emptyRows: VerificationRow[] = [];
+const emptyIds = new Set<string>();
+
+export function useVerifications(sessionId: string | null | undefined, pending?: boolean) {
+  const [data, setData] = useState<{ sessionId: string; rows: VerificationRow[]; reviewIds: ReadonlySet<string> }>();
+  const request = useRef<AbortController | undefined>(undefined);
+  const requestedSession = useRef<string | null | undefined>(undefined);
 
   const refresh = useCallback(async () => {
-    if (!sessionId) {
-      setRows([]);
-      return;
-    }
+    if (!sessionId) return;
+    requestedSession.current = sessionId;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     try {
-      const res = await api.get(`/api/verify/results?sessionId=${encodeURIComponent(sessionId)}`);
+      const res = await api.get(`/api/verify/results?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal });
       if (!res.ok) return;
-      const data = (await res.json()) as { verifications?: VerificationRow[] };
-      setRows(Array.isArray(data.verifications) ? data.verifications : []);
+      const result = (await res.json()) as { verifications?: VerificationRow[]; reviewableMessageIds?: string[] };
+      if (!controller.signal.aborted) setData({ sessionId, rows: result.verifications ?? emptyRows,
+        reviewIds: new Set(result.reviewableMessageIds) });
     } catch {
       // 拿不到就保持现状：验证结果不是主链路，不该因为它让聊天页报错
     }
   }, [sessionId]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (!pending || requestedSession.current !== sessionId) void refresh();
+  }, [pending, refresh, sessionId]);
+  useEffect(() => () => {
+    requestedSession.current = undefined;
+    request.current?.abort();
+  }, [sessionId]);
 
-  return { rows, refresh };
+  return { rows: data?.sessionId === sessionId ? data?.rows ?? emptyRows : emptyRows,
+    reviewIds: data?.sessionId === sessionId ? data?.reviewIds ?? emptyIds : emptyIds, refresh };
 }

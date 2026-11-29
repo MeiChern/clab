@@ -30,6 +30,7 @@
 
 import { findDef } from './agents/definitions.js';
 import { credentialSpecOf, getRawCredential } from './agent-credentials.js';
+import { boundProvider } from './shared-providers.js';
 import {
   modelsUrlOf,
   normalizeBaseUrl,
@@ -38,9 +39,10 @@ import {
 import { makeProvenance, type Provenance } from '../shared/provenance.js';
 
 /** 内置 Agent 若没有 http 定义，这里登记官方公开的只读根地址。 */
-const OFFICIAL_READONLY_BASE: Record<string, string> = {
+const OFFICIAL_READONLY_APIS: Record<string, { baseUrl: string; dialect: ProviderDialect }> = {
   // https://ai.google.dev/gemini-api/docs/models · GET /v1beta/models
-  gemini: 'https://generativelanguage.googleapis.com/v1beta',
+  gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', dialect: 'gemini' },
+  claude: { baseUrl: 'https://api.anthropic.com/v1', dialect: 'anthropic' },
 };
 
 const TIMEOUT_MS = 8000;
@@ -63,6 +65,7 @@ export interface CredentialVerification {
   family: string;
   /** 实际请求的 URL（已去掉任何密钥），也是 provenance 的 source */
   source: string;
+  httpStatus?: number;
   reason?: VerifyReason;
   /** 给人看的一句话结论 */
   error?: string;
@@ -91,16 +94,18 @@ export function readonlyEndpointOf(agentId: string): ReadonlyEndpoint | null {
   const spec = credentialSpecOf(agentId);
   if (!def || !spec) return null;
 
-  const saved = getRawCredential(agentId);
+  const saved = boundProvider(agentId) ?? getRawCredential(agentId);
+  const official = OFFICIAL_READONLY_APIS[agentId];
   const rawBase =
-    normalizeBaseUrl(saved.baseUrl) ||
+    normalizeBaseUrl(spec.baseUrlEnv ? saved.baseUrl : '') ||
     normalizeBaseUrl(def.http?.url ?? '') ||
-    normalizeBaseUrl(OFFICIAL_READONLY_BASE[agentId] ?? '');
+    normalizeBaseUrl(official?.baseUrl ?? '');
   if (!rawBase) return null;
 
   let url: string;
   try {
-    url = modelsUrlOf(rawBase);
+    // Claude Code appends /v1/messages to a gateway root; its catalogue lives beside that endpoint.
+    url = modelsUrlOf(agentId === 'claude' && !rawBase.endsWith('/v1') ? rawBase + '/v1' : rawBase);
     const parsed = new URL(url);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   } catch {
@@ -111,11 +116,12 @@ export function readonlyEndpointOf(agentId: string): ReadonlyEndpoint | null {
   const key = saved.key || spec.keyEnv.map(n => (process.env[n] ?? '').trim()).find(Boolean) || '';
   if (!key) return null;
 
-  const dialect: ProviderDialect = def.http?.dialect ?? (agentId === 'gemini' ? 'gemini' : 'openai');
+  const dialect: ProviderDialect = def.http?.dialect ?? official?.dialect ?? 'openai';
   const headers: Record<string, string> = { accept: 'application/json' };
   if (dialect === 'gemini') headers['x-goog-api-key'] = key;
   else if (dialect === 'anthropic') {
-    headers['x-api-key'] = key;
+    if (saved.authType === 'bearer') headers.authorization = `Bearer ${key}`;
+    else headers['x-api-key'] = key;
     headers['anthropic-version'] = '2023-06-01';
   } else headers.authorization = `Bearer ${key}`;
 
@@ -201,11 +207,13 @@ export async function verifyCredential(
     verified: boolean,
     source: string,
     reason?: VerifyReason,
-    models?: string[]
+    models?: string[],
+    httpStatus?: number
   ): CredentialVerification => ({
     ...base,
     verified,
     source,
+    ...(httpStatus === undefined ? {} : { httpStatus }),
     ...(reason ? { reason, error: REASON_TEXT[reason] } : {}),
     ...(models ? { models } : {}),
     provenance: makeProvenance(source ? `GET ${source}` : '未发起校验请求', {
@@ -218,7 +226,7 @@ export async function verifyCredential(
   const endpoint = readonlyEndpointOf(agentId);
   if (!endpoint) {
     // 区分「没存 Key」与「这家压根没有只读端点」：用户对该做的事不同。
-    const stored = getRawCredential(agentId);
+    const stored = boundProvider(agentId) ?? getRawCredential(agentId);
     const spec = credentialSpecOf(agentId);
     const hasKey =
       !!stored.key ||
@@ -232,6 +240,7 @@ export async function verifyCredential(
     const res = await fetchImpl(endpoint.url, {
       method: 'GET',
       headers: endpoint.headers,
+      redirect: 'error',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     status = res.status;
@@ -245,6 +254,7 @@ export async function verifyCredential(
     decision.verified,
     endpoint.url,
     decision.reason,
-    decision.models
+    decision.models,
+    status
   );
 }

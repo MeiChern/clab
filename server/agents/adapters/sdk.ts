@@ -22,6 +22,7 @@ import { withExtensionsContext } from '../../extensions/inject.js';
 import { SDK_PERMISSION_OPTIONS } from '../../../shared/permissions.js';
 import { makeProvenance, type Provenance } from '../../../shared/provenance.js';
 import { createCanUseToolBridge } from './sdkApproval.js';
+import { sdkGeneratedImages, sdkToolResults, unlinkedSdkImages } from './sdkToolResults.js';
 import {
   createStreamTextState,
   isDuplicateWholeMessage,
@@ -253,6 +254,7 @@ export function configKeyOf(ctx: SendContext, agentId?: string): string {
     ctx.permissionMode || 'default',
     // systemPrompt 动辄几百字节，哈希成短指纹；djb2 足够（仅用于判等）
     String(sys.length) + ':' + Array.from(sys).reduce((h, c) => ((h << 5) - h + c.codePointAt(0)!) | 0, 5381).toString(36),
+    ...(ctx.historySearchTool ? ['history'] : []),
   ].join('\n');
 }
 
@@ -262,7 +264,7 @@ export function configDiff(oldKey: string, newKey: string): 'same' | 'mode-only'
   const a = oldKey.split('\n');
   const b = newKey.split('\n');
   // 只有 model / permissionMode 变 → 热更新；cwd / systemPrompt 变 → 重建
-  return a[0] === b[0] && a[3] === b[3] ? 'mode-only' : 'structural';
+  return a[0] === b[0] && a[3] === b[3] && a[4] === b[4] ? 'mode-only' : 'structural';
 }
 
 /**
@@ -720,6 +722,12 @@ export class SdkAdapter implements AgentProvider {
     this.active.delete(sessionId);
   }
 
+  resetSession(sessionId: string): void {
+    this.closeEntry(sessionId);
+    this.slots.delete(sessionId);
+    this.approvalMemory.delete(sessionId);
+  }
+
   resolvePermission(requestId: string, decision: PermissionDecision): boolean {
     return this.replies.settle(requestId, decision);
   }
@@ -872,11 +880,9 @@ export class SdkAdapter implements AgentProvider {
         ctx.answerLanguage
       ),
       permissionMode: ctx.permissionMode || 'default',
-      // A176：腾讯 SDK 同样按 mcpServers 起知识库 stdio server，
-      // 会话 id 与 Agent 标识由宿主注入；权限桥按 mcp__kb__ 前缀放行只读检索。
-      mcpServers: {
+      mcpServers: ctx.historySearchTool ? {
         [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id),
-      },
+      } : {},
       // 占位 handler：每一轮 send 前都会 setCanUseTool 覆盖掉它。
       // fail-closed —— 万一哪轮忘了覆盖，也不至于放行未知工具。
       canUseTool: (async () => ({
@@ -1256,9 +1262,9 @@ export class SdkAdapter implements AgentProvider {
           permissionMode: ctx.permissionMode || 'default',
           canUseTool,
           // A176：one-shot 回退路径与池路径保持同一套工具面
-          mcpServers: {
+          mcpServers: ctx.historySearchTool ? {
             [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id),
-          },
+          } : {},
           ...(cliOverride() ? { pathToCodebuddyCode: cliOverride() } : {}),
           ...(ctx.resumeToken ? { resume: ctx.resumeToken } : {}),
         },
@@ -1410,6 +1416,15 @@ export interface TurnState {
   started: number;
   /** P1：`includePartialMessages` 的增量缓存；缺省时按无增量处理 */
   stream?: StreamTextState;
+  textEntries?: Map<string, { streamed: string; snapshot?: string }>;
+  answer?: string;
+  generatedImages?: Map<string, ReturnType<typeof sdkGeneratedImages>[number]>;
+}
+
+function sdkTextEntryId(message: Record<string, unknown>): string | undefined {
+  const meta = message._meta as Record<string, unknown> | undefined;
+  const entryId = meta?.['codebuddy.ai/messageId'];
+  return typeof entryId === 'string' && entryId ? entryId : undefined;
 }
 
 /**
@@ -1430,6 +1445,14 @@ export function mapSdkMessage(
   const stream = (st.stream ??= createStreamTextState());
   // 子 Agent 的流与主回答是两段独立正文，不能共用一份去重缓存（同 claude-sdk）
   const isSubAgent = m.parent_tool_use_id != null && m.parent_tool_use_id !== '';
+  const entryId = !isSubAgent ? sdkTextEntryId(m) : undefined;
+  const entries = entryId ? (st.textEntries ??= new Map()) : undefined;
+  const entry = entryId && entries?.get(entryId) || undefined;
+  const sendText = (content: string) => {
+    if (!content) return;
+    st.answer = (st.answer ?? '') + content;
+    queue.push({ type: 'text', content });
+  };
 
   // P1：`includePartialMessages` 打开后，正文会先以 content_block_delta 到达。
   // 认识的事件在这里直接变成 text/thinking；不认识的仍落到函数末尾的 raw 旁路。
@@ -1437,7 +1460,22 @@ export function mapSdkMessage(
     if (isSubAgent) return 'continue';
     const events = mapStreamTextEvent(m, stream);
     if (events) {
-      for (const event of events) queue.push(event);
+      for (const event of events) {
+        if (event.type !== 'text') {
+          queue.push(event);
+          continue;
+        }
+        if (!entryId) {
+          sendText(event.content);
+          continue;
+        }
+        const textEntry = entry ?? { streamed: '' };
+        const offset = textEntry.streamed.length;
+        textEntry.streamed += event.content;
+        entries?.set(entryId, textEntry);
+        const alreadyShown = textEntry.snapshot?.slice(offset, offset + event.content.length) ?? '';
+        sendText(event.content.startsWith(alreadyShown) ? event.content.slice(alreadyShown.length) : event.content);
+      }
       return 'continue';
     }
   }
@@ -1458,18 +1496,37 @@ export function mapSdkMessage(
     // 整条消息签名去重：WorkBuddy 会把同一条消息按「字符串→数组」或换一个
     // block index 再下发一次，旧按 index / 按形状的去重都挡不住，整段翻倍。
     // 子 Agent 是另一段正文，不共用这一轮的签名缓存。
-    if (!isSubAgent && isDuplicateWholeMessage(stream, content)) return 'continue';
+    const duplicate = !entryId && !isSubAgent && isDuplicateWholeMessage(stream, content);
+    // WorkBuddy streams reasoning and text using generation-wide indices, then sends
+    // each saved entry as its own assistant message with indices starting at zero.
+    const textBlocks = Array.isArray(content) ? content.filter(block => block?.type === 'text') : [];
+    let textToSkip = 0;
+    if (entryId) {
+      const full = typeof content === 'string' ? content : textBlocks.map(block => String(block.text ?? '')).join('');
+      if (full) {
+        const shown = entry?.snapshot ?? entry?.streamed ?? '';
+        if (full.startsWith(shown) || shown.startsWith(full)) textToSkip = shown.length;
+        entries?.set(entryId, { streamed: entry?.streamed ?? '', snapshot: shown.startsWith(full) ? shown : full });
+      }
+    }
     if (typeof content === 'string') {
-      // 增量已推过的部分不再重复；否则同一条正文会翻倍。子 Agent 不参与去重。
-      const text = isSubAgent ? content : takeStreamedTotalText(stream, content);
-      if (text) queue.push({ type: 'text', content: text, fullMessage: true });
+      if (!duplicate) sendText(entryId ? content.slice(textToSkip)
+        : isSubAgent ? content : takeStreamedTotalText(stream, content));
     } else if (Array.isArray(content)) {
+      const streamedText = !entryId && !isSubAgent && textBlocks.length === 1 ? stream.totalText : '';
       for (let index = 0; index < content.length; index += 1) {
         const block = content[index] as Record<string, unknown>;
         if (block.type === 'text') {
+          if (duplicate) continue;
           const full = String(block.text ?? '');
-          const text = isSubAgent ? full : takeStreamedText(stream, index, full);
-          if (text) queue.push({ type: 'text', content: text, fullMessage: true });
+          if (entryId) {
+            sendText(full.slice(textToSkip));
+            textToSkip = Math.max(0, textToSkip - full.length);
+          } else if (streamedText && full.startsWith(streamedText)) {
+            sendText(full.slice(streamedText.length));
+          } else {
+            sendText(isSubAgent ? full : takeStreamedText(stream, index, full));
+          }
         } else if (block.type === 'thinking') {
           // A111：思考块以前在这里被**静默丢弃** —— 这个循环只认 text / image /
           // tool_use，`{type:'thinking', thinking:'…'}` 落不到任何分支，然后就没了。
@@ -1532,20 +1589,21 @@ export function mapSdkMessage(
     return 'continue';
   }
 
-  if (m.type === 'tool_result') {
-    const toolId = (m.tool_use_id as string) || st.currentToolId;
-    if (!toolId) return 'continue';
-    const raw = m.content;
-    const text = typeof raw === 'string' ? raw : JSON.stringify(raw ?? '');
-    queue.push({
-      type: 'tool_result',
-      toolId,
-      content: text,
-      isError: Boolean(m.is_error),
-    });
-    const i = st.openTools.indexOf(toolId);
-    if (i >= 0) st.openTools.splice(i, 1);
-    st.currentToolId = null;
+  const toolResults = sdkToolResults(m);
+  if (toolResults.length) {
+    for (const result of toolResults) {
+      const toolId = typeof result.tool_use_id === 'string' && result.tool_use_id || st.currentToolId;
+      if (!toolId) continue;
+      const raw = result.content;
+      queue.push({ type: 'tool_result', toolId, content: typeof raw === 'string' ? raw : JSON.stringify(raw ?? ''),
+        isError: Boolean(result.is_error) });
+      const i = st.openTools.indexOf(toolId);
+      if (i >= 0) st.openTools.splice(i, 1);
+      if (st.currentToolId === toolId) st.currentToolId = st.openTools.at(-1) ?? null;
+      for (const image of sdkGeneratedImages(result, toolId)) {
+        (st.generatedImages ??= new Map()).set(image.id, image);
+      }
+    }
     return 'continue';
   }
 
@@ -1555,6 +1613,9 @@ export function mapSdkMessage(
       queue.push({ type: 'tool_result', toolId, content: '已完成' });
     }
     st.openTools.length = 0;
+    if (st.generatedImages) {
+      for (const image of unlinkedSdkImages(st.generatedImages.values(), st.answer ?? '')) queue.push(image);
+    }
     queue.push({
       type: 'done',
       durationMs: typeof m.duration === 'number' ? m.duration : Date.now() - st.started,

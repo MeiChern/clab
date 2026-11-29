@@ -24,11 +24,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { findDef } from '../server/agents/definitions.js';
 import { createProvider } from '../server/agents/adapters/index.js';
-import { CodexSdkAdapter, bundledBinary } from '../server/agents/adapters/codex-sdk.js';
+import { CodexSdkAdapter, bundledBinary, createCodexBinaryResolver } from '../server/agents/adapters/codex-sdk.js';
 import { SdkAdapter } from '../server/agents/adapters/sdk.js';
 import { codexSandboxFor } from '../server/agents/permissions.js';
 import { resolveModelForAgent, PLATFORM_DEFAULT_MODEL } from '../server/model-routing.js';
+import type { ExecResult } from '../server/agents/probe.js';
 import type { AgentEvent } from '../server/agents/types.js';
+import { availabilityLabelOf } from '../src/types.js';
 
 const ROOT = process.cwd();
 
@@ -148,9 +150,52 @@ console.log('\n[2] 源码契约：无假审批 / 续接不传沙箱 / 映射复�
     '模型路由只对 Tencent SDK 用平台默认模型');
 }
 
-// ───────────────────── [3] 实跑（可选） ─────────────────────
+// ───────────────────── [3] 运行组件发现 ─────────────────────
+console.log('\n[3] Windows 运行组件发现与状态标签');
+{
+  const def = findDef('codex');
+  if (!def) throw new Error('找不到 Codex 定义');
+  const storeRoot = path.resolve('WindowsApps', 'OpenAI.Codex fixture');
+  const storeBinary = path.join(storeRoot, 'app', 'resources', 'codex.exe');
+  const noPackage: ExecResult = { code: 0, stdout: '', stderr: '', timedOut: false };
+  const packageFound = { ...noPackage, stdout: `${storeRoot}\r\n` };
+  const fixtures = {
+    platform: 'win32' as const,
+    findBundled: () => null,
+    find: () => null,
+  };
+  const overrides = process.env.CLAB_CODEX_SDK_BIN;
+  delete process.env.CLAB_CODEX_SDK_BIN;
+  try {
+    const locateStore = createCodexBinaryResolver({
+      ...fixtures,
+      find: candidate => candidate === storeBinary ? storeBinary : null,
+      run: async () => packageFound,
+    });
+    ok(await locateStore() === storeBinary, '无内置组件且 PATH 未收录时，仍能找到 Microsoft Store 版');
+
+    const scenarios: Array<[ExecResult, string, string]> = [
+      [noPackage, 'not-installed', '未安装'],
+      [{ ...noPackage, code: null, timedOut: true }, 'unknown', '探测超时'],
+      [{ ...noPackage, code: 1 }, 'unknown', '探测失败'],
+      [{ ...noPackage, stderr: 'Access denied' }, 'unknown', '探测失败'],
+      [packageFound, 'unknown', '探测失败'],
+    ];
+    for (const [result, expected, label] of scenarios) {
+      const locateBinary = createCodexBinaryResolver({ ...fixtures, run: async () => result });
+      const status = await new CodexSdkAdapter(def, locateBinary).probe();
+      const actual = availabilityLabelOf({ kind: 'sdk', status });
+      ok(status.availability === expected && actual === label,
+        `商店查询结果 ${JSON.stringify(result)} 对应「${label}」`, actual);
+    }
+  } finally {
+    if (overrides !== undefined) process.env.CLAB_CODEX_SDK_BIN = overrides;
+  }
+}
+
+// ───────────────────── [4] 实跑（可选） ─────────────────────
 if (process.env.CLAB_LIVE === '1') {
-  console.log('\n[3] 实跑：真跑一轮 Codex（CLAB_LIVE=1）');
+  console.log('\n[4] 实跑：真跑一轮 Codex（CLAB_LIVE=1）');
   const def = findDef('codex');
   const provider = def ? createProvider(def) : undefined;
   if (!provider) {
@@ -184,7 +229,7 @@ if (process.env.CLAB_LIVE === '1') {
     }
   }
 } else {
-  console.log('\n[3] 实跑层已跳过（设 CLAB_LIVE=1 可开启，需 codex login）');
+  console.log('\n[4] 实跑层已跳过（设 CLAB_LIVE=1 可开启，需 codex login）');
 }
 
 console.log(`\n${failures.length ? '✗' : '✓'} A157 Codex SDK 接入：${pass}/${pass + fail} 通过`);

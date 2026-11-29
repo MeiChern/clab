@@ -13,10 +13,11 @@
  *    （prompt 是用户输入，绝不能拼进 shell 命令行）。
  */
 
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import fs from 'fs';
 import http from 'http';
 import net from 'net';
+import { homedir } from 'os';
 import path from 'path';
 
 /** 一次实际可执行的启动目标 */
@@ -201,10 +202,9 @@ function findOneExecutable(cmd: string, extraDirs: string[], extraExts: string[]
 
 /** 展开形如 `%LOCALAPPDATA%\\hermes\\bin` 的路径模板 */
 export function expandPath(template: string): string {
-  if (!isWindows) {
-    return template.replace(/^~/, process.env.HOME || '');
-  }
-  return template.replace(/%([^%]+)%/g, (whole, name: string) => {
+  const expandedHome = template.replace(/^~(?=$|[\\/])/, () => homedir());
+  if (!isWindows) return expandedHome;
+  return expandedHome.replace(/%([^%]+)%/g, (whole, name: string) => {
     const key = Object.keys(process.env).find(
       k => k.toLowerCase() === name.toLowerCase()
     );
@@ -254,6 +254,9 @@ export function shortcutInstallRoot(shortcutName: string): string | null {
   if (!isWindows) return null;
   const roots = [
     path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    ...(process.env.ProgramData
+      ? [path.join(process.env.ProgramData, 'Microsoft', 'Windows', 'Start Menu', 'Programs')]
+      : []),
     path.join(process.env.USERPROFILE || '', 'Desktop'),
     path.join(process.env.PUBLIC || '', 'Desktop'),
     // 开始菜单里也可能是「一个目录 + 里面的同名快捷方式」
@@ -265,13 +268,71 @@ export function shortcutInstallRoot(shortcutName: string): string | null {
       const target = resolveWindowsShortcut(direct);
       if (target) return path.dirname(target);
     }
-    const nested = path.join(root, shortcutName, shortcutName);
+    const nested = path.join(root, path.parse(shortcutName).name, shortcutName);
     if (isFile(nested)) {
       const target = resolveWindowsShortcut(nested);
       if (target) return path.dirname(target);
     }
   }
   return null;
+}
+
+export function findWindowsDesktopExecutable(folder: string, executable: string, shortcut: string): string | null {
+  if (!isWindows) return null;
+  const local = process.env.LOCALAPPDATA;
+  const installedDirs = [
+    shortcutInstallRoot(shortcut),
+    local && path.join(local, 'Programs', folder),
+    process.env.ProgramFiles && path.join(process.env.ProgramFiles, folder),
+    process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], folder),
+  ];
+  for (const dir of installedDirs) {
+    if (!dir) continue;
+    const candidate = path.join(dir, executable);
+    if (isFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function userAgentBinDirs(): string[] {
+  const home = homedir();
+  const dirs = [path.join(home, '.local', 'bin'), path.join(home, '.bun', 'bin')];
+  if (isWindows && process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'npm'));
+  if (isWindows && process.env.LOCALAPPDATA) {
+    dirs.push(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'));
+  }
+  return dirs;
+}
+
+let windowsProgramDirs: { dirs: string[]; expires: number } | undefined;
+/** Check the standard app folder on fixed disks only, including secondary installation drives. */
+export function alternateWindowsProgramDirs(): string[] {
+  if (!isWindows || !process.env.SystemRoot) return [];
+  if (windowsProgramDirs && windowsProgramDirs.expires > Date.now()) return windowsProgramDirs.dirs;
+  const executable = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  let dirs: string[] = [];
+  try {
+    const output = execFileSync(executable, ['-NoProfile', '-NonInteractive', '-Command',
+      '[IO.DriveInfo]::GetDrives() | Where-Object DriveType -eq Fixed | ForEach-Object Name'],
+    { encoding: 'utf8', windowsHide: true, timeout: 1800, stdio: ['ignore', 'pipe', 'ignore'] });
+    dirs = output.split(/\r?\n/).map(line => line.trim()).filter(line => /^[A-Z]:\\$/i.test(line))
+      .map(root => path.join(root, 'Program Files'));
+  } catch { /* Startup can continue with the regular search locations. */ }
+  windowsProgramDirs = { dirs, expires: Date.now() + 60_000 };
+  return dirs;
+}
+
+export function findOpenCodeCli(): string | null {
+  const local = findExecutable('opencode', [path.join(homedir(), '.opencode', 'bin'), ...userAgentBinDirs()]);
+  if (local || !isWindows) return local;
+  const desktop = findWindowsDesktopExecutable('OpenCode', 'OpenCode.exe', 'OpenCode.lnk');
+  const installDirs = [
+    ...(desktop ? [path.dirname(desktop)] : []),
+    ...alternateWindowsProgramDirs().map(root => path.join(root, 'OpenCode')),
+  ];
+  return findExecutable(installDirs.flatMap(dir => [
+    path.join(dir, 'opencode-cli.exe'), path.join(dir, 'resources', 'opencode-cli.exe'),
+  ]));
 }
 
 /** 垫片里指向 JS 入口的引用 */
@@ -313,11 +374,25 @@ export function resolveLaunchTarget(binPath: string): LaunchTarget {
     // 只有 node 也找不到、只能拿 Electron 主程序兜底时，才需要声明
     // 「以 node 身份跑」—— 否则它会起一个看不见的 GUI 窗口。
     const needNodeMode = command === process.execPath && isElectronRuntime();
+    const env: Record<string, string> = needNodeMode ? { ELECTRON_RUN_AS_NODE: '1' } : {};
+    if (path.basename(binPath).toLowerCase() === 'zcode.cjs') {
+      const bundled = path.resolve(path.dirname(binPath), '../config/provider/zcode-builtin.json');
+      if (fs.existsSync(bundled)) {
+        const personal = path.join(homedir(), '.zcode', 'v2', 'provider_config.json');
+        for (const [key, value] of Object.entries({
+          ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: bundled,
+          ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE: bundled,
+          ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personal,
+        })) {
+          if (!process.env[key] && fs.existsSync(value)) env[key] = value;
+        }
+      }
+    }
     return {
       command,
       prefixArgs: [binPath],
       displayPath: binPath,
-      ...(needNodeMode ? { env: { ELECTRON_RUN_AS_NODE: '1' } } : {}),
+      ...(Object.keys(env).length ? { env } : {}),
     };
   }
 
@@ -767,20 +842,22 @@ export function killProcessTree(pid: number | undefined): void {
 export function runCapture(
   target: LaunchTarget,
   args: string[],
-  opts: { timeoutMs?: number; cwd?: string; env?: NodeJS.ProcessEnv } = {}
+  opts: { timeoutMs?: number; cwd?: string; env?: NodeJS.ProcessEnv; input?: string; signal?: AbortSignal } = {}
 ): Promise<ExecResult> {
-  const { timeoutMs = 8000, cwd, env } = opts;
+  const { timeoutMs = 8000, cwd, env, input, signal } = opts;
 
   return new Promise(resolve => {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let abort: (() => void) | undefined;
 
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (abort) signal?.removeEventListener('abort', abort);
       resolve({ code, stdout, stderr, timedOut });
     };
 
@@ -795,7 +872,7 @@ export function runCapture(
         env: { ...process.env, ...(target.env ?? {}), ...(env ?? {}) },
         shell: false,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       });
     } catch (err) {
       // spawn 对「存在但不可执行」的文件会**同步抛错**（如 Windows 上的
@@ -809,6 +886,10 @@ export function runCapture(
       return;
     }
 
+    if (input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
     timer = setTimeout(() => {
       timedOut = true;
       // 超时必须回收整棵进程树：只杀垫片进程会留下挂死的 CLI 孙进程。
@@ -819,17 +900,19 @@ export function runCapture(
       hardStop.unref?.();
     }, timeoutMs);
 
-    child.stdout?.on('data', d => {
-      stdout += d.toString();
-    });
-    child.stderr?.on('data', d => {
-      stderr += d.toString();
-    });
+    child.stdout?.setEncoding('utf8').on('data', d => { stdout += d; });
+    child.stderr?.setEncoding('utf8').on('data', d => { stderr += d; });
     child.on('error', err => {
       stderr += String(err?.message || err);
       finish(null);
     });
     child.on('close', code => finish(code));
+    abort = () => {
+      killProcessTree(child.pid);
+      finish(null);
+    };
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
   });
 }
 

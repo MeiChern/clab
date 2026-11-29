@@ -12,10 +12,11 @@
 
 import { searchEvidence, type EvidenceSearchResult } from '../library/evidence.js';
 import { searchEvidenceAtRevision } from './revisions.js';
-import { getPaperRevision } from '../library/store.js';
+import { getPaperRevision, searchLibrary } from '../library/store.js';
 import { searchKnowledge, type KbScope } from '../kb/search.js';
 import { listMemories } from '../memstore/store.js';
 import * as chatDb from '../db.js';
+import { matchesConversationProject } from '../../shared/conversation-agent.js';
 
 export type KnowledgeScope = 'all' | 'paper' | 'session' | 'memory';
 
@@ -114,6 +115,9 @@ export async function queryKnowledge(opts: {
   kbScope?: KbScope;
   /** 论文库历史 revision；不传 = 当前发布版本 */
   revision?: number;
+  includeArchive?: boolean;
+  agent?: string;
+  project?: string;
 }): Promise<KnowledgeQueryResult> {
   const started = Date.now();
   const query = String(opts.query ?? '').trim();
@@ -197,14 +201,31 @@ export async function queryKnowledge(opts: {
       warnings.push(`会话知识库检索失败：${(err as Error).message}`);
     }
     sessionMs = Date.now() - t0;
-  } else if (scope === 'all' || scope === 'session') {
+  } else if ((scope === 'all' || scope === 'session') && !opts.includeArchive) {
     warnings.push('未提供 sessionId，跳过会话知识库检索');
+  }
+
+  if ((scope === 'all' || scope === 'session') && opts.includeArchive) {
+    const t0 = Date.now();
+    try {
+      const matching = searchLibrary(query, limit, { project: opts.project || (opts.sessionId ? chatDb.getSession(opts.sessionId)?.cwd ?? undefined : undefined), agent: opts.agent, external: !!opts.sessionId });
+      for (const row of matching) hits.push({
+        source: 'session', id: `archive:${row.conv_key}`, title: row.title, text: clip(row.snippet, 800), snippet: clip(row.snippet, 400),
+        citation: row.title || row.conv_key, score: null,
+        metadata: { conversation_key: row.conv_key, project_dir: row.project_dir, agent_id: row.agent },
+      });
+      sessionCount += matching.length;
+    } catch (err) {
+      warnings.push(`本机会话检索失败：${(err as Error).message}`);
+    }
+    sessionMs += Date.now() - t0;
   }
 
   if (scope === 'all' || scope === 'memory') {
     const t0 = Date.now();
     try {
-      const memories = listMemories({ status: 'active', limit: 300 });
+      const memories = listMemories({ status: 'active', limit: 300 }).filter(memory =>
+        !opts.project || memory.scope === 'user' || matchesConversationProject(opts.project, memory.scope_key));
       const scored = memories
         .map(memory => ({ memory, score: coverage(query, memory.claim) }))
         .filter(item => item.score >= 0.15)

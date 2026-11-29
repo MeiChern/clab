@@ -25,7 +25,7 @@
  * 并标记 `data-clab-link-blocked`（保留文字，不给点击面）。这一步是渲染侧
  * 的收口；主进程 `clab:open-external` 还会再收一次（见 `electron/main.ts`）。
  */
-import { parseLinkLine, sanitizeHttpUrl } from './renderPlan';
+import { isCitationLabel, parseLinkLine, sanitizeHttpUrl } from './renderPlan';
 import { openAnswerLink, readLinkOpenMode } from './linkRouter';
 
 /** lucide `external-link`（ISC，见 THIRD-PARTY.md），11px 单色线形 */
@@ -51,29 +51,52 @@ function makeGuessTag(): HTMLSpanElement {
 }
 
 function decorateAnchors(root: ParentNode): void {
-  root.querySelectorAll<HTMLAnchorElement>('a[href]').forEach(a => {
-    if (a.hasAttribute('data-clab-link')) return;
+  root.querySelectorAll<HTMLAnchorElement>('a[href], a[data-clab-extlink]').forEach(a => {
     // 链接卡是块级元素、自己接管点击，行内那套「图标 + 下划线」对它没有意义 ——
     // 再插一枚外链图标就会在卡里多出一行孤零零的图标
     if (a.hasAttribute('data-answer-link-card')) return;
-    const safe = sanitizeHttpUrl(a.getAttribute('href'));
+    const href = a.getAttribute('href');
+    const oldIcon = a.querySelector('[data-clab-extlink-icon]');
+    if (href === a.getAttribute('data-clab-url') && (oldIcon || a.hasAttribute('data-clab-citation'))) return;
+    const safe = sanitizeHttpUrl(href);
     a.setAttribute('data-clab-link', '1');
     if (!safe) {
       // 非 http/https：抽掉 href，但保留可读文字。`data-clab-link-blocked`
       // 是给闸门和样式用的（样式在 index.css，不在 JS 里写死颜色）
+      // Cherry creates empty links while streaming. Keep this distinction so
+      // inline citations can recover those placeholders after href is removed.
+      a.toggleAttribute('data-clab-empty-link', href === '');
       a.removeAttribute('href');
       a.removeAttribute('target');
+      a.removeAttribute('data-clab-extlink');
+      a.removeAttribute('data-clab-url');
+      a.removeAttribute('data-clab-citation');
+      a.part.remove('clab_citation');
       a.setAttribute('data-clab-link-blocked', '1');
+      oldIcon?.remove();
       // shadow DOM 里拿不到外部样式表，只能写行内；颜色仍走令牌
       a.style.color = 'var(--td-text-color-secondary)';
       a.style.textDecoration = 'none';
       a.style.cursor = 'default';
       return;
     }
-    a.setAttribute('href', safe);
+    if (href !== safe) a.setAttribute('href', safe);
+    a.removeAttribute('data-clab-empty-link');
+    if (a.hasAttribute('data-clab-link-blocked')) {
+      a.removeAttribute('data-clab-link-blocked');
+      a.style.removeProperty('color');
+      a.style.removeProperty('text-decoration');
+      a.style.removeProperty('cursor');
+    }
     a.setAttribute('data-clab-extlink', '1');
     a.setAttribute('data-clab-url', safe);
     a.setAttribute('rel', 'noopener noreferrer');
+    if (isCitationLabel(a.textContent ?? '')) {
+      a.setAttribute('data-clab-citation', '1');
+      a.part.add('clab_citation');
+      return;
+    }
+    if (oldIcon) return;
     const icon = document.createElement('span');
     icon.setAttribute('data-clab-extlink-icon', '1');
     icon.innerHTML = EXT_ICON_SVG;
@@ -275,6 +298,7 @@ export function installAnswerLinkDecor(root: HTMLElement): () => void {
   installed += 1;
   const unbind = installed === 1 ? bindDocument() : () => {};
   const observedShadows = new Set<ShadowRoot>();
+  const pendingShadows = new Set<ShadowRoot>();
   const observers: MutationObserver[] = [];
   let raf = 0;
 
@@ -286,9 +310,11 @@ export function installAnswerLinkDecor(root: HTMLElement): () => void {
   const observeShadow = (sr: ShadowRoot) => {
     if (observedShadows.has(sr)) return;
     observedShadows.add(sr);
-    decorate(sr);
-    const mo = new MutationObserver(() => schedule());
-    mo.observe(sr, { childList: true, subtree: true, characterData: true });
+    const mo = new MutationObserver(() => {
+      pendingShadows.add(sr);
+      schedule();
+    });
+    mo.observe(sr, { childList: true, subtree: true, characterData: true, attributeFilter: ['href'] });
     observers.push(mo);
   };
 
@@ -298,8 +324,16 @@ export function installAnswerLinkDecor(root: HTMLElement): () => void {
     decorate(root);
     root.querySelectorAll('t-chat-md-content').forEach(host => {
       const sr = (host as HTMLElement).shadowRoot;
-      if (sr) observeShadow(sr);
+      if (sr) {
+        observeShadow(sr);
+        // 已验收的报告会原位替换正文，影子根仍可复用。
+        decorate(sr);
+      }
     });
+    for (const sr of pendingShadows) {
+      if (sr.host.isConnected) decorate(sr);
+    }
+    pendingShadows.clear();
   };
 
   const schedule = () => {
@@ -312,7 +346,7 @@ export function installAnswerLinkDecor(root: HTMLElement): () => void {
 
   schedule();
   const containerMo = new MutationObserver(schedule);
-  containerMo.observe(root, { childList: true, subtree: true });
+  containerMo.observe(root, { childList: true, subtree: true, attributeFilter: ['href'] });
 
   return () => {
     installed -= 1;

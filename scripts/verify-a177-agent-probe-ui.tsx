@@ -1,16 +1,11 @@
 /**
  * A177 前端闸门。
  *
- * 不依赖 vite build / 浏览器：用 react-dom/server 直接渲染资料页的真实组件，
- * 加上对 `agentProbe.ts` 协调器的离线调用，覆盖「按钮存在 / loading / 禁用 /
- * 时间戳 / 失败原因 / 并发去重 / 只合并目标」。
+ * 查验资料页入口，并离线运行 `agentProbe.ts` 协调器，覆盖状态区分、并发去重与结果合并。
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { createElement } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
-import { AgentDetailSections } from '../src/components/AgentDetailSections';
 import {
   createSingleProbeRunner,
   describeProbeFeedback,
@@ -20,7 +15,7 @@ import {
   PROBE_REASON_LABEL,
   type SingleProbeResponse,
 } from '../src/agentProbe';
-import { agentStatusViewOf, type RegisteredAgent } from '../src/types';
+import { agentEntryAction, agentStatusViewOf, type RegisteredAgent } from '../src/types';
 
 let passed = 0;
 let failed = 0;
@@ -59,69 +54,16 @@ function baseAgent(overrides: Partial<RegisteredAgent> = {}): RegisteredAgent {
   } as RegisteredAgent;
 }
 
-function renderAgent(agent: RegisteredAgent, extra: Record<string, unknown> = {}): string {
-  return renderToStaticMarkup(
-    createElement(AgentDetailSections, {
-      agent,
-      onReprobe: () => {},
-      ...extra,
-    } as any)
-  );
-}
-
 async function main() {
   console.log('A177 单 Agent 探测前端闸门\n');
 
-  console.log('1) 资料页入口：按钮存在 / loading / 禁用 / 结果与时间戳');
+  console.log('1) 资料页连接信息');
 
-  await check('未探测时存在「重新探测」按钮，且未禁用', () => {
-    const html = renderAgent(baseAgent());
-    assert.match(html, /data-agent-reprobe/, '按钮必须存在');
-    assert.match(html, />重新探测</, '按钮文案应为「重新探测」');
-    const tag = html.match(/<button[^>]*data-agent-reprobe[^>]*>/)?.[0] ?? '';
-    assert.ok(tag, '找不到按钮标签');
-    assert.ok(!/disabled(=|\s|>)/.test(tag), '空闲态不应禁用');
-    assert.equal((html.match(/data-agent-reprobe/g) || []).length, 1, '只应有一个单探测按钮');
-    assert.match(html, /只探测当前条目，其他 Agent 的状态与时间戳保持不变/);
-  });
-
-  await check('探测中：按钮 disabled + aria-busy，文案变为「探测中…」', () => {
-    const html = renderAgent(baseAgent(), { probing: true });
-    const tag = html.match(/<button[^>]*data-agent-reprobe[^>]*>/)?.[0] ?? '';
-    assert.ok(/disabled(=|\s|>)/.test(tag), '探测中必须禁用，防止重复点击');
-    assert.match(tag, /aria-busy="true"/);
-    assert.match(html, /探测中…/);
-    assert.match(html, /data-agent-probe-state="probing"/);
-  });
-
-  await check('成功后展示结果与时间戳、耗时', () => {
-    const html = renderAgent(baseAgent({
-      status: { availability: 'ready', installed: true, message: '已登录', probedAt: '2026-11-04T10:20:30.000Z' },
-    }), {
-      probeFeedback: {
-        state: 'done',
-        ok: true,
-        at: '2026-11-04T10:20:30.000Z',
-        durationMs: 1234,
-      },
-    });
-    assert.match(html, /探测完成 · \d{2}:\d{2}:\d{2} · 1\.2 s/);
-    assert.match(html, /data-agent-probe-state="done"/);
-  });
-
-  await check('失败后展示原因与时间戳', () => {
-    const html = renderAgent(baseAgent(), {
-      probeFeedback: {
-        state: 'done',
-        ok: false,
-        reason: 'timeout',
-        at: '2026-11-04T10:20:30.000Z',
-        durationMs: 60000,
-        message: '探测超时：已等待 120 秒仍未返回',
-      },
-    });
-    assert.match(html, /探测超时 · \d{2}:\d{2}:\d{2} · 60\.0 s：探测超时/);
-    assert.ok(!html.includes('探测完成'), '失败时不能显示「探测完成」');
+  await check('已安装且探测超时仍可聊天，资料页不显示手动检测入口', () => {
+    const detail = readFileSync('src/components/AgentDetailSections.tsx', 'utf8');
+    assert.equal(agentEntryAction(baseAgent()), 'chat');
+    assert.match(detail, /data-agent-connection/);
+    assert.doesNotMatch(detail, /data-agent-reprobe|data-agent-probe-state/);
   });
 
   console.log('2) 四态文案互不混淆，超时不得显示成未登录');

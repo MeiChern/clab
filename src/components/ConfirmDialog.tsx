@@ -7,6 +7,7 @@ interface ConfirmDialogProps {
   /** 正文，可以是多段 */
   children: ReactNode;
   confirmText?: string;
+  confirmDisabled?: boolean;
   cancelText?: string;
   /** 危险操作：确认按钮用错误色实心 */
   danger?: boolean;
@@ -38,6 +39,7 @@ export function ConfirmDialog({
   title,
   children,
   confirmText = '确定',
+  confirmDisabled = false,
   cancelText = '取消',
   danger = false,
   onConfirm,
@@ -116,7 +118,8 @@ export function ConfirmDialog({
           <button
             type="button"
             onClick={onConfirm}
-            className="px-3.5 py-1.5 text-body"
+            disabled={confirmDisabled}
+            className="px-3.5 py-1.5 text-body disabled:cursor-default disabled:opacity-50"
             style={{
               borderRadius: 'var(--td-radius-default)',
               // A26：主按钮跟着透明度降档（与 .tc-btn-brand 同一套下限 0.72）。

@@ -500,8 +500,11 @@ try {
       await openChat();
     }
     await page.waitForTimeout(1200);
-    const cards = await page.locator('[data-scenario]').count();
-    ok(cards === 6, '渲染 6 张场景卡', `实际 ${cards}`);
+    await page.locator('[data-draft-scenario]').click();
+    const scenarios = page.locator('[data-scenario]:not([data-scenario="none"])');
+    await scenarios.first().waitFor();
+    const cards = await scenarios.count();
+    ok(cards === 6, '场景菜单提供 6 个选项', `实际 ${cards}`);
 
     await page.locator('[data-scenario="image"]').click();
     await page.waitForTimeout(600);

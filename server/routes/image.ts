@@ -11,20 +11,65 @@
  */
 
 import type { Express } from 'express';
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, validate as isUuid } from 'uuid';
 import * as db from '../db.js';
 import { cacheImage, imageFilePath } from '../image-store.js';
 import { startSseHeartbeat } from '../sse-heartbeat.js';
+import { withSessionWork } from '../run-hub.js';
+import { PERMISSION_MODE_LABEL } from '../../shared/scenarios.js';
+import { readImageSettings, updateImageSettings } from '../image-settings.js';
 import {
   getImageProvider,
   imageProvidersStatus,
   ImageGenerationError,
   DEFAULT_IMAGE_SIZE,
   IMAGE_SIZES,
+  resolveCogViewApiKey,
   type ImageSize,
 } from '../agents/adapters/image.js';
 
+function publicImageSettings() {
+  const provider = getImageProvider()!;
+  const settings = readImageSettings();
+  return {
+    provider: provider.name,
+    keySource: settings.apiKey ? 'settings' : resolveCogViewApiKey() ? 'environment' : null,
+    model: settings.model && provider.models.includes(settings.model) ? settings.model : provider.defaultModel,
+    size: IMAGE_SIZES.find(size => size === settings.size) ?? DEFAULT_IMAGE_SIZE,
+  };
+}
+
 export function registerImageRoutes(app: Express): void {
+  app.get('/api/image/settings', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json(publicImageSettings());
+    } catch {
+      res.status(500).json({ error: '读取生图配置失败。' });
+    }
+  });
+
+  app.put('/api/image/settings', (req, res) => {
+    const { apiKey, model, size } = req.body ?? {};
+    if (apiKey !== undefined && apiKey !== null &&
+        (typeof apiKey !== 'string' || !apiKey.trim() || apiKey.length > 4096 || /\s|[\x00-\x1f\x7f]/.test(apiKey.trim()))) {
+      return res.status(400).json({ error: 'API Key 格式无效。' });
+    }
+    if (model !== undefined && !getImageProvider()?.models.includes(model)) {
+      return res.status(400).json({ error: '未知的生图模型。' });
+    }
+    if (size !== undefined && !IMAGE_SIZES.includes(size)) {
+      return res.status(400).json({ error: '不支持的图像尺寸。' });
+    }
+    res.set('Cache-Control', 'no-store');
+    try {
+      updateImageSettings({ apiKey: typeof apiKey === 'string' ? apiKey.trim() : apiKey, model, size });
+      res.json(publicImageSettings());
+    } catch {
+      res.status(500).json({ error: '保存生图配置失败。' });
+    }
+  });
+
   /** 生图 provider 的可用性（前端据此在生图场景显示修复指引） */
   app.get("/api/image/providers", (req, res) => {
     try {
@@ -68,12 +113,17 @@ export function registerImageRoutes(app: Express): void {
    *     init（挂载气泡）→ image（出图）→ done 三个节点
    *   - 失败时**不落库助手消息**：失败没有图，落一条空气泡只会让人困惑
    */
-  app.post("/api/image", async (req, res) => {
+  app.post("/api/image", withSessionWork(async (req, res) => {
     const {
       sessionId,
+      requireExistingSession,
+      clientMessageId,
       prompt,
       size,
       imageModel,
+      textModel,
+      permissionMode,
+      reasoningEffort,
       providerId,
       // 会话归属（用于头像/身份）；生图本身与这个 Agent 无关
       agentId = 'workbuddy',
@@ -106,32 +156,35 @@ export function registerImageRoutes(app: Express): void {
       });
     }
 
+    const settings = readImageSettings();
     const normalizedSize: ImageSize = (IMAGE_SIZES as readonly string[]).includes(size)
       ? (size as ImageSize)
-      : DEFAULT_IMAGE_SIZE;
-    const model =
-      typeof imageModel === 'string' && imageModel.trim() ? imageModel.trim() : provider.defaultModel;
+      : IMAGE_SIZES.find(option => option === settings.size) ?? DEFAULT_IMAGE_SIZE;
+    const defaultModel = settings.model && provider.models.includes(settings.model) ? settings.model : provider.defaultModel;
+    const model = typeof imageModel === 'string' && imageModel.trim() ? imageModel.trim() : defaultModel;
 
     const now = new Date().toISOString();
 
     // 会话：与 /api/chat 同一套「首条消息落库时建会话」的语义
     let session = sessionId ? db.getSession(sessionId) : null;
+    if (!session && requireExistingSession === true) return res.status(404).json({ error: '会话不存在' });
+    if (session?.archived_at) return res.status(409).json({ error: '请先取消归档，再继续会话' });
     if (!session) {
       console.log(`[Image] 创建生图会话，provider=${provider.id} model=${model} size=${normalizedSize}`);
       session = db.createSession({
         id: sessionId || uuidv4(),
         title: `生图：${text.slice(0, 24)}${text.length > 24 ? '...' : ''}`,
-        // 生图会话的「模型」就是生图模型（与文本会话同一列，语义自洽）
-        model,
+        // 与文本会话一致，空字符串表示由 Agent 选择默认模型。出图模型随图片消息保存。
+        model: typeof textModel === 'string' ? textModel.trim() : model,
+        permission_mode: typeof permissionMode === 'string' && Object.hasOwn(PERMISSION_MODE_LABEL, permissionMode)
+          ? permissionMode : null,
         agent_id: agentId,
         sdk_session_id: null,
         kind: 'direct',
         agent_ids: null,
         orchestration: null,
         cwd: cwd || null,
-        // A62：生图 provider 不是 CLI，没有推理档位这个东西 ——
-        // 存 null 而不是存一个「看起来设过」的值
-        reasoning_effort: null,
+        reasoning_effort: typeof reasoningEffort === 'string' ? reasoningEffort : null,
         scenario_id: scenarioId || null,
         system_prompt: systemPrompt || null,
         created_at: now,
@@ -150,7 +203,8 @@ export function registerImageRoutes(app: Express): void {
       }
     }
 
-    const userMessageId = uuidv4();
+    const userMessageId = typeof clientMessageId === 'string' && isUuid(clientMessageId) && !db.getMessage(clientMessageId)
+      ? clientMessageId : uuidv4();
     const assistantMessageId = uuidv4();
 
     try {
@@ -258,5 +312,5 @@ export function registerImageRoutes(app: Express): void {
     }
 
     res.end();
-  });
+  }));
 }

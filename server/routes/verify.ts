@@ -23,6 +23,8 @@ import { detectVerifyCommands } from '../verify-commands.js';
 import { runVerifyCommand } from '../verify-runner.js';
 import { summarizeEvidence, verifyFileChanges } from '../file-evidence.js';
 import { legacyToBlocks } from '../../shared/blocks.js';
+import { captureTurnWorkspace, turnWorkspaceForMessage } from '../turn-files.js';
+import { getReviewableMessageIds } from '../turn-records.js';
 
 export function registerVerifyRoutes(app: Express): void {
   app.get("/api/verify/commands", (req, res) => {
@@ -40,7 +42,7 @@ export function registerVerifyRoutes(app: Express): void {
       res.status(400).json({ error: "缺少 sessionId 参数" });
       return;
     }
-    res.json({ verifications: db.getVerificationsBySession(sessionId) });
+    res.json({ verifications: db.getVerificationsBySession(sessionId), reviewableMessageIds: getReviewableMessageIds(sessionId) });
   });
 
   /**
@@ -165,9 +167,12 @@ export function registerVerifyRoutes(app: Express): void {
     });
 
     try {
+      const workspace = body.messageId ? turnWorkspaceForMessage(sessionId, body.messageId) : undefined;
       for (const cmd of wanted) {
         if (abort.signal.aborted) break;
         send({ type: "command_start", commandId: cmd.id, command: cmd.command });
+        const before = workspace && await captureTurnWorkspace(workspace.root, cwd);
+        if (abort.signal.aborted) break;
 
         const result = await runVerifyCommand({
           commandId: cmd.id,
@@ -176,6 +181,10 @@ export function registerVerifyRoutes(app: Express): void {
           signal: abort.signal,
           onChunk: text => send({ type: "chunk", commandId: cmd.id, text }),
         });
+        const after = before && workspace && await captureTurnWorkspace(workspace.root, cwd);
+        const workspaceVersion = before && after
+          ? before.version === after.version && before.stamp === after.stamp ? before.version : 'unstable'
+          : null;
 
         // 落库失败**不能**吃掉本次结论。命令已经跑完了，退出码和输出都在手上；
         // 这时候因为写库出错就只发 error，等于让用户白等一次构建还看不到结果。
@@ -195,6 +204,7 @@ export function registerVerifyRoutes(app: Express): void {
             duration_ms: result.durationMs,
             output: result.output,
             output_truncated: result.truncated ? 1 : 0,
+            workspace_version: workspaceVersion,
             created_at: new Date().toISOString(),
           });
           rowId = row.id;

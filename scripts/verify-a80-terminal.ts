@@ -104,7 +104,8 @@ function checkContracts() {
   ok(ui.includes('无 TTY'), '契约：界面常驻「无 TTY」说明（vim / top 不可用）');
   ok(ui.includes('还没绑工作目录'), '契约：没有 cwd 时给指引，不乱起 shell');
   // 自动只起一次：否则 exit / 电源键会被立刻拉起来，电源键就成了假控件
-  ok(/booted/.test(ui) && /if \(!available \|\| !cwd \|\| booted\) return;/.test(ui), '契约：只自动启动一次（exit 后不自动重启）');
+  ok(/startTerminal\(cwd, true\)[\s\S]*?\}, \[available, cwd\]\);/.test(ui),
+    '契约：自动挂载沿用相同目录的终端，exit 后等待用户启动');
   // 自己回显：管道下 cmd 不回显，不补一行用户看不见自己敲了什么
   ok(/自己回显/.test(ui), '契约：输入行自己回显（管道下的 shell 不回显 stdin）');
 

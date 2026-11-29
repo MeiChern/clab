@@ -6,6 +6,8 @@
  */
 
 import type { Express } from 'express';
+import { issueKnowledgePick } from '../knowledge/picks.js';
+import { citationOf } from './inject.js';
 import { KbSearchError, KbScopeDeniedError, searchKnowledge, type KbScope } from './search.js';
 import {
   backfillAll,
@@ -63,7 +65,11 @@ export function registerKbRoutes(app: Express): void {
         topK: typeof req.body?.topK === 'number' ? req.body.topK : undefined,
         maxTokens: typeof req.body?.maxTokens === 'number' ? req.body.maxTokens : undefined,
       });
-      res.json(result);
+      if (req.body?.forComposer !== true) return res.json(result);
+      const titles = new Map<string, string | undefined>();
+      res.json({ ...result, hits: result.hits.map(hit => ({
+        ...hit, pickToken: issueKnowledgePick(sessionId, citationOf(hit, titles), result.scopeApplied),
+      })) });
     } catch (err) {
       if (err instanceof KbScopeDeniedError) {
         res.status(403).json({ error: err.message, code: err.code });
@@ -143,7 +149,7 @@ export function registerKbRoutes(app: Express): void {
    * 逐 Agent 的工具开关（默认关闭）。
    *
    * `supported=false` 表示该通道没有 MCP 工具面（HTTP / Codex SDK），
-   * 只享受首轮自动注入 —— 界面据此禁用开关，不给出假控件。
+   * 用户点名检索时仍可接收 Clab 加载的资料。
    */
   app.get('/api/kb/tool-policy', (_req, res) => {
     res.json(kbToolPolicyPayload());
@@ -167,7 +173,7 @@ export function registerKbRoutes(app: Express): void {
     }
     if (enabled && !kbToolSupported(def)) {
       res.status(400).json({
-        error: '该 Agent 通道不支持主动检索工具（只享受首轮自动注入）',
+        error: '该 Agent 通道支持按要求加载资料，无法自行追加检索',
         code: 'kb_tool_unsupported',
       });
       return;

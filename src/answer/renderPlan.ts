@@ -24,6 +24,8 @@
  * 非链接行），否则保持 markdown —— 避免流到一半突然从句子变成卡片。
  */
 
+import { RESEARCH_CITATION_ID } from '../../shared/research-experiment';
+
 export interface AnswerLinkItem {
   /** 已规范化（URL.toString()）的 http(s) 地址 */
   url: string;
@@ -45,10 +47,17 @@ export type AnswerTableSegment = {
   align: TableAlign[];
   /** 该列是否为数值列（用于 data 锚点与图表判定，不代表对齐方式） */
   numeric: boolean[];
+  note?: string;
 };
+
+import { localImageReferences, MARKDOWN_IMAGE_LINE } from '../../shared/markdown-image';
+import { chatVideoLink } from '../../shared/chat-video';
 
 export type AnswerSegment =
   | { kind: 'md'; text: string }
+  | { kind: 'figure'; source: string; alt: string; caption?: string }
+  | { kind: 'image-gallery'; title?: string; images: { source: string; alt: string; note?: string }[] }
+  | { kind: 'video'; source: string; label: string; note?: string }
   | { kind: 'links'; items: AnswerLinkItem[] }
   | { kind: 'evidence'; command: string; output: string; lines: number }
   | AnswerTableSegment
@@ -67,6 +76,12 @@ export const MAX_TABLE_ROWS = 8;
 
 /** 数值列判定：非空单元格里至少这个比例能被解析成数字 */
 const NUMERIC_RATIO = 0.8;
+
+const CITATION_LABEL = new RegExp(`^(?:${RESEARCH_CITATION_ID}|\\d{1,3})$`, 'i');
+
+export function isCitationLabel(label: string): boolean {
+  return CITATION_LABEL.test(label.trim());
+}
 
 /** 只放行 http/https。`javascript:` / `data:` / `file:` 一律返回 null。 */
 export function sanitizeHttpUrl(raw: unknown): string | null {
@@ -263,6 +278,31 @@ export function parseTableBlock(lines: string[], start: number): ParsedTable | n
   return { header, rows, align, numeric, next: j, terminated: j < lines.length };
 }
 
+function tablePresentation(header: string[], precedingMarkdown: string[]): Pick<AnswerTableSegment, 'header' | 'note'> {
+  const from = header.findIndex(cell => /^起始日\s*[（(]含[）)]$/.test(cell));
+  const until = header.findIndex(cell => /^结束日\s*[（(]不含[）)]$/.test(cell));
+  if (from < 0 || until < 0) return { header };
+
+  // Previous replies may already state the same rule in the paragraph above the table.
+  // Move only the unambiguous duplicate. Leave any accompanying explanation in place.
+  for (let i = precedingMarkdown.length - 1; i >= 0; i--) {
+    if (!precedingMarkdown[i].trim()) continue;
+    precedingMarkdown[i] = precedingMarkdown[i].replace(
+      /^日期筛选采用左闭右开区间，采集日等于起始日时纳入，等于结束日时排除。\s*/,
+      '',
+    );
+    break;
+  }
+  return {
+    header: header.map((cell, index) => {
+      if (index === from) return '起始日';
+      if (index === until) return '结束日';
+      return cell === '命中的采集日' ? '采集日' : cell;
+    }),
+    note: '起始日计入，结束日不计入。',
+  };
+}
+
 export interface AnswerChartData {
   labelHeader: string;
   valueHeader: string;
@@ -311,12 +351,129 @@ function isClosingFence(line: string, marker: string, size: number): boolean {
   return m[1][0] === marker[0] && m[1].length >= size;
 }
 
+function padInlineCodeClosers(line: string): string {
+  if (!line.includes('\\`')) return line;
+  const runs = [...line.matchAll(/`+/g)];
+  let start = 0;
+  let result = '';
+  for (let i = 0; i < runs.length; i++) {
+    const opener = runs[i];
+    let before = opener.index;
+    while (before > 0 && line[before - 1] === '\\') before--;
+    // A backslash can escape the first opening tick. Inside code it is literal.
+    const width = opener[0].length - (opener.index - before) % 2;
+    if (!width) continue;
+    let closer = i + 1;
+    while (closer < runs.length && runs[closer][0].length !== width) closer++;
+    if (closer === runs.length) continue;
+    const end = runs[closer].index;
+    if (line[end - 1] === '\\') {
+      // Cherry mistakes the closing tick for an escape. It trims this padding from <code>.
+      result += line.slice(start, end) + ' ';
+      start = end;
+    }
+    i = closer;
+  }
+  return result + line.slice(start);
+}
+
+/** Normalize Markdown for Cherry while preserving the original message. */
+export function normalizeAnswerMarkdown(text: string): string {
+  if (!text.includes('\\`') && !/\\[(\[]/.test(text)) return text;
+  let fence: { marker: string; size: number; quoted: boolean } | null = null;
+  let display = false;
+  return text.split('\n').map(line => {
+    const unquoted = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
+    const quoted = line !== unquoted;
+    if (fence && (!fence.quoted || quoted)) {
+      if (isClosingFence(fence.quoted ? unquoted : line, fence.marker, fence.size)) fence = null;
+      return line;
+    }
+    fence = null;
+    if (display) {
+      if (!/^[ \t]*\\\][ \t\r]*$/.test(line)) return line;
+      display = false;
+      return '$$';
+    }
+    const opening = isFenceLine(unquoted);
+    if (opening) {
+      fence = { ...opening, quoted };
+      return line;
+    }
+    if (/^(?: {4}|\t)/.test(unquoted)) return line;
+    if (/^[ \t]*\\\[[ \t\r]*$/.test(line)) {
+      display = true;
+      return '$$';
+    }
+    const oneLine = /^[ \t]*\\\[([^\r\n]+?)\\\][ \t\r]*$/.exec(line);
+    if (oneLine) return `$$\n${oneLine[1]}\n$$`;
+    return padInlineCodeClosers(line.replace(/(`+)(.*?)\1|(^|[^\\])\\\(([^\n]+?)\\\)/g,
+      (whole, ticks, _code, before, latex) => ticks ? whole : `${before}$${latex}$`));
+  }).join('\n');
+}
+
+const PARAGRAPH_MARKER = /^[ \t]*\[P\d{2,}\][ \t]+/;
+
+/** 旧章节审稿回复保留了分段编号。只识别成组的编辑标记，保留代码与行内引用。 */
+export function readAnswerDocument(text: string): { text: string; document: boolean; manuscript: boolean } {
+  const startsWithTitle = /^\s*\[P01\][ \t]+#{1,6}[ \t]+/.test(text);
+  const manuscript = startsWithTitle || (/^\s*\[P01\][ \t]+/.test(text) && /(?:^|\n)\[P02\][ \t]+/.test(text));
+  if (!manuscript) return { text, document: /^\s*#\s+\S/.test(text) && /\n##\s+\S/.test(text), manuscript };
+
+  let fence: ReturnType<typeof isFenceLine> = null;
+  const body = text.split('\n').map(line => {
+    if (fence) {
+      if (isClosingFence(line, fence.marker, fence.size)) fence = null;
+      return line;
+    }
+    const unmarked = line.replace(PARAGRAPH_MARKER, '');
+    fence = isFenceLine(unmarked);
+    return unmarked;
+  }).join('\n');
+  return { text: body, document: true, manuscript };
+}
+
+/** Book drafts keep image links relative to their drafts directory. */
+export function answerImagePath(source: string, manuscript: boolean): string | null {
+  let relative: string;
+  try { relative = decodeURIComponent(source).replace(/\\/g, '/'); } catch { return null; }
+  if (manuscript && relative.startsWith('../visuals/')) relative = relative.slice(3);
+  if (relative.startsWith('/') || /[:\u0000-\u001f]/.test(relative) || relative.split('/').includes('..')) return null;
+  return /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(relative) ? relative.replace(/^\.\//, '') : null;
+}
+
+const FIGURE_CAPTION = /^\*(图\s*[\d一二三四五六七八九十]|Figure\s+\d).*\*$/i;
+
+function galleryLine(line: string) {
+  const links = localImageReferences(line);
+  if (!links.length) return;
+  const prefix = line.slice(0, links[0].from).replace(/^\s*(?:[-+*]|\d{1,3}[.)])\s+/, '').trim();
+  const named = /^(.{1,120})[:：]$/.exec(prefix);
+  let onlyImages = !prefix || !!named;
+  const images = links.map(({ source, alt, to }, index) => {
+    const gap = line.slice(to, links[index + 1]?.from).trimStart();
+    const note = /^(?:（([^）]{1,100})）|\(([^()]{1,100})\))/.exec(gap);
+    if (!/^[\s、,，;；。]*$/.test(gap.slice(note?.[0].length ?? 0))) onlyImages = false;
+    return { source, alt, note: (note?.[1] ?? note?.[2])?.trim() };
+  });
+  const segment = { kind: 'image-gallery' as const, images: onlyImages ? images : images.map(({ source, alt }) => ({ source, alt })),
+    title: onlyImages ? named?.[1].replace(/\*\*|__/g, '').trim() : undefined };
+  if (onlyImages) return { segment };
+  let text = '';
+  let start = 0;
+  for (const link of links) {
+    text += line.slice(start, link.from) + link.alt;
+    start = link.to;
+  }
+  return { segment, text: text + line.slice(start) };
+}
+
 function countLines(body: string): number {
   if (!body) return 0;
   return body.split('\n').length;
 }
 
-export function planAnswer(text: string, opts: { streaming?: boolean } = {}): AnswerSegment[] {
+export function planAnswer(text: string, opts: { streaming?: boolean; figures?: boolean; videos?: boolean; imageLinks?: boolean } = {}): AnswerSegment[] {
   const streaming = !!opts.streaming;
   const lines = text.split('\n');
   const out: AnswerSegment[] = [];
@@ -380,6 +537,26 @@ export function planAnswer(text: string, opts: { streaming?: boolean } = {}): An
       continue;
     }
 
+    const video = opts.videos && !streaming && chatVideoLink(line);
+    if (video) {
+      flushMd();
+      out.push({ kind: 'video', ...video });
+      i++;
+      continue;
+    }
+
+    const figure = opts.figures && MARKDOWN_IMAGE_LINE.exec(line);
+    if (figure) {
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      const following = lines[j]?.trim();
+      const caption = following && FIGURE_CAPTION.test(following) ? following.slice(1, -1) : undefined;
+      flushMd();
+      out.push({ kind: 'figure', alt: figure[1], source: figure[2] ?? figure[3], caption });
+      i = caption ? j + 1 : i + 1;
+      continue;
+    }
+
     // ② GFM 表格 → 表格卡（或表格驱动的图表卡）
     const table = parseTableBlock(lines, i);
     if (table) {
@@ -390,9 +567,19 @@ export function planAnswer(text: string, opts: { streaming?: boolean } = {}): An
         i = lines.length;
         continue;
       }
+      const presentation = tablePresentation(table.header, md);
       flushMd();
-      out.push({ kind: 'table', header: table.header, rows: table.rows, align: table.align, numeric: table.numeric });
+      out.push({ kind: 'table', ...presentation, rows: table.rows, align: table.align, numeric: table.numeric });
       i = table.next;
+      continue;
+    }
+
+    const gallery = opts.imageLinks && !streaming && galleryLine(line);
+    if (gallery) {
+      if (gallery.text) md.push(gallery.text);
+      flushMd();
+      out.push(gallery.segment);
+      i++;
       continue;
     }
 

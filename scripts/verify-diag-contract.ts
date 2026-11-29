@@ -75,7 +75,7 @@ const MUTATIONS: Record<string, { file: string; apply: (src: string) => string }
   // 坏形态③：recordError 不再写 lastDiagnostic——运行期事实被探测覆盖回去
   'no-wiring': {
     file: 'server/agents/registry.ts',
-    apply: src => src.replace(/lastDiagnostic: \{[^}]*\},/, ''),
+    apply: src => src.replace(/(recordError\(id: string, message: string\): void \{[\s\S]*?)lastDiagnostic: \{[^}]*\},/, '$1'),
   },
 };
 
@@ -86,7 +86,7 @@ function contracts(mutate?: (src: string, file: string) => string): void {
     check('recordError 必须归类进契约（lastDiagnostic + classifyErrorMessage）', () => {
       const src = S('server/agents/registry.ts');
       assert.ok(src.includes('classifyErrorMessage'), 'recordError 未调用分类器');
-      assert.match(src, /lastDiagnostic: \{/, 'recordError 未写入 lastDiagnostic');
+      assert.match(src, /recordError\(id: string, message: string\): void \{[\s\S]*?lastDiagnostic: \{\s*class: diagClass/, 'recordError 未写入 lastDiagnostic');
       assert.ok(src.includes('authDiagnosticFor'), 'auth 的 missing/expired 细分缺失');
     });
     check('toAgentInfo 必须派生 diagnostic（P1 起三源按 at 取最新）', () => {

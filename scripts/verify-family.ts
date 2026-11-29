@@ -75,6 +75,32 @@ const FROZEN_IDS = [
   'antigravity',
   'kimicli',
   'trae',
+  'github-copilot',
+  'qwen-code',
+  'openai-api',
+  'anthropic-api',
+  'deepseek-api',
+  'alibaba-model-studio',
+  'zhipu-api',
+  'minimax-api',
+  'siliconflow',
+  'tencent-tokenhub',
+  'baidu-qianfan',
+  'xiaomi-mimo',
+  'openrouter',
+  'mistral-api',
+  'xai-api',
+  'perplexity-api',
+  'groq',
+  'cerebras',
+  'together-ai',
+  'fireworks-ai',
+  'deepinfra',
+  'nvidia-nim',
+  'huggingface-inference',
+  'vercel-ai-gateway',
+  'sambanova',
+  'nebius-token-factory',
 ];
 
 /** kind（我们怎么接）→ 允许的 surface（产品形态）。
@@ -202,10 +228,7 @@ section('[5] 同族多条目：能区分、显示名一致，且关系类型必�
   const multi = [...byFamily.values()].filter(m => m.length > 1);
   ok(multi.length >= 2, '至少两个产品族有多条目（分组功能有真实数据覆盖）', `实际 ${multi.length} 个`);
 
-  // 两种关系类型都要有真实样本，否则界面只会在一种情况下被验过
-  const hasShared = multi.some(m => new Set(m.map(x => x.authScope)).size === 1);
   const hasSplit = multi.some(m => new Set(m.map(x => x.authScope)).size > 1);
-  ok(hasShared, '有「同账号不同产品」的真实样本（google）');
   ok(hasSplit, '有「账号独立」的真实样本（kimi）');
 }
 
@@ -237,7 +260,8 @@ section('[7] 与 PLAN 审计表的关键判定一致（防止文档与代码漂�
   );
   eq(byId.get('gemini')?.family, 'google', 'gemini 属 Google 族');
   eq(byId.get('antigravity')?.family, 'google', 'antigravity 属 Google 族');
-  eq(byId.get('gemini')?.authScope, byId.get('antigravity')?.authScope, 'gemini 与 antigravity 同账号（只是代际不同）');
+  eq(byId.get('gemini')?.authScope, 'google-ai-studio', 'Gemini CLI 使用 Google AI Studio API Key');
+  eq(byId.get('antigravity')?.authScope, 'google', 'Antigravity 使用 Google 账号');
 
   // qoder 是国际版 —— 这条一旦被改成 cn，说明有人凭印象改了
   eq(byId.get('qoder')?.region, 'intl', 'qoder 是国际版（本机 .qoder-app-status.json: product="qoder"）');

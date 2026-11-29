@@ -8,7 +8,10 @@ import type { Block, ThinkingBlock, ToolBlock, TextBlock, NoteBlock, ArtifactBlo
 import type { EventCapability, CapabilityProfile } from '../shared/capabilities';
 import type { PermissionOption, PermissionReasonCode } from '../shared/permissions';
 import type { Provenance } from '../shared/provenance';
-import type { Diagnostic, ProbeAvailability } from '../shared/diagnostics';
+import type { TurnProviderReceipt } from '../shared/turn-provider-receipt';
+import { DIAGNOSTIC_META, isMissingApiKey, type Diagnostic, type ProbeAvailability } from '../shared/diagnostics';
+import type { OrchestrationMode } from '../shared/orchestration';
+import type { ProjectTaskRun } from '../shared/project-task';
 export type { ProbeAvailability };
 export type { PermissionMode, PermissionSupport };
 export type { PermissionOption, PermissionReasonCode };
@@ -19,28 +22,24 @@ export { EVENT_CAPABILITY_ORDER } from '../shared/capabilities';
 /** 会话类型：一对一 / 群聊 */
 export type SessionKind = 'direct' | 'group';
 
-/**
- * 群聊编排模式。
- * - dispatch  主控 Agent 判断该谁做 → 派发 → 汇总（默认）
- * - broadcast 名册内所有 Agent 各自独立作答，横向对比
- * - relay     串行流水线，前者输出作为后者输入
- * - debate    指定正反方多轮交替，最后收敛
- * - mention   只唤醒被 @ 的 Agent
- */
-export type OrchestrationMode = 'dispatch' | 'broadcast' | 'relay' | 'debate' | 'mention' | 'leader' | 'supervisor';
+export type { OrchestrationMode };
 
 /** 编排模式的中文名与一句话说明，供群聊头部的模式切换器使用 */
 export const ORCHESTRATION_META: Record<
   OrchestrationMode,
   { label: string; description: string }
 > = {
-  dispatch: { label: '分派', description: '由主控 Agent 判断该谁做，派发并汇总结果' },
-  broadcast: { label: '广播', description: '所有成员各自独立作答，便于横向对比' },
+  dispatch: { label: '自动分派', description: '由主控 Agent 判断该谁做，派发并汇总结果' },
+  broadcast: { label: '多方案对比', description: '多位成员独立完成同一任务，各交一份完整方案供比较' },
   relay: { label: '接力', description: '串行流水线，前一个的输出作为后一个的输入' },
   debate: { label: '辩论', description: '正反方多轮交替发言，最后收敛' },
-  mention: { label: '指定', description: '只唤醒被 @ 提到的 Agent' },
-  leader: { label: '带队', description: '主控先分工（结构化计划），各成员并行执行，主控汇总' },
-  supervisor: { label: '督导', description: '主控规划分工+验收标准，成员并行执行，主控逐项验收（失败返工一次）后汇总' },
+  mention: { label: '点名回复', description: '只唤醒被 @ 提到的 Agent' },
+  leader: { label: '并行分工', description: '主控拆分任务，成员各做一部分，再汇总为一份结果' },
+  supervisor: { label: '分工与验收', description: '主控规划分工+验收标准，成员并行执行，主控逐项验收（失败返工一次）后汇总' },
+  'ai-cross': { label: '跨厂商交叉验证', description: '一位成员执行，另一家模型厂商的成员独立复核' },
+  'blind-review': { label: '盲审', description: '不同厂商的模型各自审阅同一份原稿，隔离群聊上下文和彼此回复' },
+  review: { label: '评审', description: '把同一份原稿分别交给成员检查事实、结构和语言' },
+  research: { label: '深度研究', description: '规划研究问题，分头查阅原文，按证据缺口补查并生成带引用的报告' },
 };
 
 export interface Model {
@@ -59,6 +58,7 @@ export interface Model {
   tag?: '免费' | '限时免费' | '付费';
   /** 右侧计费倍率（如 `0.34x`），与官方 WorkBuddy 菜单同款位置 */
   multiplier?: string;
+  enabled?: boolean;
   /** provider 展示名（OpenCode / Z.AI / GitHub Copilot …），用于第二行分组说明 */
   providerName?: string;
   /**
@@ -181,13 +181,23 @@ export interface ImageBlock {
   expiresAt?: string;
 }
 
+export interface MessageDelivery {
+  sessionId: string;
+  messageId: string;
+  text: string;
+  status: 'pending' | 'accepted' | 'rejected' | 'unknown';
+}
+
 export interface Message {
+  providerReceipt?: TurnProviderReceipt;
   id: string;
   role: 'user' | 'assistant';
+  groupPhase?: string;
   content: string;  // 保留用于兼容，存储纯文本摘要
   model?: string;
   timestamp: Date;
   isStreaming?: boolean;
+  imageGeneration?: boolean;
   toolCalls?: ToolCall[];  // 保留用于兼容
   contentBlocks?: ContentBlock[];  // 保留用于兼容（老消息/生图）
   /**
@@ -251,14 +261,7 @@ export interface Message {
    * 刷新后重放反而会让用户以为是新发生的事。落库只存各 Agent 的实质发言。
    */
   note?: boolean;
-  /**
-   * A175：本轮首轮注入的跨 Agent 知识库引用（只在内存，不落库）。
-   *
-   * - 有值时才有 `kb_refs` 事件，因此「没注入」= undefined，UI 不显示；
-   * - 空数组表示**注入了「未检索到」状态行**，不是没注入 —— UI 会显示
-   *   「本次未检索到相关历史会话」；
-   * - 刷新后丢失是预期行为：它描述的是「这一轮看过什么」，不是消息内容。
-   */
+  /** 用户请求检索后提供给助手的来源片段；空数组表示该次检索没有可引用片段。 */
   kbRefs?: import('../shared/blocks').KbCitationRef[];
 }
 
@@ -266,6 +269,10 @@ export interface Session {
   id: string;
   title: string;
   model: string;
+  archivedAt?: string;
+  sidebarSection?: string;
+  messageCount?: number;
+  pausedMessageId?: string | null;
   /** 一对一：会话绑定的 Agent。群聊不使用该字段（见 agentIds） */
   agentId?: string;
   /**
@@ -291,13 +298,15 @@ export interface Session {
    * 场景模板（工作/问答/开发/代码/写作）靠它把「本场景该怎么干」带进会话。
    */
   systemPrompt?: string;
+  groupMemory?: string;
   permissionMode?: PermissionMode;
   /**
-   * 置顶。钉住的会话排在消息列表最前，与最近活跃时间无关。
+   * 置顶。空闲时归入会话列表的置顶区。
    * 由列表行的右键菜单切换，落库在 sessions.pinned。
    */
   pinned?: boolean;
   createdAt: Date;
+  updatedAt?: Date;
   messages: Message[];
   /** 'direct' 一对一（默认）| 'group' 群聊 */
   kind?: SessionKind;
@@ -352,8 +361,13 @@ export interface Project {
   name: string;
   createdAt: string;
   lastOpenedAt: string;
-  /** 归属该项目的会话数，由 GET /api/projects 顺带算好 */
+  /** 实时会话与本机历史合计，由 GET /api/projects 算好 */
   sessionCount: number;
+  archiveCount: number;
+  /** 项目会话中出现的 Agent，涵盖实时会话和本机历史。 */
+  agents: string[];
+  /** 由导入历史发现的目录尚未登记为工作项目。 */
+  managed: boolean;
   /** 项目记忆的作用域统计；目录不可推导时为 null */
   memory: ProjectMemoryStats | null;
 }
@@ -368,6 +382,7 @@ export interface ProjectTask {
   status: ProjectTaskStatus;
   /** A229：指派的 Agent id。null / undefined = 未指派（票不绑死人，可随时改派） */
   assigneeAgentId?: string | null;
+  runs: ProjectTaskRun[];
   createdAt: string;
   updatedAt: string;
 }
@@ -514,6 +529,10 @@ export interface AgentStatus {
   availability: AgentAvailability;
   installed: boolean;
   binaryPath?: string;
+  sdkMissing?: true;
+  transport?: 'cli';
+  desktopInstallations?: { name: string; path: string }[];
+  desktopSignedIn?: boolean;
   version?: string;
   message?: string;
   /** 状态结论 token（与服务端同源）：主行只显示这一档 */
@@ -643,6 +662,7 @@ export interface RegisteredAgent {
   login?: {
     command: string;
     args?: string[];
+    acpMethodId?: string;
     note?: string;
     checkedAt: string;
     checkedFrom: string;
@@ -669,6 +689,7 @@ export interface RegisteredAgent {
   regionName?: string;
   authScope?: string;
   authScopeName?: string;
+  apiKeyOnly?: boolean;
   /** 运行时请求打到的主机（由后端从 backendHosts 派生）；本地子进程类为空 */
   endpointHosts?: string[];
   /** 同族的其他条目（后端派生）；用于资料页说清「是不是一回事」 */
@@ -874,7 +895,7 @@ export const AVAILABILITY_META: Record<
     label: '不可用', color: 'var(--tc-status-muted)', dot: 'var(--tc-status-muted)', dotShape: 'hollow',
   },
   unknown: {
-    label: '未探测', color: 'var(--tc-status-muted)', dot: 'var(--tc-status-muted)', dotShape: 'hollow',
+    label: '连接待确认', color: 'var(--tc-status-muted)', dot: 'var(--tc-status-muted)', dotShape: 'hollow',
   },
 };
 
@@ -887,12 +908,12 @@ export const AVAILABILITY_META: Record<
  * 用户在豆包 App、Kimi 桌面版里登录一百次，也不会让名册这一行变绿；
  * 而名册偏偏写着「未登录」，等于指着一个不存在的动作让他反复重试。
  *
- * 所以按 kind 分开说：http → 「缺 Key」，其余保持「未登录」。
- * （gemini 那种 cli + OAuth 的，说「未登录」是对的，不改。）
+ * HTTP 和显式声明 API Key 认证的 CLI/SDK 都显示「缺 Key」。
  */
 export function availabilityLabelOf(agent: {
   kind: AgentKind;
-  status: { availability: AgentAvailability; probeState?: AgentStatus['probeState']; lastCanary?: AgentStatus['lastCanary'] };
+  apiKeyOnly?: boolean;
+  status: Pick<AgentStatus, 'availability' | 'probeState' | 'lastCanary' | 'desktopInstallations' | 'desktopSignedIn' | 'sdkMissing' | 'version'>;
 }): string {
   const view = agentStatusViewOf(agent);
   return view.label;
@@ -920,25 +941,18 @@ const DIAGNOSTIC_LABEL_ZH: Record<string, string> = {
   // 2026-11-15：unknown 的字面意思是「还没得出结论」，不是「坏了」。
   // 版本探测超时归到这一类，旧文案「存在异常」把整屏名册染成红色，
   // 用户会以为全线故障。真正的失败另有 binary_broken / network / quota 承担。
-  unknown: '未验证',
+  unknown: '连接待确认',
 };
 
 export function agentStatusViewOf(agent: {
   kind: AgentKind;
-  status: { availability: AgentAvailability; probeState?: AgentStatus['probeState']; lastCanary?: AgentStatus['lastCanary']; lastError?: string };
+  apiKeyOnly?: boolean;
+  status: Pick<AgentStatus, 'availability' | 'probeState' | 'lastCanary' | 'lastError' | 'desktopInstallations' | 'desktopSignedIn' | 'sdkMissing' | 'version'>;
   /** P1：诊断事实（canary > 运行期 > 探测，服务端已合并）。非 ok 时优先于 availability 展示 */
   diagnostic?: Diagnostic;
 }): { key: string; label: string; color: string; dot: string; dotShape: StatusDotShape; labelKey?: string } {
   const { availability, probeState } = agent.status;
-  // P1：真实检测进行中——它不是可用性结论，是「正在核对事实」的过程态
-  if (agent.status.lastCanary?.state === 'checking') {
-    return {
-      ...AVAILABILITY_META['unknown'],
-      key: 'diag-checking',
-      label: '检测中…',
-      labelKey: 'diag.checking',
-    };
-  }
+  const usesKey = agent.kind === 'http' || agent.apiKeyOnly;
   /**
    * 2026-11-15：缺 Key 单独一档。
    *
@@ -946,8 +960,33 @@ export function agentStatusViewOf(agent: {
    * 也不该落进 unknown 变成「未验证」。判断依据是原始失败文案——探测层
    * 给这段文本归的是 unknown，UI 按文案细分成「待配置」，不改服务端契约。
    */
-  const reasonText = `${agent.diagnostic?.detail ?? ''} ${agent.status.lastError ?? ''}`;
-  if (/未配置\s*API\s*Key|缺少\s*API\s*Key|API\s*Key\s*未配置/i.test(reasonText)) {
+  const diag = agent.diagnostic;
+  if (availability === 'not-installed' && agent.status.sdkMissing) {
+    return {
+      ...AVAILABILITY_META['not-installed'],
+      key: 'sdk-missing',
+      label: agent.status.version ? 'CLI 已装，缺 SDK' : '缺少接入 SDK',
+      labelKey: agent.status.version ? 'status.cli-installed-sdk-missing' : 'status.sdk-missing',
+    };
+  }
+  if (availability === 'not-installed' && (agent.status.desktopInstallations?.length || agent.status.desktopSignedIn)) {
+    return {
+      ...AVAILABILITY_META['not-installed'],
+      key: 'runtime-missing',
+      label: '桌面已装，缺 CLI',
+      labelKey: 'status.runtime-missing',
+    };
+  }
+  if (availability === 'needs-auth' && agent.status.desktopSignedIn && !usesKey) {
+    return {
+      ...AVAILABILITY_META['needs-auth'],
+      key: 'cli-auth-required',
+      label: '桌面已登录，CLI 待授权',
+      labelKey: 'status.cli-auth-required',
+    };
+  }
+  const reasonText = `${diag?.detail ?? ''} ${agent.status.lastError ?? ''}`;
+  if (isMissingApiKey(reasonText) || (usesKey && diag?.class === 'auth_missing')) {
     return {
       ...AVAILABILITY_META['needs-auth'],
       key: 'needs-config',
@@ -958,8 +997,10 @@ export function agentStatusViewOf(agent: {
   // P1：诊断非 ok → 状态词与动作都以它为准（这是比探测更新的事实）。
   // 配色沿用既有档位语义：auth/quota/network/degraded/unknown 走 warn（needs-auth），
   // binary_broken 走「需修复」（needs-setup），not_installed 走灰（not-installed）。
-  const diag = agent.diagnostic;
-  if (diag && diag.class !== 'ok') {
+  if (diag && diag.class !== 'ok' && (diag.source !== 'probe' || !probeState)) {
+    if (usesKey && diag.class === 'auth_expired') {
+      return { ...AVAILABILITY_META['needs-setup'], key: 'credential-invalid', label: '凭据无效' };
+    }
     const toneMap: Record<string, 'needs-auth' | 'needs-setup' | 'not-installed' | 'unknown'> = {
       auth_missing: 'needs-auth',
       auth_expired: 'needs-auth',
@@ -1003,7 +1044,7 @@ export function agentStatusViewOf(agent: {
   }
 
   const base = AVAILABILITY_META[availability];
-  if (availability === 'needs-auth' && agent.kind === 'http') {
+  if (availability === 'needs-auth' && usesKey) {
     return {
       key: 'needs-key', label: '缺 Key',
       color: base.color, dot: base.dot, dotShape: base.dotShape,
@@ -1020,31 +1061,81 @@ export function agentStatusViewOf(agent: {
  * P1 统一进资料页（登录配置 / 安装指引 / 模型清单都在那里）；
  * P2 登录代管落地后 open_login 改为直开登录终端。
  */
-export function diagnosticActionOf(agent: { diagnostic?: Diagnostic }): {
-  action: NonNullable<Diagnostic>['class'] extends never ? never : string;
+export function diagnosticActionOf(agent: {
+  kind?: AgentKind;
+  apiKeyOnly?: boolean;
+  diagnostic?: Diagnostic;
+  status?: { probeState?: AgentStatus['probeState'] };
+}): {
+  action: NonNullable<(typeof DIAGNOSTIC_META)[keyof typeof DIAGNOSTIC_META]['action']>;
   labelKey: string;
 } | null {
   const cls = agent.diagnostic?.class;
   // ok 无需动作；not_installed 不给行内按钮——整行可点进资料页（安装指引
   // 就在那里），11 行灰条全挂链接只会把名册变成按钮墙。
   if (!cls || cls === 'ok' || cls === 'not_installed') return null;
-  const actions: Record<string, string> = {
-    auth_missing: 'diag.action.open_login',
-    auth_expired: 'diag.action.open_login',
-    quota: 'diag.action.switch_model',
-    network: 'diag.action.check_network',
-    binary_broken: 'diag.action.open_install',
-    not_installed: 'diag.action.open_install',
-    degraded: 'diag.action.view_details',
-    unknown: 'diag.action.view_details',
-  };
-  const labelKey = actions[cls];
-  return labelKey ? { action: cls, labelKey } : null;
+  const auth = cls === 'auth_missing' || cls === 'auth_expired';
+  if (auth && (agent.kind === 'http' || agent.apiKeyOnly || isMissingApiKey(agent.diagnostic?.detail ?? ''))) {
+    return { action: 'view_details', labelKey: 'diag.action.configure_key' };
+  }
+  if (agent.diagnostic?.source === 'probe' && agent.status?.probeState === 'timeout') {
+    return { action: 'view_details', labelKey: 'diag.action.view_details' };
+  }
+  const action = DIAGNOSTIC_META[cls].action;
+  return action ? { action, labelKey: `diag.action.${action}` } : null;
+}
+
+export type AgentSetupSection = 'install' | 'login' | 'key';
+
+/** 名册的操作跟随当前状态，优先使用比本机探测更新的诊断。 */
+export function agentEntryAction(
+  agent: RegisteredAgent,
+  statusKey = agentStatusViewOf(agent).key
+): AgentSetupSection | 'chat' | 'details' {
+  const usesKey = agent.kind === 'http' ||
+    (agent.install?.method === 'key' && !agent.login && !agent.status.authUrl);
+
+  switch (statusKey) {
+    case 'needs-key':
+    case 'needs-config':
+      return 'key';
+    case 'needs-auth':
+    case 'cli-auth-required':
+    case 'session-invalid':
+    case 'credential-invalid':
+    case 'diag-auth_missing':
+    case 'diag-auth_expired':
+      return usesKey || agent.apiKeyOnly ? 'key' : 'login';
+    case 'not-installed':
+    case 'diag-not_installed':
+    case 'runtime-missing':
+    case 'sdk-missing':
+      return usesKey ? 'key' : 'install';
+    case 'needs-setup':
+    case 'diag-binary_broken':
+      return usesKey ? 'details' : 'install';
+    case 'ready':
+      return 'chat';
+    case 'unknown':
+    case 'probe-timeout':
+    case 'diag-unknown':
+      if (agent.id === 'qoder' && agent.login && agent.status.installed) return 'login';
+      return agent.status.installed || agent.status.availability === 'ready' ? 'chat' : 'details';
+    case 'probe-failed':
+    case 'diag-degraded':
+      return agent.status.installed || agent.status.availability === 'ready' ? 'chat' : 'details';
+    case 'unreachable':
+    case 'diag-network':
+      return agent.id === 'antigravity' && agent.status.installed ? 'chat' : 'details';
+    default:
+      return 'details';
+  }
 }
 
 /** 状态圆点颜色：与状态词同源，避免「文字说超时、圆点还是橙色未登录」 */
 export function agentStatusDotOf(agent: {
   kind: AgentKind;
+  apiKeyOnly?: boolean;
   status: { availability: AgentAvailability; probeState?: AgentStatus['probeState']; lastCanary?: AgentStatus['lastCanary'] };
 }): string {
   return agentStatusViewOf(agent).dot;
@@ -1052,10 +1143,8 @@ export function agentStatusDotOf(agent: {
 
 /* ── A164 扩展（Agent 技能 + MCP 服务）───────────────────────────────────
  *
- * 与 `AgentSkill`（A2A 式能力标签，见 server/agents/types.ts）和 L3 技能记忆
- * （`data/memory/skills/*.md`，设置页「技能」那一栏）**都不是一回事**。
- * 这里说的是「从用户本机各家 Agent 目录里读进来的、可在 OPC 里共用一份的
- * SKILL.md / MCP 配置」。命名冲突的完整证据见 PLAN-EXTENSIONS.md §4.2。
+ * 扩展来自本机各个 Agent 目录中的 SKILL.md 和 MCP 配置。
+ * A2A 能力标签使用 AgentSkill，Clab 沉淀的技能存于 data/memory/skills/。
  */
 
 export type ExtensionKind = 'skill' | 'mcp';
@@ -1090,6 +1179,7 @@ export interface ExtensionItem {
   name: string;
   title: string | null;
   description: string | null;
+  logoSrc?: string;
   /** 技能正文；命中敏感内容时后端置 null（整段不落库） */
   body: string | null;
   /**

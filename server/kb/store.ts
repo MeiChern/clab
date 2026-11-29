@@ -506,6 +506,13 @@ export function getLastChunk(sessionId: string): { id: string; message_ids: stri
     .get(sessionId) as unknown as { id: string; message_ids: string; time_end: string } | undefined;
 }
 
+export function invalidateMessageChunks(sessionId: string, messageId: string): void {
+  getKbDb().prepare(`
+    DELETE FROM kb_chunks WHERE session_id = ? AND CASE WHEN json_valid(message_ids)
+      THEN EXISTS (SELECT 1 FROM json_each(message_ids) WHERE value = ?) ELSE 1 END
+  `).run(sessionId, messageId);
+}
+
 export function deleteSessionChunks(sessionId: string): number {
   const result = getKbDb().prepare('DELETE FROM kb_chunks WHERE session_id = ?').run(sessionId);
   return Number(result.changes);

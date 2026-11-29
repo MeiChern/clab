@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Boxes, Download, RefreshCw, Search, Sparkles, Plug, ShieldAlert, Pencil } from 'lucide-react';
+import { AlertCircle, Download, RefreshCw, Search, ShieldAlert, Pencil } from 'lucide-react';
 import { ExtensionSwitch } from './ExtensionSwitch';
+import { ExtensionIcon } from './ExtensionIcon';
+import { ExtensionLogoTile } from './ExtensionLogoTile';
 import { EmptyState } from './EmptyState';
 import { InfoHint, type InfoHintItem } from './InfoHint';
 import {
@@ -199,7 +201,7 @@ export function ExtensionPanel({
           ? [
               {
                 term: '含敏感内容',
-                definition: `${stats.blockedCount} 条：正文命中疑似密钥或本机用户路径，OPC 不保存正文，也不会分发或注入。`,
+                definition: `${stats.blockedCount} 条扩展的正文包含疑似密钥或本机用户路径，Clab 暂未保存这些正文。`,
               },
             ]
           : []),
@@ -212,7 +214,6 @@ export function ExtensionPanel({
 
   const renderRow = (it: ExtensionListItem) => {
     const active = selected?.kind === it.kind && selected.name === it.name;
-    const Icon = it.kind === 'skill' ? Sparkles : Plug;
     /* disabled 的条目让视觉退化：文字灰 30%、图标轮廓，告诉用户「这条不参与
        分发/注入」但它还在库里（一键能开回来）。不是删除，只是停用。 */
     const rowDisabled = !it.enabled;
@@ -231,23 +232,7 @@ export function ExtensionPanel({
         style={active ? { backgroundColor: 'var(--tc-fill-selected)' } : undefined}
         data-ext-row={`${it.kind}:${it.name}`}
       >
-        <span
-          className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-          style={{
-            backgroundColor: active
-              ? 'var(--td-brand-color-light)'
-              : rowDisabled
-                ? 'var(--td-bg-color-component)'
-                : 'var(--td-bg-color-component)',
-            color: active
-              ? 'var(--td-brand-color)'
-              : rowDisabled
-                ? 'var(--td-text-color-placeholder)'
-                : 'var(--td-text-color-secondary)',
-          }}
-        >
-          <Icon size={16} style={rowDisabled ? { opacity: 0.6 } : undefined} />
-        </span>
+        <ExtensionLogoTile item={it} className="mt-0.5" />
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
             <span
@@ -351,29 +336,26 @@ export function ExtensionPanel({
       }}
       data-ext-panel
     >
-      {/* 栏头：标题 + 计数 + 导入/刷新。高度与项目栏一致（dense 60px），
-          右侧详情页头部同高，两块底边线连成一条。 */}
-      <header
-        className="flex shrink-0 items-center gap-2 px-4"
-        style={{
-          minHeight: 'var(--panel-header-height-dense)',
-          borderBottom: '1px solid var(--tc-divider)',
-        }}
-      >
-        <div className="flex min-w-0 flex-1 items-baseline gap-2">
-          <h2 className="truncate font-semibold text-title-lg" style={{ color: 'var(--td-text-color-primary)' }}>
-            扩展
-          </h2>
-          <span className="shrink-0 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            {total}
-          </span>
-        </div>
+      <header className="flex shrink-0 items-center justify-end gap-1 px-3 py-2">
+        {total > 0 && (
+          <div className="tc-sidebar-search flex h-9 min-w-0 flex-1 items-center gap-2 px-3">
+            <Search size={14} className="shrink-0 text-[var(--td-text-color-placeholder)]" aria-hidden="true" />
+            <input
+              value={keyword}
+              onChange={e => setKeyword(e.target.value)}
+              placeholder="搜索名称或描述"
+              aria-label="搜索名称或描述"
+              className="min-w-0 flex-1 bg-transparent text-body text-[var(--td-text-color-primary)] outline-none"
+              data-ext-search
+            />
+          </div>
+        )}
         <button
           type="button"
           onClick={handleRefresh}
           title="重新读取列表并检查本机源文件有没有变化"
           aria-label="重新读取列表"
-          className="flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
           style={{ color: 'var(--td-text-color-secondary)' }}
           data-ext-refresh
         >
@@ -383,9 +365,9 @@ export function ExtensionPanel({
           type="button"
           onClick={onImport}
           disabled={importing}
-          title="扫描本机所有 Agent 目录，把技能与 MCP 收进 OPC"
+          title="从本机 Agent 目录导入技能和 MCP 到 Clab"
           aria-label="从本机 Agent 导入"
-          className="flex h-8 items-center gap-1.5 rounded-lg px-2 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-60"
+          className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-60"
           style={{ color: 'var(--td-brand-color)' }}
           data-ext-import
         >
@@ -499,27 +481,6 @@ export function ExtensionPanel({
         </div>
       )}
 
-      {/* 搜索：技能动辄几十个，没有它只能靠滚。没有条目时不渲染 ——
-          对着空列表摆一个搜索框是纯装饰。 */}
-      {total > 0 && (
-        <div className="shrink-0 px-3 pb-2 pt-2">
-          <div
-            className="flex h-9 items-center gap-2 rounded-full px-3"
-            style={{ backgroundColor: 'var(--td-bg-color-component)' }}
-          >
-            <Search size={14} style={{ color: 'var(--td-text-color-placeholder)' }} />
-            <input
-              value={keyword}
-              onChange={e => setKeyword(e.target.value)}
-              placeholder="搜索名称或描述"
-              className="min-w-0 flex-1 bg-transparent text-body outline-none"
-              style={{ color: 'var(--td-text-color-primary)' }}
-              data-ext-search
-            />
-          </div>
-        </div>
-      )}
-
       {total > 0 && sourceAgents.length > 1 && (
         <div
           className="scrollbar-none flex shrink-0 gap-1.5 overflow-x-auto px-3 pb-2"
@@ -591,7 +552,7 @@ export function ExtensionPanel({
              同一件事在一个应用里只有一种说法。 */
           <div className="flex min-h-full items-center justify-center" data-ext-empty>
             <EmptyState
-              icon={Boxes}
+              icon={ExtensionIcon}
               title="还没有导入任何扩展"
               description="这一栏读的是你本机各家 Agent 已有的技能与 MCP，不往它们的目录里写任何东西。"
               action={importing ? '正在扫描…' : '导入'}

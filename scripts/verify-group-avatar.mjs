@@ -2,19 +2,16 @@
  * 群聊自定义头像 + 成员拼贴默认头像（2026-11-12）验证。
  *
  * 需求（批准稿）：GroupAvatar 渲染链 = 自定义上传图片 > 预设 emoji（A115）>
- * 成员拼贴（新默认，取前 4 位）> Users 图标（无成员兜底）；上传复用 A160 的
+ * 成员拼贴（新默认，取前 9 位）> Users 图标（无成员兜底）；上传复用 A160 的
  * /api/avatars 基建（服务端按 sessionId 登记引用、移除时自动回收）。
  *
  * 三层：
- *   [S] 源码契约 —— 拼贴 areas 按 1/2/3/4 人切换、grid 列/行随人数收放、
- *       优先级链顺序、三个调用点都传 members + image、拼贴内 showStatus=false、
- *       sessionFlags 三件套、服务端登记/GC 接线。areas 语义用纯函数判定，
- *       并内含反向探针：判据本身必须拒绝写错的 areas 变体。
+ *   [S] 源码契约 — 优先级、调用方参数与头像存储接线。
  *   [F] 服务端仓库实跑 —— tsx 子进程 + 临时 CLAB_DATA_DIR（不碰真实 data/）：
  *       登记的文件不会被 GC 误删；解除登记后无人引用才真删；
  *       群与用户头像共用同图时，移除一方不能弄丢另一方。
- *   [B] 浏览器 —— 夹具群会话（4/3/2/1 人）渲染拼贴并量真实坐标；
- *       上传 → 裁剪 → POST(kind=group) → 三处变 cover；移除 → DELETE → 回拼贴；
+ *   [B] 浏览器 —— 夹具群会话（10/4/3/2/1 人）渲染拼贴并量真实坐标；
+ *       上传裁剪后的群头像，验证会话列表和头部同步；移除后恢复成员拼贴；
  *       坏图 URL 落回拼贴；「恢复默认」一次清空图片与预设。
  *
  * 运行：node scripts/verify-group-avatar.mjs（需先 npm run build）
@@ -57,71 +54,12 @@ const read = f => readFileSync(join(ROOT, f), 'utf-8');
 console.log('\n[S] 源码契约');
 
 const userAvatarSrc = read('src/components/UserAvatar.tsx');
-// 从 members 接口切起：COLLAGE_AREAS 常量与 GroupAvatar 函数都在这个区间里
 const groupBody = userAvatarSrc.slice(
   userAvatarSrc.indexOf('export interface GroupAvatarMember'),
   userAvatarSrc.indexOf('export function groupAvatarMembersOf')
 );
 
-// ── S1：拼贴 areas 语义（1/2/3/4 人）────────────────────────────────
-// 纯函数判 areas 串的**布局语义**，不钉字符串字面量本身。
-function parseAreas(spec) {
-  // '"a b" "a c"' → [['a','b'],['a','c']]
-  return [...spec.matchAll(/"([^"]*)"/g)].map(m => m[1].trim().split(/\s+/));
-}
-/** 3 人 = 左大右二：左格跨两行占满左列，右列上下各一格 */
-const isLeftBigRightTwo = rows =>
-  rows.length === 2 &&
-  rows[0].length === 2 &&
-  rows[1].length === 2 &&
-  rows[0][0] === 'a' &&
-  rows[1][0] === 'a' &&
-  rows[0][1] === 'b' &&
-  rows[1][1] === 'c';
-/** 2 人 = 上下均分：一行一格（单列两行） */
-const isTopBottom = rows =>
-  rows.length === 2 && rows[0].length === 1 && rows[1].length === 1 && rows[0][0] === 'a' && rows[1][0] === 'b';
-/** 4 人 = 2×2 均分 */
-const isQuad = rows =>
-  rows.length === 2 &&
-  rows[0].join(',') === 'a,b' &&
-  rows[1].join(',') === 'c,d';
-
 {
-  const m3 = groupBody.match(/3:\s*'("[a-d]\s[a-d]"\s*"[a-d]\s[a-d]")'/);
-  const m2 = groupBody.match(/2:\s*'("(?:[a-d]\s)+[a-d]"|"[a-d]"(?:\s*"[a-d]")*)'/);
-  const m4 = groupBody.match(/4:\s*'("[a-d]\s[a-d]"\s*"[a-d]\s[a-d]")'/);
-  ok(!!m3 && isLeftBigRightTwo(parseAreas(m3[1])), '3 人 areas = 左大右二（a 跨两行，b/c 右列）', m3?.[1]);
-  ok(!!m2 && isTopBottom(parseAreas(m2[1])), '2 人 areas = 上下均分（单列两行）', m2?.[1]);
-  ok(!!m4 && isQuad(parseAreas(m4[1])), '4 人 areas = 2×2 均分', m4?.[1]);
-
-  // ★ 反向探针（自含）：判据必须抓得住写错的 areas —— 每个变体都是一次
-  // 真实的回归方向（顺序对调 / 列数写错 / 少一格）。
-  const bad = [
-    ['3 人左右对调', '"b a" "c a"', isLeftBigRightTwo],
-    ['3 人列数写错', '"a b c"', isLeftBigRightTwo],
-    ['2 人并排而非上下', '"a b"', isTopBottom],
-    ['4 人少一格', '"a b" "c"', isQuad],
-  ];
-  const caught = bad.filter(([, spec, judge]) => !judge(parseAreas(spec)));
-  ok(
-    caught.length === bad.length,
-    '★ 反向探针：areas 判据拒绝写错的布局变体（4/4）',
-    `${caught.length}/${bad.length} 被拒：${bad.map(b => b[0]).join('、')}`
-  );
-}
-
-// ── S2：grid 列/行随人数收放 ────────────────────────────────────────
-{
-  ok(
-    /gridTemplateColumns:\s*n >= 3 \? '1fr 1fr' : '1fr'/.test(groupBody),
-    '列数随人数切换：3/4 人两列，1/2 人单列'
-  );
-  ok(
-    /gridTemplateRows:\s*n === 1 \? '1fr' : '1fr 1fr'/.test(groupBody),
-    '行数随人数切换：1 人单行，其余两行'
-  );
-  ok(/n > 1 \? \{ gridTemplateAreas/.test(groupBody), '1 人不引用具名 area（独占整圆）');
   ok(
     /data-group-avatar="image"/.test(groupBody) &&
       /data-group-avatar=\{preset\.id\}/.test(groupBody) &&
@@ -135,7 +73,7 @@ const isQuad = rows =>
 {
   const pImage = groupBody.indexOf('// ── ① 自定义图片');
   const pPreset = groupBody.indexOf('// ── ② 预设 emoji');
-  const pCollage = groupBody.indexOf('// ── ③ 成员拼贴');
+  const pCollage = groupBody.indexOf('if (collage.length)');
   const pFallback = groupBody.indexOf('// ── ④ 兜底');
   ok(
     pImage > -1 && pImage < pPreset && pPreset < pCollage && pCollage < pFallback,
@@ -144,18 +82,17 @@ const isQuad = rows =>
   );
   ok(
     /const showImage = !!customSrc && !imageBroken;/.test(groupBody) &&
-      /const collage = !showImage && !preset && members/.test(groupBody),
+      /const collage = !showImage && !preset/.test(groupBody),
     '拼贴只在「无图无预设且有成员」时接管（优先级由分支前置条件保证）'
   );
   ok(/onError\=\{\(\) => setImageBroken\(true\)\}/.test(groupBody), '图片加载失败自动落回下一优先级（不留空圆）');
 }
 
-// ── S4：三个调用点都传 members（且都接了 image）─────────────────────
+// ── S4：会话列表和群聊头部都传 members 与 image ─────────────────────
 {
   const callers = [
     ['src/components/ConversationList.tsx', '会话列表'],
     ['src/components/GroupChatHeader.tsx', '群聊头部'],
-    ['src/components/ContactsPanel.tsx', '通讯录群行'],
   ];
   for (const [file, label] of callers) {
     const src = read(file);
@@ -176,9 +113,9 @@ const isQuad = rows =>
 {
   const agentAvatarCalls = [...groupBody.matchAll(/<AgentAvatar\b[^>]*>/g)].map(m => m[0]);
   ok(
-    agentAvatarCalls.length >= 2 &&
+    agentAvatarCalls.length > 0 &&
       agentAvatarCalls.every(c => /showStatus=\{false\}/.test(c)),
-    '拼贴内所有 AgentAvatar 都显式 showStatus={false}（批准稿：42px 塞 4 颗状态点会花掉）',
+    '拼贴内所有 AgentAvatar 都显式 showStatus={false}',
     `${agentAvatarCalls.length} 处`
   );
   // ★ 反向探针（自含）：判据必须能发现缺了 showStatus={false} 的调用
@@ -342,6 +279,10 @@ const AGENTS = [
   { id: 'claude', name: 'Claude Code', vendor: 'Anthropic', kind: 'cli', icon: 'claude', color: '#D97757', description: 'x', capabilities: ['chat'], status: { availability: 'ready', version: '1' } },
   { id: 'gemini', name: 'Gemini', vendor: 'Google', kind: 'cli', icon: 'gemini', color: '#5B8DEF', description: 'x', capabilities: ['chat'], status: { availability: 'ready', version: '1' } },
   { id: 'cursor', name: 'Cursor', vendor: 'Anysphere', kind: 'cli', icon: 'cursor', color: '#9CA3AF', description: 'x', capabilities: ['chat'], status: { availability: 'ready', version: '1' } },
+  ...['codex', 'qoder', 'zcode', 'deepseek-harness', 'opencode', 'hermes'].map(id => ({
+    id, name: id, icon: id, kind: 'cli', vendor: 'Fixture', capabilities: ['chat'],
+    status: { availability: 'ready', version: '1' },
+  })),
 ];
 const MODELS = [{ modelId: 'm', name: 'Sonnet 4.5' }];
 
@@ -449,11 +390,12 @@ async function collageLive(page, scopeSelector) {
       const cx = r.left + r.width / 2;
       const cy = r.top + r.height / 2;
       const hit = document.elementFromPoint(cx, cy);
+      const image = c.querySelector('img');
       return {
         x: r.x, y: r.y, w: r.width, h: r.height,
         // A132 教训：几何要配「真实坐标点下去真的命中这一格」
         hitInside: !!hit && (c === hit || c.contains(hit)),
-        hasImg: !!c.querySelector('img'),
+        hasImg: !!image?.naturalWidth,
         id: c.getAttribute('data-group-avatar-cell'),
       };
     });
@@ -471,7 +413,7 @@ async function collageLive(page, scopeSelector) {
 const near = (a, b, tol = 1.5) => Math.abs(a - b) <= tol;
 
 // ── B1：4 人拼贴（默认）─────────────────────────────────────────────
-console.log('\n[B1] 4 人拼贴：4 格、2×2、圆形裁切、无状态点');
+console.log('\n[B1] 4 人拼贴：4 格、2×2、方形裁切、无状态点');
 {
   const { ctx, page, errors } = await newPage({ flags: {} });
   await page.goto(base + '/', { waitUntil: 'networkidle' });
@@ -487,16 +429,16 @@ console.log('\n[B1] 4 人拼贴：4 格、2×2、圆形裁切、无状态点');
     ok(near(m1.y, m2.y) && m1.x < m2.x, '第 1/2 格同排在上（左 / 右）', `y ${m1.y.toFixed(1)}≈${m2.y.toFixed(1)}`);
     ok(near(m3.x, m1.x) && m3.y > m1.y, '第 3 格在左下（与第 1 格同列）', `x ${m3.x.toFixed(1)}≈${m1.x.toFixed(1)}`);
     ok(near(m4.x, m2.x) && near(m4.y, m3.y), '第 4 格在右下（与第 3 格同排）');
-    ok(near(m1.w, 19.5, 1.2) && near(m1.h, 19.5, 1.2), '每格 ≈ (42-2-1)/2 = 19.5px 均分', `${m1.w.toFixed(1)}×${m1.h.toFixed(1)}`);
-    ok(near(live.w, 42, 0.6) && near(live.h, 42, 0.6), '整颗 42px（会话列表档）', `${live.w.toFixed(1)}×${live.h.toFixed(1)}`);
+    ok(near(m1.w, 15.5, 0.6) && near(m1.h, 15.5, 0.6), '每格 15.5px 均分', `${m1.w.toFixed(1)}×${m1.h.toFixed(1)}`);
+    ok(near(live.w, 36, 0.6) && near(live.h, 36, 0.6), '整颗 36px', `${live.w.toFixed(1)}×${live.h.toFixed(1)}`);
   }
   ok(!!live && live.cells.every(c => c.hitInside), '每格中心用 elementFromPoint 都命中自己（真实坐标）');
   ok(!!live && live.cells.every(c => c.hasImg), '每格都是 AgentAvatar 的 logo 图（4 个内置 logo 夹具）');
-  ok(!!live && (live.radius === '50%' || parseFloat(live.radius) >= 20) && live.overflow === 'hidden', '整体圆形裁切（radius + overflow hidden）', `${live?.radius} / ${live?.overflow}`);
+  ok(!!live && live.radius === '7px' && live.overflow === 'hidden', '整体轻圆角方形（radius + overflow hidden）', `${live?.radius} / ${live?.overflow}`);
   await page.screenshot({ path: join(OUT, 'group-avatar-collage-4.png') });
 
-  // ── B2：删掉一个成员 → 自动重排为 3 格（左大右二）──
-  console.log('\n[B2] 成员变动自动重排：4 → 3（左大右二）');
+  // ── B2：删掉一个成员 → 自动重排为 3 格（上排居中，下排两格）──
+  console.log('\n[B2] 成员变动自动重排：4 → 3（上排居中，下排两格）');
   state.memberIds = ['workbuddy', 'claude', 'gemini'];
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForSelector(`[data-conversation-item="${GID}"]`, { timeout: 10000 });
@@ -506,20 +448,17 @@ console.log('\n[B1] 4 人拼贴：4 格、2×2、圆形裁切、无状态点');
   ok(!!live3 && !live3.cells.some(c => c.id === 'cursor'), '被移出的成员格子消失');
   if (live3 && live3.cells.length === 3) {
     const byId = Object.fromEntries(live3.cells.map(c => [c.id, c]));
-    const big = byId.workbuddy;
-    const tb = byId.claude;
-    const bb = byId.gemini;
-    ok(near(big.h, tb.h * 2 + 1, 1.6), '左格高度 ≈ 右格两倍 + 1px 格隙（左大）', `${big.h.toFixed(1)} ≈ 2×${tb.h.toFixed(1)}+1`);
-    ok(big.x < tb.x && near(tb.x, bb.x) && tb.y < bb.y, '右列上下各一格');
-    ok(near(big.w, tb.w, 1.2), '左右列等宽（areas 只换行分配）', `${big.w.toFixed(1)} ≈ ${tb.w.toFixed(1)}`);
+    const [top, left, right] = [byId.workbuddy, byId.claude, byId.gemini];
+    ok(top.y < left.y && near(left.y, right.y) && near(top.x, (left.x + right.x) / 2), '顶格居中，底部两格齐平');
+    ok(live3.cells.every(cell => near(cell.w, 15.5, 0.6) && near(cell.h, cell.w, 0.6)), '三个成员格等大');
     ok(live3.statusDots === 0 && live3.cells.every(c => c.hitInside), '3 格同样无状态点、坐标命中');
   }
   await page.screenshot({ path: join(OUT, 'group-avatar-collage-3.png') });
   await ctx.close();
 }
 
-// ── B3：2 人上下均分 / B4：1 人独占 ─────────────────────────────────
-console.log('\n[B3/B4] 2 人上下均分；1 人独占');
+// ── B3：2 人并排 / B4：1 人独占 ─────────────────────────────────
+console.log('\n[B3/B4] 2 人并排；1 人独占');
 {
   state.memberIds = ['workbuddy', 'claude'];
   const { ctx, page } = await newPage({ flags: {} });
@@ -529,9 +468,9 @@ console.log('\n[B3/B4] 2 人上下均分；1 人独占');
   const live2 = await collageLive(page, `[data-conversation-item="${GID}"]`);
   ok(!!live2 && live2.cells.length === 2, '2 位成员 → 2 格', String(live2?.cells.length));
   if (live2 && live2.cells.length === 2) {
-    const [top, bottom] = live2.cells[0].y < live2.cells[1].y ? [live2.cells[0], live2.cells[1]] : [live2.cells[1], live2.cells[0]];
-    ok(near(top.w, 40, 1.2) && near(bottom.w, 40, 1.2), '上下两格全宽（上下均分）', `${top.w.toFixed(1)}/${bottom.w.toFixed(1)}`);
-    ok(near(top.h, 19.5, 1.2) && near(bottom.h, 19.5, 1.2) && bottom.y > top.y, '每格 ≈ 半高、上下排布', `${top.h.toFixed(1)}+${bottom.h.toFixed(1)}`);
+    const [left, right] = live2.cells;
+    ok(near(left.y, right.y) && left.x < right.x, '两名成员同排');
+    ok(live2.cells.every(cell => near(cell.w, 15.5, 0.6) && near(cell.h, cell.w, 0.6)), '两格尺寸统一');
     ok(live2.statusDots === 0, '2 格同样不渲染状态点');
   }
   await page.screenshot({ path: join(OUT, 'group-avatar-collage-2.png') });
@@ -545,11 +484,30 @@ console.log('\n[B3/B4] 2 人上下均分；1 人独占');
   const live1 = await collageLive(ctx2P.page, `[data-conversation-item="${GID}"]`);
   ok(!!live1 && live1.cells.length === 1, '1 位成员 → 1 格', String(live1?.cells.length));
   ok(
-    !!live1 && !!live1.cells[0] && near(live1.cells[0].w, 40, 1.2) && near(live1.cells[0].h, 40, 1.2),
-    '独占整颗圆（40px 内容盒）',
+    !!live1 && !!live1.cells[0] && near(live1.cells[0].w, 32, 0.6) && near(live1.cells[0].h, 32, 0.6),
+    '单成员占满头像内容盒',
     live1 && live1.cells[0] ? `${live1.cells[0].w.toFixed(1)}×${live1.cells[0].h.toFixed(1)}` : 'no cell'
   );
   await ctx2P.ctx.close();
+}
+
+console.log('\n[B] 十位成员时取前九位组成 3×3');
+{
+  state.memberIds = AGENTS.map(agent => agent.id);
+  const { ctx, page } = await newPage({ flags: {} });
+  await page.goto(base + '/', { waitUntil: 'networkidle' });
+  const scope = `[data-conversation-item="${GID}"]`;
+  await page.waitForSelector(scope);
+  const live = await collageLive(page, scope);
+  const expected = state.memberIds.slice(0, 9).join(',');
+  ok(live?.cells.map(cell => cell.id).join(',') === expected, '九格按实际入群次序排列，剩余成员不挤入头像');
+  ok(live?.cells.every((cell, i, cells) => {
+    const col = i % 3;
+    return cell.hasImg && cell.hitInside && near(cell.w, 10, 0.6) && near(cell.h, 10, 0.6)
+      && near(cell.x, cells[col].x, 0.6) && near(cell.y, cells[i - col].y, 0.6);
+  }), '三行三列，每格 Logo 已加载、尺寸一致且可命中');
+  await page.locator(`${scope} [data-group-avatar-collage]`).screenshot({ path: join(OUT, 'group-avatar-collage-9.png'), scale: 'css' });
+  await ctx.close();
 }
 
 // ── B5：优先级链 image > 预设 > 拼贴；坏图落回拼贴 ──────────────────
@@ -571,11 +529,13 @@ state.memberIds = ['workbuddy', 'claude', 'gemini', 'cursor'];
     const img = row?.querySelector('[data-group-avatar-image]');
     if (!img) return null;
     const cs = getComputedStyle(img);
-    return { fit: cs.objectFit, loaded: img.naturalWidth > 0, coversBox: img.getBoundingClientRect().width >= 40 };
+    const { width, height } = img.getBoundingClientRect();
+    const { clientWidth, clientHeight } = img.parentElement;
+    return { fit: cs.objectFit, loaded: img.naturalWidth > 0, coversBox: width === clientWidth && height === clientHeight };
   }, `[data-conversation-item="${GID}"]`);
   ok(!!imgInfo && imgInfo.fit === 'cover', '图片整圆 cover 铺满', imgInfo ? imgInfo.fit : 'no img');
   ok(!!imgInfo && imgInfo.loaded, '图片真的解码加载（不是坏图假绿）');
-  ok(!!imgInfo && imgInfo.coversBox, '图片铺满头像框（宽度撑满 42px）');
+  ok(!!imgInfo && imgInfo.coversBox, '图片铺满头像内框');
   await a.ctx.close();
 
   // b) 只有预设 → 预设（A115 行为不回归）
@@ -606,8 +566,8 @@ state.memberIds = ['workbuddy', 'claude', 'gemini', 'cursor'];
   await c.ctx.close();
 }
 
-// ── B6：群设置上传流程（选文件 → 裁剪 → POST → 三处变 cover → 移除回拼贴）──
-console.log('\n[B6] 群设置：上传 → 三处生效 → 移除');
+// ── B6：群设置上传与移除群头像 ────────────────────────────────────────
+console.log('\n[B6] 群设置：上传后同步，移除后恢复拼贴');
 {
   state.memberIds = ['workbuddy', 'claude', 'gemini', 'cursor'];
   state.avatarPosts.length = 0;
@@ -622,7 +582,7 @@ console.log('\n[B6] 群设置：上传 → 三处生效 → 移除');
   await page.locator('button[aria-label="群聊设置"]').click();
   await page.waitForTimeout(600);
 
-  ok(await page.locator('[data-group-avatar-preview]').count() === 1, '72px 预览在（点头像也能传）');
+  ok(await page.locator('[data-group-avatar-preview]').count() === 1, '上传入口的头像预览在（点头像也能传）');
   ok(await page.locator('[data-group-avatar-upload]').count() === 1, '「上传自定义头像」主按钮在');
   ok(await page.locator('[data-group-avatar-upload]').evaluate(el => el.classList.contains('tc-btn-brand')), '上传按钮走 .tc-btn-brand（32 档主按钮）');
   ok(await page.locator('[data-group-avatar-remove-image]').count() === 0, '没上传时不显示「移除自定义」');
@@ -657,12 +617,12 @@ console.log('\n[B6] 群设置：上传 → 三处生效 → 移除');
     // 头部那颗带 aria-label（= 群名）；列表行不传 title，用它区分
     return document.querySelector('[data-group-avatar][aria-label="研发小组"]')?.getAttribute('data-group-avatar') ?? null;
   });
-  ok(headerMode === 'image', '群聊头部同步（三处共用同一字段）', String(headerMode));
+  ok(headerMode === 'image', '群聊头部同步显示自定义图', String(headerMode));
   const fit = await page.evaluate(() => {
     const img = document.querySelector('[data-group-avatar][aria-label="研发小组"] [data-group-avatar-image]');
     return img ? getComputedStyle(img).objectFit : null;
   });
-  ok(fit === 'cover', '头部自定义图 cover 铺满（28px 小档）', String(fit));
+  ok(fit === 'cover', '头部自定义图 cover 铺满', String(fit));
   ok(await page.locator('[data-group-avatar-remove-image]').count() === 1, '上传后出现「移除自定义」');
 
   await page.locator('[data-group-avatar-remove-image]').click();

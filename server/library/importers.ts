@@ -17,22 +17,23 @@ import { dataDirPath } from '../paths.js';
 import {
   type LibraryMessage,
   type LibrarySegment,
+  libraryDb,
   upsertConversation,
+  isDeletedLibraryConversation,
   pruneConversations,
   setMeta,
 } from './store.js';
 import { importScansciPapers } from './scansci.js';
+import { openChatmemDatabase } from './local-memory.js';
+import { importAgentHistories } from './agent-history.js';
+import { migrateLegacyMemories } from './migrate-memory.js';
 
 type SqliteDb = DatabaseSync;
 
 function openReadonly(p: string): SqliteDb | null {
   try {
     if (!fs.existsSync(p)) return null;
-    try {
-      return new DatabaseSync(p, { readOnly: true });
-    } catch {
-      return new DatabaseSync(p);
-    }
+    return new DatabaseSync(p, { readOnly: true });
   } catch {
     return null;
   }
@@ -188,6 +189,7 @@ export interface ImportResult {
   imported: number;
   skipped: number;
   error?: string;
+  reviewRequired?: number;
 }
 
 export function importZcode(): ImportResult {
@@ -212,6 +214,7 @@ export function importZcode(): ImportResult {
 
     let imported = 0;
     let skipped = 0;
+    const indexed = libraryDb().prepare('SELECT updated_at, title, project_dir FROM conv WHERE conv_key = ?');
     /** 本次真正落库的 session id；用于清掉源库已删除/已无内容的旧副本 */
     const kept = new Set<string>();
     const msgStmt = src.prepare(
@@ -223,6 +226,13 @@ export function importZcode(): ImportResult {
 
     for (const s of sessions) {
       if (String(s.id).startsWith('sess_subagent')) {
+        skipped += 1;
+        continue;
+      }
+      const title = (s.title || '').trim().slice(0, 200) || null;
+      const previous = indexed.get(`zcode:${s.id}`);
+      if (previous && previous.updated_at === ms(s.time_updated) && previous.title === title && previous.project_dir === (s.directory || null)) {
+        kept.add(String(s.id));
         skipped += 1;
         continue;
       }
@@ -318,7 +328,6 @@ export function importZcode(): ImportResult {
       messages.forEach((m, i) => {
         m.seq = i;
       });
-      const title = (s.title || '').trim().slice(0, 200) || null;
       upsertConversation(
         {
           conv_key: `zcode:${s.id}`,
@@ -352,7 +361,7 @@ export function importZcode(): ImportResult {
 
 // ─────────────────────────── 本应用 ───────────────────────────
 
-export function importOwn(): ImportResult {
+export function importOwn(sessionId?: string): ImportResult {
   const candidates = [path.join(dataDirPath, 'chat.db')].filter(
     p => p && fs.existsSync(p)
   );
@@ -371,9 +380,9 @@ export function importOwn(): ImportResult {
       const sessions = src
         .prepare(
           `SELECT id, title, model, agent_id, kind, agent_ids, cwd, created_at, updated_at
-           FROM sessions ORDER BY updated_at DESC`
+           FROM sessions ${sessionId ? 'WHERE id = ?' : ''} ORDER BY updated_at DESC`
         )
-        .all() as Array<{
+        .all(...(sessionId ? [sessionId] : [])) as Array<{
         id: string;
         title: string;
         model: string;
@@ -457,20 +466,21 @@ export function importOwn(): ImportResult {
 // ─────────────────────────── ChatMem ───────────────────────────
 
 export function importChatmem(): ImportResult {
-  const dbPath = path.join(process.env.LOCALAPPDATA || '', 'ChatMem', 'chatmem.db');
-  const src = openReadonly(dbPath);
-  if (!src) return { source: 'chatmem', imported: 0, skipped: 0, error: 'ChatMem 未安装或数据库不存在' };
+  const src = openChatmemDatabase();
+  if (!src) return { source: 'chatmem', imported: 0, skipped: 0 };
   try {
     if (!tableExists(src, 'conversations') || !tableExists(src, 'messages')) {
       return { source: 'chatmem', imported: 0, skipped: 0, error: 'ChatMem 库缺 conversations/messages 表' };
     }
     const hasLinks = tableExists(src, 'conversation_repo_links') && tableExists(src, 'repos');
+    const hasRepo = tableExists(src, 'repos') && columnsOf(src, 'conversations').includes('repo_id');
+    const linkedRoot = hasLinks ? '(SELECT r.repo_root FROM conversation_repo_links l JOIN repos r ON r.repo_id = l.repo_id WHERE l.conversation_id = c.conversation_id LIMIT 1)' : 'NULL';
+    const ownRoot = hasRepo ? '(SELECT repo_root FROM repos WHERE repo_id = c.repo_id)' : 'NULL';
     const convs = src
       .prepare(
         `SELECT c.conversation_id, c.source_agent, c.summary, c.started_at, c.updated_at
-                ${hasLinks ? `, (SELECT r.repo_root FROM conversation_repo_links l JOIN repos r ON r.repo_id = l.repo_id WHERE l.conversation_id = c.conversation_id LIMIT 1)` : ', NULL'} AS repo_root
+                , coalesce(${linkedRoot}, ${ownRoot}) AS repo_root
          FROM conversations c
-         WHERE c.source_agent != 'zcode'
          ORDER BY c.updated_at DESC`
       )
       .all() as Array<{
@@ -484,9 +494,37 @@ export function importChatmem(): ImportResult {
     const msgStmt = src.prepare(
       'SELECT role, content, timestamp FROM messages WHERE conversation_id = ? ORDER BY timestamp ASC'
     );
+    const target = libraryDb();
+    const indexed = target.prepare('SELECT updated_at, title, project_dir FROM conv WHERE conv_key = ?');
+    const updateProject = target.prepare('UPDATE conv SET project_dir = ? WHERE conv_key = ?');
+    const directlyImported = target.prepare('SELECT 1 FROM conv WHERE conv_key = ?');
+    const rawId = columnsOf(src, 'conversations').includes('source_conversation_id')
+      ? src.prepare('SELECT source_conversation_id FROM conversations WHERE conversation_id = ?') : null;
     let imported = 0;
     let skipped = 0;
     for (const c of convs) {
+      const key = `chatmem:${c.conversation_id}`;
+      const sourceId = rawId?.get(c.conversation_id)?.source_conversation_id;
+      const nativeKey = sourceId ? `${c.source_agent}:${sourceId}` : null;
+      if (isDeletedLibraryConversation(key) || nativeKey && (directlyImported.get(nativeKey) || isDeletedLibraryConversation(nativeKey))) {
+        skipped += 1;
+        continue;
+      }
+      const previous = indexed.get(key);
+      const updatedAt = ms(c.updated_at);
+      if (previous && typeof previous.updated_at === 'number' && (updatedAt === null || previous.updated_at > updatedAt)) {
+        skipped += 1;
+        continue;
+      }
+      if (previous && previous.updated_at === updatedAt && previous.title === (c.summary || null)) {
+        if (c.repo_root && previous.project_dir !== c.repo_root) {
+          updateProject.run(c.repo_root, key);
+          imported += 1;
+        } else {
+          skipped += 1;
+        }
+        continue;
+      }
       const rows = msgStmt.all(c.conversation_id) as Array<{
         role: string;
         content: string;
@@ -507,7 +545,7 @@ export function importChatmem(): ImportResult {
       }
       upsertConversation(
         {
-          conv_key: `chatmem:${c.conversation_id}`,
+          conv_key: key,
           source: 'chatmem',
           source_id: c.conversation_id,
           title: c.summary || null,
@@ -515,7 +553,7 @@ export function importChatmem(): ImportResult {
           agent: c.source_agent,
           message_count: messages.length,
           created_at: ms(c.started_at),
-          updated_at: ms(c.updated_at),
+          updated_at: updatedAt,
         },
         messages
       );
@@ -539,16 +577,25 @@ export interface SyncSummary {
   results: ImportResult[];
 }
 
-export function runImportAll(): SyncSummary {
+let activeSync: Promise<SyncSummary> | undefined;
+
+export function runImportAll(conversationsOnly = false): Promise<SyncSummary> {
+  activeSync ??= syncLibrary(conversationsOnly).finally(() => { activeSync = undefined; });
+  return activeSync;
+}
+
+async function syncLibrary(conversationsOnly: boolean): Promise<SyncSummary> {
   const t0 = Date.now();
   const results: ImportResult[] = [];
-  for (const fn of [importZcode, importOwn, importChatmem, importScansciPapers]) {
+  for (const fn of [importZcode, importOwn, importChatmem, ...(conversationsOnly ? [] : [importScansciPapers])]) {
     try {
       results.push(fn());
     } catch (err) {
       results.push({ source: fn.name, imported: 0, skipped: 0, error: (err as Error).message });
     }
   }
+  results.push(...await importAgentHistories());
+  results.push(migrateLegacyMemories());
   const summary: SyncSummary = {
     startedAt: new Date(t0).toISOString(),
     elapsedMs: Date.now() - t0,

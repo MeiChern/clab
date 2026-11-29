@@ -160,7 +160,7 @@ export function scanDrift(): DriftReport {
       detail: !isPrimary
         ? `${changed.agentId} 里的副本变了（正文仍以 ${primary.agentId} 为准）`
         : item.locallyModified
-          ? `${changed.agentId} 里的源变了，但你在 OPC 里改过这条`
+          ? `${changed.agentId} 的源文件已更新，Clab 中的副本也有本地编辑`
           : `${changed.agentId} 里的源文件变了`,
     });
   }
@@ -208,7 +208,7 @@ export function scanDrift(): DriftReport {
       detail: !isPrimary
         ? `${changed.agentId} 的配置里这份副本变了（正文仍以 ${primary.agentId} 为准）`
         : item.locallyModified
-          ? `${changed.agentId} 的配置变了，但你在 OPC 里改过这条`
+          ? `${changed.agentId} 的配置已更新，Clab 中的副本也有本地编辑`
           : `${changed.agentId} 的配置里这条变了`,
     });
   }

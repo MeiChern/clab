@@ -1,0 +1,174 @@
+.clab-effort-value {
+  min-width: 2.5em;
+  padding: 2px 7px;
+  color: color-mix(in srgb, var(--tc-send-fill) 72%, var(--td-text-color-primary));
+  text-align: center;
+}
+
+.clab-effort-slider {
+  --effort-duration: 200ms;
+  --effort-ease: cubic-bezier(0.18, 0.85, 0.32, 1);
+  position: relative;
+  height: 44px;
+  margin-bottom: 7px;
+  overflow: clip;
+  overflow-clip-margin: 6px;
+}
+
+.clab-effort-slider[data-dragging] {
+  --effort-duration: 0ms;
+}
+
+.clab-effort-slider__input {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: grab;
+  touch-action: none;
+}
+
+.clab-effort-slider[data-dragging] .clab-effort-slider__input {
+  cursor: grabbing;
+}
+
+.clab-effort-slider__track {
+  position: absolute;
+  inset: 50% 12px auto;
+  height: 24px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.clab-effort-slider__track::before {
+  content: '';
+  position: absolute;
+  inset: 0 -10px;
+  border-radius: 999px;
+  background: var(--tc-fill-selected);
+}
+
+.clab-effort-slider__fill {
+  position: absolute;
+  inset: 0 0 0 -10px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--tc-send-fill);
+  clip-path: inset(0 calc(100% - var(--effort-position)) 0 0);
+  transition: clip-path var(--effort-duration) var(--effort-ease);
+}
+
+.clab-effort-slider__sheen {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(112deg,
+    transparent 25%,
+    color-mix(in srgb, var(--tc-send-fill) 35%, white) 51%,
+    transparent 73%);
+  animation: clab-effort-sweep 760ms ease-out both;
+}
+
+.clab-effort-slider[data-dragging] .clab-effort-slider__sheen {
+  animation-duration: 920ms;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@keyframes clab-effort-sweep {
+  from { transform: translateX(-85%); }
+  to { transform: translateX(100%); }
+}
+
+.clab-effort-slider__ticks {
+  position: absolute;
+  inset: 0 -1px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.clab-effort-slider__ticks i {
+  width: 2px;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--td-text-color-secondary);
+  opacity: .65;
+}
+
+.clab-effort-slider__ticks i[data-passed] {
+  background: white;
+}
+
+.clab-effort-slider__cursor {
+  position: absolute;
+  inset: 0;
+  transform: translateX(var(--effort-position));
+  transition: transform var(--effort-duration) var(--effort-ease);
+}
+
+.clab-effort-slider__thumb {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  display: grid;
+  width: 20px;
+  height: 30px;
+  place-items: center;
+  border: 1px solid var(--tc-edge-strong);
+  border-radius: 8px;
+  background: var(--td-bg-color-container);
+  box-shadow: var(--shadow-subtle);
+  transform: translate(-50%, -50%);
+  transition: transform 130ms var(--effort-ease), box-shadow 130ms ease-out;
+}
+
+.clab-effort-slider__thumb::after {
+  content: '';
+  width: 2px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--td-text-color-secondary);
+  opacity: .65;
+}
+
+.clab-effort-slider__input:hover + .clab-effort-slider__track .clab-effort-slider__thumb {
+  transform: translate(-50%, -50%) scale(1.08);
+}
+
+.clab-effort-slider[data-dragging] .clab-effort-slider__track .clab-effort-slider__thumb {
+  transform: translate(-50%, -50%) scale(.94);
+}
+
+.clab-effort-slider__input:focus-visible:not([data-pointer-focus]) + .clab-effort-slider__track .clab-effort-slider__thumb {
+  outline: 2px solid var(--clab-focus-outline);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clab-effort-slider__cursor,
+  .clab-effort-slider__fill,
+  .clab-effort-slider__thumb {
+    transition: none;
+  }
+
+  .clab-effort-slider__sheen {
+    display: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .clab-effort-slider__track {
+    forced-color-adjust: none;
+  }
+
+  .clab-effort-slider__track::before { background: GrayText; }
+  .clab-effort-slider__fill { background: Highlight; }
+  .clab-effort-slider__ticks i { background: Canvas; }
+  .clab-effort-slider__ticks i[data-passed] { background: HighlightText; }
+  .clab-effort-slider__thumb { background: Canvas; border-color: ButtonText; }
+  .clab-effort-slider__thumb::after { background: ButtonText; }
+  .clab-effort-slider__input:focus-visible:not([data-pointer-focus]) + .clab-effort-slider__track .clab-effort-slider__thumb { outline-color: Highlight; }
+}

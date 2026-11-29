@@ -89,21 +89,7 @@ const CONTENT_ALPHA_RATIO = 1.14;
  */
 const RAISED_ALPHA_RATIO = 1.22;
 
-/**
- * 用户气泡的不透明度**下限** 0.65。
- *
- * 这是唯一一个「不跟着归零」的表面，理由是可读性而不是美观：
- * 用户气泡是品牌色实心 + 白字（深色主题反过来是浅灰底 + 深字），
- * 它没有「底色」可以退让 —— alpha 一旦掉到 0.5 以下，白字就直接压在
- * 透出来的桌面上：浅色主题的深色气泡合成到 #848484，正文对比度只有
- * 3.6:1，低于 4.5:1 的正文线。
- *
- * 0.65 的实测合成色约 #6D6D6D，对比度 5.1:1，仍在可读区间；
- * 同时它从 1.0 降到 0.65，肉眼看得出「变透了」，不是完全不动。
- *
- * 换句话说：**界面可以彻底透明，自己说的话不行** —— 那是内容，
- * 不是装饰层。
- */
+/** 用户气泡保留灰底，确保玻璃模式下桌面背景透出来时仍有文字对比度。 */
 const BUBBLE_ALPHA_FLOOR = 0.65;
 
 /**
@@ -231,6 +217,14 @@ export function saveTransparency(transparency: number) {
  */
 export const SIDEBAR_MIN = 220;
 export const SIDEBAR_MAX = 460;
+
+export function paneWidthFromKey(key: string, width: number, min: number, max: number, edge: 'left' | 'right') {
+  if (key === 'Home') return min;
+  if (key === 'End') return max;
+  if (key !== 'ArrowLeft' && key !== 'ArrowRight') return undefined;
+  const delta = key === 'ArrowRight' ? 16 : -16;
+  return clamp(width + (edge === 'left' ? delta : -delta), min, max);
+}
 
 export function readSidebarWidth(): number | null {
   const injected = bootPref('sidebarWidth');

@@ -1,0 +1,251 @@
+import { createRequire } from 'node:module';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
+import type { QuotaPool, QuotaReading, QuotaWindow } from '../../shared/agent-quota.js';
+import { bundledBinary as claudeSdkBinary } from './adapters/claude-sdk.js';
+import { claudeProfileEnv } from './claudeCredentials.js';
+import { expandPath, findExecutable, resolveAnyLaunchTarget, runCapture } from './probe.js';
+import { resolveVendorComponentBinary } from './vendorComponents.js';
+import { antigravityNetworkEnv, googleLoginUnreachable, withSystemHttpsProxy } from './antigravityNetwork.js';
+import { quotaHttpFailure, quotaJson, quotaNumber, quotaRequest, quotaResult, quotaTime, quotaWindow } from './quota-utils.js';
+
+const claudeProbeFlags = [
+  '--setting-sources', 'user',
+  '--settings', '{"disableAllHooks":true,"disableDeepLinkRegistration":"disable"}',
+  '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '',
+];
+
+export function parseClaudeQuota(output: string): QuotaReading {
+  const lines = stripVTControlCharacters(output).split(/\r?\n/).map(line => line.trim());
+  const windows: QuotaWindow[] = [];
+  for (const index of lines.keys()) {
+    const line = lines[index];
+    const label = /^(?:current session|当前会话)/i.test(line) ? '本次额度'
+      : /^(?:current week|本周)/i.test(line) ? (/\bsonnet\b/i.test(line) ? 'Sonnet 周额度' : '每周额度')
+      : null;
+    if (!label) continue;
+    const section = [line, ...lines.slice(index + 1, index + 4).filter(Boolean)].join(' ');
+    const pct = /(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|已用)?/i.exec(section)?.[1];
+    if (pct === undefined) continue;
+    // The native CLI can return localized relative dates. Keep the timestamp
+    // unknown unless the response itself carries an absolute, zoned date.
+    const reset = /\b\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)\b/.exec(section)?.[0];
+    const window = quotaWindow(100 - Number(pct), label === '本次额度' ? 300 : 10080, reset, label);
+    if (window) windows.push(window);
+  }
+  return quotaResult('claude', windows);
+}
+
+export async function readClaudeQuota() {
+  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  const settings = quotaJson(join(configDir, 'settings.json'));
+  const env = claudeProfileEnv({ ...settings?.env, ...process.env });
+  const base = env.ANTHROPIC_BASE_URL;
+  if (URL.parse(base ?? '')?.origin === 'https://api.deepseek.com') {
+    const token = env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim();
+    return { accountLabel: 'DeepSeek API', source: 'DeepSeek API 余额', reading: await readDeepSeekBalance(token) };
+  }
+  return readClaudeSubscriptionQuota(configDir, base);
+}
+
+async function readDeepSeekBalance(token: string | undefined): Promise<QuotaReading> {
+  if (!token) return { state: 'needs-login', detail: 'Claude Code 未配置 DeepSeek API 密钥。' };
+  try {
+    const response = await quotaRequest('https://api.deepseek.com/user/balance', {
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+    });
+    if (!response.ok) return quotaHttpFailure(response.status);
+    const body = await response.json() as {
+      balance_infos?: Array<{ currency?: unknown; total_balance?: unknown }>;
+    };
+    const pools = (Array.isArray(body.balance_infos) ? body.balance_infos : []).flatMap<QuotaPool>(entry => {
+      const currency = entry?.currency;
+      const total = entry?.total_balance;
+      if ((currency !== 'CNY' && currency !== 'USD') || typeof total !== 'string' || !/^-?\d+(?:\.\d+)?$/.test(total)) return [];
+      const amount = Number(total);
+      if (!Number.isFinite(amount)) return [];
+      return [{ id: 'deepseek-' + currency, name: currency, balance: { amount, currency }, windows: [], credits: null }];
+    });
+    return pools.length ? { state: 'available', pools } : { state: 'no-data' };
+  } catch {
+    return { state: 'read-failed', detail: '暂时无法连接 DeepSeek 余额接口。' };
+  }
+}
+
+async function readClaudeSubscriptionQuota(configDir: string, base?: string): Promise<QuotaReading> {
+  if (typeof base === 'string' && base.trim() && !/^https:\/\/api\.anthropic\.com\/?$/i.test(base.trim())) {
+    return { state: 'external-provider', detail: '本机 Claude Code 连接的是自定义服务，此账号的额度由该服务管理。' };
+  }
+  const oauth = quotaJson(join(configDir, '.credentials.json'))?.claudeAiOauth;
+  if (typeof oauth?.accessToken === 'string' && oauth.accessToken && (!oauth.expiresAt || oauth.expiresAt > Date.now())) {
+    const reading = await readClaudeSubscription(oauth.accessToken).catch(() => null);
+    if (reading?.state === 'available') return reading;
+    if (reading?.state === 'read-failed') return reading;
+  }
+  const binary = claudeSdkBinary() ?? findExecutable('claude', [expandPath('~/.local/bin')]);
+  if (!binary) return { state: 'missing-cli' };
+  const target = resolveAnyLaunchTarget(binary);
+  const result = await runCapture(target, [...claudeProbeFlags, '--no-session-persistence', '-p', '--', '/usage'], {
+    cwd: tmpdir(), timeoutMs: 9000,
+  });
+  const reading = parseClaudeQuota(result.stdout);
+  if (reading.state === 'available') return reading;
+  const output = result.stdout + '\n' + result.stderr;
+  if (/not logged in|please (?:run )?\/login|sign in to (?:continue|claude)/i.test(output)) return { state: 'needs-login' };
+  if (result.timedOut) return { state: 'read-failed', detail: 'Claude Code 的 /usage 查询超时。' };
+  return { state: 'no-data', detail: 'Claude Code 的 /usage 未返回订阅额度。请核对当前登录方式和实际模型服务商。' };
+}
+
+async function readClaudeSubscription(token: string): Promise<QuotaReading> {
+  const response = await quotaRequest('https://api.anthropic.com/api/oauth/usage', {
+    headers: { Authorization: 'Bearer ' + token, 'anthropic-beta': 'oauth-2025-04-20', Accept: 'application/json' },
+  });
+  if (!response.ok) return quotaHttpFailure(response.status);
+  const usage = await response.json() as Record<string, { utilization?: number; resets_at?: string } | null>;
+  const periods = [['five_hour', '5 小时', 300], ['seven_day', '每周额度', 10080],
+    ['seven_day_sonnet', 'Sonnet 周额度', 10080], ['seven_day_opus', 'Opus 周额度', 10080]] as const;
+  return quotaResult('claude', periods.flatMap(([id, label, minutes]) => {
+    const used = quotaNumber(usage?.[id]?.utilization);
+    const window = quotaWindow(used === null ? null : 100 - used, minutes, usage?.[id]?.resets_at, label);
+    return window ? [window] : [];
+  }));
+}
+
+declare const __filename: string | undefined;
+const require = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
+const qoderTrustPrompt = /do\s*you\s*trust\s*the\s*files\s*in\s*this/i;
+
+// ConPTY startup or teardown can block a Node process on Windows. The quota
+// request owns a separate bounded process, so the Clab backend stays responsive.
+const nativeUsageScript = String.raw`
+const { stripVTControlCharacters } = require('node:util');
+const [pty, command, argsText, readyText, readyFlags, stopText, stopFlags] = process.argv.slice(1);
+const target = require(pty).spawn(command, JSON.parse(argsText), {
+  name: 'xterm-256color', cols: 140, rows: 42, cwd: process.cwd(),
+  env: { ...process.env, TERM: 'xterm-256color' },
+});
+const ready = new RegExp(readyText, readyFlags);
+const stop = new RegExp(stopText, stopFlags);
+let output = '';
+let sent = false;
+let finished = false;
+let focused = false;
+let idle;
+const deadline = setTimeout(finish, 17_000);
+function finish() {
+  if (finished) return;
+  finished = true;
+  clearTimeout(deadline);
+  clearTimeout(idle);
+  process.stdout.write(stripVTControlCharacters(output), () => process.exit(0));
+}
+target.onExit(finish);
+target.onData(chunk => {
+  output = (output + chunk).slice(-160000);
+  if (!focused && output.includes('\x1b[?1004h')) {
+    focused = true;
+    setTimeout(() => { if (!finished) target.write('\x1b[I'); }, 300);
+  }
+  const text = stripVTControlCharacters(output).replace(/\r/g, '\n');
+  if (stop.test(text)) {
+    clearTimeout(idle);
+    idle = setTimeout(finish, 400);
+  } else if (!sent && ready.test(text)) {
+    sent = true;
+    target.write('/usage\r');
+  }
+});
+`;
+
+async function qoderNativeUsage(binary: string, cn: boolean): Promise<string> {
+  const target = resolveAnyLaunchTarget(binary);
+  const helper = {
+    command: process.execPath, prefixArgs: ['-e', nativeUsageScript], displayPath: binary,
+    env: { ...target.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
+  };
+  const env = await withSystemHttpsProxy(process.env, new URL(cn ? 'https://qoder.com.cn' : 'https://qoder.com'));
+  const ready = /(?:\? for shortcuts|Type a message|输入消息|Ask anything)/i;
+  const credits = /(?:Plan Credits Used|套餐额度使用)[：:\s]+[\d,.]+\s*\/\s*[\d,.]+/i;
+  const args = [...target.prefixArgs, '--setting-sources', 'user', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+  const result = await runCapture(helper, [
+    require.resolve('node-pty'), target.command, JSON.stringify(args),
+    ready.source, ready.flags, `${qoderTrustPrompt.source}|${credits.source}`, 'i',
+  ], { cwd: tmpdir(), env, timeoutMs: 19_000 });
+  return result.stdout.replace(/\r/g, '\n');
+}
+
+function parseQoderTerminal(output: string): QuotaReading {
+  const creditFields = [
+    ['套餐额度', /(?:Plan Credits Used|套餐额度使用)[：:\s]+([\d,.]+)\s*\/\s*([\d,.]+)/i],
+    ['附加额度', /(?:Add-on Credits Used|附加额度使用)[：:\s]+([\d,.]+)\s*\/\s*([\d,.]+)/i],
+    ['组织额度', /(?:Org Resource Package|组织资源包)[：:\s]+([\d,.]+)\s*\/\s*([\d,.]+)/i],
+  ] as const;
+  const pools = creditFields.flatMap(([label, pattern], i) => {
+    const match = pattern.exec(output);
+    if (!match) return [];
+    const [used, total] = match.slice(1).map(value => Number(value.replace(/,/g, '')));
+    if (total <= 0 || !Number.isFinite(used) || !Number.isFinite(total)) return [];
+    const window = quotaWindow((1 - used / total) * 100, null, null, label);
+    return window ? [{ id: 'qoder-' + i, name: label, windows: [window], credits: String(Math.max(0, total - used)) }] : [];
+  });
+  return pools.length ? { state: 'available', pools } : {
+    state: 'read-failed', detail: 'Qoder CLI 已登录，但未读到 /usage 额度面板。CLI 启动后可能仍在等待工作区信任确认。',
+  };
+}
+
+export async function readQoderCliQuota(cn: boolean): Promise<QuotaReading> {
+  const binary = findExecutable(cn ? 'qoderclicn' : 'qodercli', [expandPath('%APPDATA%\\npm')]);
+  if (!binary) return { state: 'missing-cli', detail: '可在对应版本的 Qoder CLI 登录后读取 /usage。' };
+  const target = resolveAnyLaunchTarget(binary);
+  const status = await runCapture(target, ['status', '--output', 'json'], { cwd: tmpdir(), timeoutMs: 9_000 });
+  const signedIn = /"logged_in"\s*:\s*(true|false)/i.exec(status.stdout)?.[1]?.toLowerCase();
+  if (signedIn === 'false') return { state: 'needs-login', detail: 'Qoder CLI 当前未登录。桌面版和 CLI 各自保存登录状态。' };
+  if (signedIn !== 'true') return { state: 'read-failed', detail: '无法确认 Qoder CLI 的登录状态。' };
+  const output = await qoderNativeUsage(binary, cn);
+  if (qoderTrustPrompt.test(output)) {
+    return { state: 'needs-workspace-trust', detail: 'Qoder CLI 已登录，打开 /usage 前要求确认工作目录的信任设置。' };
+  }
+  return parseQoderTerminal(output);
+}
+
+export function parseAntigravityQuota(output: string): QuotaReading {
+  const pools = new Map<string, { id: string; name: string; windows: QuotaWindow[]; credits: null }>();
+  for (const line of stripVTControlCharacters(output).split(/\r?\n/)) {
+    const [group, period, percent, reset] = line.split('\t').map(field => field.trim());
+    if (!group || !percent?.endsWith('%')) continue;
+    const minutes = period === 'Weekly Limit Remaining' ? 10080 : period === 'Five Hour Limit Remaining' ? 300 : null;
+    if (minutes === null) continue;
+    // The CLI prints the Unix epoch when a bucket has no scheduled reset.
+    const resetsAt = quotaTime(reset);
+    const window = quotaWindow(percent.slice(0, -1), minutes,
+      resetsAt && Date.parse(resetsAt) > 0 ? resetsAt : null);
+    if (!window) continue;
+    let pool = pools.get(group);
+    if (!pool) {
+      pool = { id: 'antigravity-' + pools.size, name: group, windows: [], credits: null };
+      pools.set(group, pool);
+    }
+    pool.windows.push(window);
+  }
+  return pools.size ? { state: 'available', pools: [...pools.values()] }
+    : { state: 'no-data', detail: 'Antigravity CLI 的 /usage 未返回可读额度。' };
+}
+
+export async function readAntigravityQuota(binaryPath?: string): Promise<QuotaReading> {
+  const binary = resolveVendorComponentBinary('antigravity') ?? binaryPath
+    ?? findExecutable('agy', [expandPath('%LOCALAPPDATA%\\agy\\bin'), expandPath('~/.local/bin')]);
+  if (!binary) return { state: 'missing-cli', detail: '需要能运行的 Antigravity CLI 或已下载的 Clab 运行组件。' };
+  const target = resolveAnyLaunchTarget(binary);
+  const env = await antigravityNetworkEnv({ ...process.env, ...target.env });
+  // /usage is handled locally by the CLI and returns a report in print mode.
+  const result = await runCapture(target, ['--print-timeout', '10s', '--print', '/usage'], { cwd: tmpdir(), env, timeoutMs: 14_000 });
+  const reading = parseAntigravityQuota(result.stdout);
+  if (reading.state === 'available') return reading;
+  if (!result.timedOut && /not signed in|not logged in|sign in to antigravity|authentication required/i.test(result.stdout + '\n' + result.stderr)) {
+    if (await googleLoginUnreachable(env)) return { state: 'read-failed', detail: '暂时无法连接 Google 登录服务。' };
+    return { state: 'needs-login', detail: 'Antigravity CLI 当前未登录。' };
+  }
+  if (result.code === 0) return reading;
+  return { state: 'read-failed', detail: result.timedOut ? 'Antigravity 额度查询超时。' : 'Antigravity CLI 暂时无法查询额度。' };
+}

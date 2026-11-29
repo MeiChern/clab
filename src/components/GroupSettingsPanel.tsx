@@ -1,22 +1,21 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { MessagePlugin } from 'tdesign-react';
-import { ChevronDown, Check, Trash2, X, LogOut, UserPlus, UserMinus, Plus, CalendarClock } from 'lucide-react';
+import { ChevronDown, ChevronRight, Check, Eraser, X, LogOut, UserPlus, UserMinus, UserRound, Plus, Pencil } from 'lucide-react';
+import { bootPref, pushPrefs } from '../prefs';
+import { paneWidthFromKey } from '../uiPrefs';
 import { AgentAvatar } from './AgentAvatar';
 import { AgentHoverCard } from './AgentHoverCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import { AvatarCropDialog } from './AvatarCropDialog';
-import { ScheduleDialog } from './ScheduleDialog';
 import { removeGroupAvatar, uploadGroupAvatar } from '../avatarApi';
 import { useAgentRemarks } from '../agentRemarks';
 import { useOverflowY } from '../hooks/useOverflowY';
 import {
   groupNickname,
-  groupRemark,
   notifyModeOf,
   setGroupAvatar,
   setGroupAvatarImage,
   setGroupNickname,
-  setGroupRemark,
   setNotifyMode,
   useGroupAvatar,
   useGroupAvatarImage,
@@ -25,81 +24,13 @@ import {
 import { GroupAvatar, AvatarPickerGrid, groupAvatarMembersOf } from './UserAvatar';
 import { useTranslation, type MessageKey } from '../i18n';
 import { agentStatusViewOf, availabilityLabelOf, type RegisteredAgent } from '../types';
+import './group-work-settings.css';
 
-/**
- * 群聊设置面板 —— 群聊头部「⋯」的落点（P7）。
- *
- * ## 为什么从下拉菜单改成右侧滑出面板
- *
- * 原来的「⋯」里只有一项「删除群聊」，用下拉菜单足够。但群设置其实是七八项
- * （成员 / 我的昵称 / 备注 / 置顶 / 免打扰 / 消息接收方式 / 清记录 / 退群），
- * 下拉菜单会变成一根竖条，且**每一项的说明文字都塞不下**。右侧滑出面板是
- * IM 里群设置的通行形态：宽度够放两行说明，滑入滑出
- * 又不打断当前对话 —— 消息区还在原地，关上面板接着看。
- *
- * ## 面板浮在会话之上，不挤占布局
- *
- * 用 portal 挂到 body，`fixed` 定位 + 右侧滑入。不改会话区的宽度，
- * 也就不存在「打开设置把消息顶窄、关了又弹回来」的跳动。
- *
- * ## 2026-10-20 反馈：改成**参与布局的右栏**，与成员栏同宽同起止
- *
- * 上面那条「不挤占布局」是旧的取舍，已被用户推翻：面板 `fixed` 压在会话上，
- * 输入框会被盖掉一截，而右边的成员栏一开却会把输入框挤窄 —— 同是右栏，
- * 两种行为。现在的做法：
- *   · 面板由 ChatPage 渲染成会话区的**兄弟节点**（不再是 portal），
- *     宽度取 PANEL_WIDTH（G-1：260px；成员栏仍是 236 —— 两者不同时渲染）；
- *   · 因为同在会话区那一行 flex 里，顶边/底边天然与成员栏对齐，
- *     不需要再算「标题栏 + 头部」那两个令牌；
- *   · 宽度 0 → 260 做进退场，左边的会话与输入框跟着一起收放；
- *   · 打开面板时成员栏不渲染（同一块位置只放一个右栏，避免两条右栏并排）。
- *
- * ## 高度与群成员侧栏完全一致（2026-10-18 反馈，现已由布局保证）
- *
- * 早先面板 `inset-y-0` 通高，而成员栏从会话头部底边开始，差 92px 很显眼。
- * 改成 flex 兄弟之后这条自动成立，**不要再手写 top/bottom 的计算**。
- *
- * ## 没有蒙层，开合靠「再点一次按钮」（同日反馈）
- *
- * 早先面板带一层 0.18 的黑色蒙层、点蒙层关闭。既然它现在与成员栏等高、
- * 同属「侧栏」，再压一层蒙层就成了模态对话框的样子，而且用户还得把鼠标
- * 挪到空白处才能关。现在：
- *   · 不画蒙层（背后的消息原样可见，也不拦点击）；
- *   · 头部那颗「⋯」是**开关**：再点一次即收起（见 GroupChatHeader）；
- *   · 面板内的 X、Esc、点面板以外的任意位置，仍然都能关。
- *
- * ⚠️ 点「⋯」时，document 上的 outside-click 会先收到一次 mousedown。
- *    如果不管它，就会「先关 → click 又开」，表现为点了没反应。
- *    所以 outside-click 明确跳过 `[data-chat-more]`（触发按钮自己负责切换）。
- *
- * ## 两档删除，必须分开
- *
- *   - **删除聊天记录**：只删消息，群还在、成员场景绑定都在，清完能继续说话；
- *   - **退出群聊**：整条会话记录消失，列表里再也看不到这个群。
- * 两者都不可恢复，所以各自过一次确认框。两个按钮外观完全一致（中性描边 +
- * 红字），档次差别交给确认框：退出群聊的确认按钮才是红色实心。
- * 早先给退出群聊加红描边，实测反而把它抬成了「页面上最显眼的按钮」，
- * 与「不该被顺手点」的定位相悖（A24 反馈已改回中性描边）。
- *
- * ## 玻璃质感
- *
- * 面板用 `.tc-glass`（半透明 + 背景模糊）：滑过消息区时，底下的消息和图片
- * 会透出一点被模糊过的影子，而不是一块死白的实色板盖住一切。
- */
-
-/**
- * 面板宽度（G-1，ui-review 17 号图）：236 → 260。
- *
- * 原来与群成员栏共用 `--tc-member-panel-width`（236px），但 8 组内容在
- * 236px 里塞不下、底部「定时任务」被裁一半。加宽到 260 同时把内容区
- * 改成滚动 + 底部钉住定时任务。成员栏（GroupMemberPanel）保持 236 不动
- * —— 两者不同时渲染（打开设置面板时成员栏不出现），不是一个令牌的
- * 两个消费者。
- *
- * 这个常量是宽度的唯一真源（wrapper 与 aside 都引用它）；导出
- * `GROUP_SETTINGS_WIDTH` 给需要数值断言的脚本。
- */
-const PANEL_WIDTH = 260;
+// 桌面端与消息区并排。窄窗时面板覆盖在会话区右侧，内容独立滚动。
+const PANEL_WIDTH = 320;
+const PANEL_MIN = 264;
+const PANEL_MAX = 680;
+let savedPanelWidth: number | undefined;
 /**
  * 群消息设置的四档。**四档必须齐全**：
  *
@@ -120,6 +51,7 @@ const NOTIFY_OPTIONS: Array<{ mode: NotifyMode; labelKey: MessageKey }> = [
 
 interface GroupSettingsPanelProps {
   open: boolean;
+  tools?: ReactNode;
   onClose: () => void;
   title: string;
   members: RegisteredAgent[];
@@ -131,8 +63,6 @@ interface GroupSettingsPanelProps {
   /** 成员变动（本地 + PATCH 持久化，与成员栏走同一个回调） */
   onMembersChange: (agentIds: string[]) => void;
   sessionId: string | null;
-  pinned: boolean;
-  onTogglePin: (pinned: boolean) => void;
   /** 清空聊天记录；返回删除条数，-1 表示失败 */
   onClearMessages: (sessionId: string) => Promise<number>;
   /** 退出群聊（删除会话 + 导航） */
@@ -141,41 +71,57 @@ interface GroupSettingsPanelProps {
 
 export function GroupSettingsPanel({
   open,
+  tools,
   onClose,
   title,
   members,
   allAgents,
   onMembersChange,
   sessionId,
-  pinned,
-  onTogglePin,
   onClearMessages,
   onExitGroup,
 }: GroupSettingsPanelProps) {
-  /** 面板真正挂在 DOM 上的时机（带动画：进场 + 退场） */
-  const [mounted, setMounted] = useState(false);
-  const [shown, setShown] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(() => savedPanelWidth ?? bootPref('groupSettingsWidth') ?? PANEL_WIDTH);
+  const drag = useRef<{ pointerId: number; x: number; width: number; next?: number }>();
+  const widthLimits = () => {
+    const available = wrapRef.current?.parentElement?.clientWidth ?? PANEL_MAX;
+    const max = Math.min(PANEL_MAX, window.matchMedia('(min-width: 1024px)').matches
+      ? Math.min(available, Math.max(PANEL_MIN, available - 320)) : available);
+    return [Math.min(PANEL_MIN, max), max] as const;
+  };
+  const saveWidth = (value: number) => {
+    const next = Math.max(PANEL_MIN, Math.min(PANEL_MAX, Math.round(value)));
+    savedPanelWidth = next;
+    wrapRef.current?.style.setProperty('--tc-group-settings-width', `${next}px`);
+    setWidth(next);
+    pushPrefs({ groupSettingsWidth: next });
+  };
+  const finishDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (drag.current?.pointerId !== event.pointerId) return;
+    const next = drag.current.next;
+    drag.current = undefined;
+    delete document.body.dataset.resizing;
+    delete event.currentTarget.dataset.dragging;
+    if (next !== undefined) saveWidth(next);
+  };
+  useEffect(() => () => { if (drag.current) delete document.body.dataset.resizing; }, []);
   /** Agent 备注：成员格子里显示备注优先（与通讯录、消息列表同一套规则） */
   const remarks = useAgentRemarks();
   // G-1：内容区改成滚动后，溢出要给「还有更多」的信号（A134 硬规矩：
   // Windows 的 overlay 滚动条静止时不画，被硬切的一行字读起来像渲染坏了）
   const { ref: scrollRef, overflowing: contentOverflowing } = useOverflowY<HTMLDivElement>();
 
-  // 「我在本群的昵称 / 群聊备注」：点一下变成输入框，回车或失焦保存
+  // 昵称支持回车或失焦保存。
   const [editingNickname, setEditingNickname] = useState(false);
   const [nicknameDraft, setNicknameDraft] = useState('');
-  const [editingRemark, setEditingRemark] = useState(false);
-  const [remarkDraft, setRemarkDraft] = useState('');
   const settledRef = useRef(false);
 
   const [notifyOpen, setNotifyOpen] = useState(false);
   const notifyRef = useRef<HTMLDivElement>(null);
 
   const [confirmClear, setConfirmClear] = useState(false);
-  // A224：群定时任务对话框
-  const [scheduleOpen, setScheduleOpen] = useState(false);
   const [confirmExit, setConfirmExit] = useState(false);
 
   /**
@@ -212,7 +158,6 @@ export function GroupSettingsPanel({
   };
 
   const [nickname, setNicknameState] = useState(() => (sessionId ? groupNickname(sessionId) : ''));
-  const [remark, setRemarkState] = useState(() => (sessionId ? groupRemark(sessionId) : ''));
   // A115：群头像。**订阅**而不是 useState 快照 —— 用户在别处（比如会话列表
   // 将来也放一个入口）改完，这个面板要立刻跟上；useState 只会在挂载时读一次。
   const groupAvatar = useGroupAvatar(sessionId);
@@ -238,29 +183,19 @@ export function GroupSettingsPanel({
     setGroupAvatarImage(sid, '');
   };
 
-  // ── 开 / 关与退场动画 ──
   useEffect(() => {
-    if (open) {
-      setMounted(true);
-      // 先挂载再置 shown：让浏览器有机会把初始 translate-x-full 算进去，
-      // 否则 transition 没有起点，面板会「直接出现」而不是滑进来
-      const raf = requestAnimationFrame(() => setShown(true));
-      return () => cancelAnimationFrame(raf);
-    }
-    setShown(false);
-    const t = setTimeout(() => setMounted(false), 220);
-    return () => clearTimeout(t);
+    if (open) closeRef.current?.focus({ preventScroll: true });
   }, [open]);
 
-  // Esc 关闭；打开时把焦点放到关闭按钮上，屏幕阅读器不会迷失
   useEffect(() => {
     if (!open) return;
-    closeRef.current?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (document.querySelector('dialog[open], [data-confirm-dialog], [data-avatar-crop], .clab-feature-modal, [data-kb-panel]')) return;
+      if ((e.target as Element | null)?.closest?.('.workflow-dialog')) return;
+      e.stopPropagation();
+      onClose();
+      document.querySelector<HTMLElement>('[data-chat-more]')?.focus();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
@@ -304,14 +239,15 @@ export function GroupSettingsPanel({
       if (t.closest?.('[data-chat-more]')) return;
       if (t.closest?.('[data-confirm-dialog]')) return;
       if (t.closest?.('[data-avatar-crop]')) return;
-      if (t.closest?.('[data-schedule-dialog]')) return;
+      if (t.closest?.('.clab-feature-modal')) return;
+      if (t.closest?.('dialog[open], [data-kb-panel-overlay], .workflow-dialog')) return;
       onClose();
     };
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
   }, [open, onClose]);
 
-  if (!mounted) return null;
+  if (!open) return null;
 
   const saveNickname = (save: boolean) => {
     if (settledRef.current) return;
@@ -325,28 +261,10 @@ export function GroupSettingsPanel({
     }
   };
 
-  const saveRemark = (save: boolean) => {
-    if (settledRef.current) return;
-    settledRef.current = true;
-    setEditingRemark(false);
-    if (!save) return;
-    const next = remarkDraft.trim();
-    if (sessionId && next !== remark) {
-      setGroupRemark(sessionId, next);
-      setRemarkState(next);
-    }
-  };
-
   const startEditNickname = () => {
     setNicknameDraft(nickname);
     settledRef.current = false;
     setEditingNickname(true);
-  };
-
-  const startEditRemark = () => {
-    setRemarkDraft(remark);
-    settledRef.current = false;
-    setEditingRemark(true);
   };
 
   const switchNotify = (mode: NotifyMode) => {
@@ -363,59 +281,25 @@ export function GroupSettingsPanel({
   return (
     <div
       ref={wrapRef}
-      // 宽度 = PANEL_WIDTH（G-1：260px），并且**参与布局**：
-      // 面板一开，消息区与输入框跟着收窄，和右侧成员栏是完全一样的响应行为。
-      //
-      // 早先是 portal + `fixed`，压在会话之上 —— 结果输入框被面板盖掉一截
-      // （反馈：图三的输入框应该和图四一样跟着收）。改成布局内的右栏之后，
-      // 「盖住」这件事从根上不存在了。
-      //
-      // 窄屏（< lg）成员栏本身是隐藏的，此时退回覆盖式：`absolute` 贴右缘，
-      // 不把本来就不宽的消息区再挤掉 260px。
-      className="absolute inset-y-0 right-0 z-50 shrink-0 overflow-hidden transition-[width] duration-200 ease-out lg:relative lg:inset-y-auto lg:right-auto lg:z-auto"
-      style={{
-        // 用宽度做进场/退场：宽度会推着左边的会话一起收放，
-        // 比 translate 更贴「这一栏打开了」的语义（translate 会先留一块空白）。
-        width: shown ? PANEL_WIDTH : 0,
-        pointerEvents: shown ? 'auto' : 'none',
-      }}
+      className="group-settings-wrap absolute inset-y-0 right-0 z-50 shrink-0 lg:relative lg:inset-y-auto lg:right-auto lg:z-auto"
+      style={{ '--tc-group-settings-width': `${width}px` } as CSSProperties}
       data-group-settings
-      data-open={shown ? 'true' : 'false'}
+      data-open="true"
     >
       <aside
         role="dialog"
         // 没有蒙层、也不拦背景点击 —— 所以不是 aria-modal（那会让读屏
         // 把面板以外的一切都当成不可用，与实际的交互模型不符）
         aria-label={t('groupSettings.panelAria')}
-        className="tc-glass absolute inset-y-0 right-0 flex flex-col overflow-hidden shadow-popup"
-        style={{
-          width: PANEL_WIDTH,
-          borderLeft: '1px solid var(--tc-split)',
-          // A48（反馈）：这一栏要**直角**。
-          //
-          // 早先是 A30 的「只圆左侧两角」—— 那时面板还是浮在会话之上的
-          // portal 浮层，圆角是为了让它看起来像一张浮起来的卡片。现在它是
-          // 布局内的右栏（与会话头部、成员栏同起同止），右侧贴着窗口、左侧
-          // 与消息区共用一条分栏线，圆角反而像「这块板被啃掉两个角」。
-          // 原话是「把红框这块设计成直角」。
-          //
-          // ⚠️ 不要再加回 borderTopLeftRadius —— 圆角需要 `overflow-hidden`
-          // 配合，而那个 overflow 会顺带裁掉输入区的焦点环。
-          borderRadius: 0,
-        }}
+        className="absolute inset-0 flex flex-col overflow-hidden border-l border-[var(--tc-split)] bg-[var(--tc-surface-content)] shadow-popup lg:shadow-none"
       >
-        {/* 栏头：群名 + 关闭。高度与聊天头部同值 —— 面板顶边已经对齐了
-            成员栏，栏头再对齐，两条右栏的第一条横线才会落在同一行 */}
         <div
-          className="flex shrink-0 items-center gap-2 px-4"
-          style={{ height: 'var(--tc-header-height)', borderBottom: '1px solid var(--tc-divider)' }}
+          className="flex shrink-0 items-center gap-2 border-b border-[var(--tc-divider)] px-4 py-2.5"
         >
-          <span
-            className="min-w-0 flex-1 truncate text-body font-semibold"
-            style={{ color: 'var(--td-text-color-primary)' }}
-          >
-            {title}
-          </span>
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-body font-semibold">{t('groupSettings.panelAria')}</h2>
+            <p title={title} className="truncate text-caption text-[var(--td-text-color-secondary)]">{title}</p>
+          </div>
           <button
             ref={closeRef}
             type="button"
@@ -429,8 +313,7 @@ export function GroupSettingsPanel({
           </button>
         </div>
 
-        {/* 内容区做成 flex 列：底部「定时任务」已钉到面板底边的固定栏（G-1），
-            这块滚动区自己管剩下的所有内容。`[&>*]:shrink-0` 是必须的 ——
+        {/* `[&>*]:shrink-0` 防止设置项被压缩到刚好塞进面板 ——
             flex 列默认会压缩子项来「塞进」容器，那样内容就永远不溢出、
             也就没有滚动条了。溢出时挂 `.tc-scroll-fade`（A134 硬规矩）。 */}
         <div
@@ -438,156 +321,6 @@ export function GroupSettingsPanel({
           className="tc-scroll-fade flex min-h-0 flex-1 flex-col overflow-y-auto [&>*]:shrink-0"
           data-fade={contentOverflowing ? '1' : undefined}
         >
-          {/* ── 群头像（A115；2026-11-12 加自定义图片与成员拼贴；2026-11-14 重排）──
-              放在最前面：它是这个群的「脸」，比任何一项设置都更该被看见。
-              重排（用户反馈：解释文字冗余、上传后裁切弹层在窄栏里显示不全）：
-              · 解释文字全删——「当前是什么」头像本身就在眼前，「怎么换」hover
-                遮罩已经说了；格式与 2MB 约束收进头像的悬停 title，越权输入由
-                服务端校验 + 错误提示兜底（原有链路）。
-              · 居中 88px 大头像 + 双按钮横排；纠正动作收敛为一行小链接
-                （有自定义图 → 移除图片；只有预设 → 恢复默认拼贴）。
-              · 裁切弹层 portal 到 body（见 AvatarCropDialog 顶部说明）——
-                fixed 在玻璃拟态祖先里会被困住，这是显示不全的根因。 */}
-          <Section label={t('groupSettings.avatar')} />
-          <div className="px-4 pb-3" data-group-avatar-section>
-            <AvatarCropDialog
-              file={cropFile}
-              title={t('groupAvatar.hoverChange')}
-              onCancel={() => setCropFile(null)}
-              onConfirm={dataUrl => {
-                setCropFile(null);
-                if (!sessionId) return;
-                setUploadingImage(true);
-                void uploadGroupAvatar(sessionId, dataUrl)
-                  .then(url => setGroupAvatarImage(sessionId, url))
-                  .catch(err =>
-                    MessagePlugin.error(
-                      t('groupAvatar.uploadFailed', {
-                        error: err instanceof Error ? err.message : String(err),
-                      })
-                    )
-                  )
-                  .finally(() => setUploadingImage(false));
-              }}
-            />
-            <input
-              ref={imageInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              className="hidden"
-              data-group-avatar-file
-              onChange={e => {
-                const f = e.target.files?.[0] ?? null;
-                // 清空 value：同一张图再选一次也要能触发 onChange
-                e.target.value = '';
-                if (f) setCropFile(f);
-              }}
-            />
-            <div className="flex flex-col">
-              {/* 头像：居中 88px。hover 整圆遮罩就是「怎么换」的全部说明 */}
-              <div className="flex justify-center">
-                <button
-                  type="button"
-                  onClick={() => imageInputRef.current?.click()}
-                  data-group-avatar-preview
-                  title={t('groupAvatar.uploadHint')}
-                  aria-label={t('groupAvatar.hoverChange')}
-                  className="group/av relative shrink-0 rounded-full"
-                  style={{ padding: 0, border: 'none', background: 'none', cursor: 'pointer' }}
-                >
-                  <GroupAvatar
-                    avatar={groupAvatar}
-                    image={groupAvatarImage}
-                    members={members.map(m => ({
-                      id: m.id,
-                      name: m.name,
-                      icon: m.icon,
-                      src: m.logoUrl,
-                      color: m.color,
-                    }))}
-                    size={88}
-                    title={title}
-                  />
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-0 flex items-center justify-center rounded-full text-secondary opacity-0 transition-opacity group-hover/av:opacity-100"
-                    style={{ backgroundColor: 'var(--tc-mask-soft)', color: '#fff' }}
-                  >
-                    {t('groupAvatar.hoverChange')}
-                  </span>
-                </button>
-              </div>
-              {/* G-4（ui-review）：两个动作上下堆叠全宽 —— 236→260 加宽了，
-                  但横排在窄栏里仍然拥挤，竖排后每个按钮都有完整的可点宽度 */}
-              <div className="mt-3 flex flex-col gap-2">
-                <button
-                  type="button"
-                  onClick={() => imageInputRef.current?.click()}
-                  disabled={uploadingImage}
-                  data-group-avatar-upload
-                  className="tc-btn-brand w-full"
-                >
-                  {uploadingImage ? t('groupAvatar.uploading') : t('groupAvatar.upload')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAvatarPickerOpen(v => !v)}
-                  aria-expanded={avatarPickerOpen}
-                  data-group-avatar-toggle
-                  className="tc-btn-secondary w-full"
-                >
-                  {t('groupAvatar.usePreset')}
-                </button>
-              </div>
-              {/* 纠正动作：一行居中小链接。
-                  · 有自定义图 → 「移除自定义」（覆盖层语义：图盖在预设上，先揭图）；
-                  · 有预设 → 「恢复默认（成员拼贴）」一键清空图片与预设（B7 契约）。
-                  两者都设时并存；都没有时不渲染——没有「撤销没做过的选择」的按钮。 */}
-              {(groupAvatarImage || groupAvatar) && (
-                <div className="mt-2 flex items-center justify-center gap-3">
-                  {groupAvatarImage && (
-                    <button
-                      type="button"
-                      onClick={() => sessionId && releaseImage(sessionId)}
-                      data-group-avatar-remove-image
-                      className="text-caption underline-offset-2 transition-opacity hover:opacity-80 hover:underline"
-                      style={{ color: 'var(--td-text-color-placeholder)' }}
-                    >
-                      {t('groupAvatar.remove')}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!sessionId) return;
-                      if (groupAvatarImage) releaseImage(sessionId);
-                      setGroupAvatar(sessionId, '');
-                    }}
-                    data-group-avatar-reset
-                    className="text-caption underline-offset-2 transition-opacity hover:opacity-80 hover:underline"
-                    style={{ color: 'var(--td-text-color-placeholder)' }}
-                  >
-                    {t('groupAvatar.reset')}
-                  </button>
-                </div>
-              )}
-            </div>
-            {avatarPickerOpen && (
-              <div className="mt-3">
-                <AvatarPickerGrid
-                  value={groupAvatar}
-                  onChange={id => {
-                    if (!sessionId) return;
-                    setGroupAvatar(sessionId, id);
-                    // A160 同款覆盖层语义：改选预设 = 放弃自定义图片。
-                    // 只清标记的话，服务端的引用登记会留着一张永远无人显示的图。
-                    if (groupAvatarImage) releaseImage(sessionId);
-                  }}
-                />
-              </div>
-            )}
-          </div>
-
           {/* ── 群聊成员 ──
               头像悬停出名片（A24 反馈：这里也要有）。与成员栏、通讯录
               共用同一个 AgentHoverCard —— 三处都指向同一份注册表，
@@ -624,7 +357,6 @@ export function GroupSettingsPanel({
                         icon={m.icon}
                         src={m.logoUrl}
                         color={m.color}
-                        size={34}
                         availability={m.status.availability}
                       />
                     </AgentHoverCard>
@@ -745,7 +477,6 @@ export function GroupSettingsPanel({
                         icon={a.icon}
                         src={a.logoUrl}
                         color={a.color}
-                        size={22}
                         availability={a.status.availability}
                       />
                       <span
@@ -783,9 +514,154 @@ export function GroupSettingsPanel({
             </div>
           )}
 
+          {tools && <div className="border-y border-[var(--tc-edge)] px-2 py-2">{tools}</div>}
+          <details className="px-2 py-1" data-group-profile>
+            <summary className="group-setting-row">
+              <UserRound size={16} aria-hidden="true" />
+              <span>{t('groupSettings.profile')}</span>
+              <ChevronRight size={14} aria-hidden="true" className="group-setting-chevron" />
+            </summary>
+          <Section label={t('groupSettings.avatar')} />
+          <div className="px-4 pb-3" data-group-avatar-section>
+            <AvatarCropDialog
+              file={cropFile}
+              title={t('groupAvatar.hoverChange')}
+              onCancel={() => setCropFile(null)}
+              onConfirm={dataUrl => {
+                setCropFile(null);
+                if (!sessionId) return;
+                setUploadingImage(true);
+                void uploadGroupAvatar(sessionId, dataUrl)
+                  .then(url => setGroupAvatarImage(sessionId, url))
+                  .catch(err =>
+                    MessagePlugin.error(
+                      t('groupAvatar.uploadFailed', {
+                        error: err instanceof Error ? err.message : String(err),
+                      })
+                    )
+                  )
+                  .finally(() => setUploadingImage(false));
+              }}
+            />
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden"
+              data-group-avatar-file
+              onChange={e => {
+                const f = e.target.files?.[0] ?? null;
+                // 清空 value：同一张图再选一次也要能触发 onChange
+                e.target.value = '';
+                if (f) setCropFile(f);
+              }}
+            />
+            <div className="flex flex-col">
+              {/* 点击头像可上传图片 */}
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  data-group-avatar-preview
+                  title={t('groupAvatar.uploadHint')}
+                  aria-label={t('groupAvatar.hoverChange')}
+                  className="group/av relative inline-flex shrink-0 rounded-[var(--tc-avatar-radius)]"
+                  style={{ padding: 0, border: 'none', background: 'none', cursor: 'pointer' }}
+                >
+                  <GroupAvatar
+                    avatar={groupAvatar}
+                    image={groupAvatarImage}
+                    members={members.map(m => ({
+                      id: m.id,
+                      name: m.name,
+                      icon: m.icon,
+                      src: m.logoUrl,
+                      color: m.color,
+                    }))}
+                    title={title}
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-0 flex items-center justify-center rounded-[var(--tc-avatar-radius)] text-secondary opacity-0 transition-opacity group-hover/av:opacity-100"
+                    style={{ backgroundColor: 'var(--tc-mask-soft)', color: '#fff' }}
+                  >
+                    <Pencil size={14} />
+                  </span>
+                </button>
+              </div>
+              {/* G-4（ui-review）：两个动作上下堆叠全宽 —— 236→260 加宽了，
+                  但横排在窄栏里仍然拥挤，竖排后每个按钮都有完整的可点宽度 */}
+              <div className="mt-3 flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  disabled={uploadingImage}
+                  data-group-avatar-upload
+                  className="tc-btn-brand w-full"
+                >
+                  {uploadingImage ? t('groupAvatar.uploading') : t('groupAvatar.upload')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAvatarPickerOpen(v => !v)}
+                  aria-expanded={avatarPickerOpen}
+                  data-group-avatar-toggle
+                  className="tc-btn-secondary w-full"
+                >
+                  {t('groupAvatar.usePreset')}
+                </button>
+              </div>
+              {/* 纠正动作：一行居中小链接。
+                  · 有自定义图 → 「移除自定义」（覆盖层语义：图盖在预设上，先揭图）；
+                  · 有预设 → 「恢复默认（成员拼贴）」一键清空图片与预设（B7 契约）。
+                  两者都设时并存；都没有时不渲染——没有「撤销没做过的选择」的按钮。 */}
+              {(groupAvatarImage || groupAvatar) && (
+                <div className="mt-2 flex items-center justify-center gap-3">
+                  {groupAvatarImage && (
+                    <button
+                      type="button"
+                      onClick={() => sessionId && releaseImage(sessionId)}
+                      data-group-avatar-remove-image
+                      className="text-caption underline-offset-2 transition-opacity hover:opacity-80 hover:underline"
+                      style={{ color: 'var(--td-text-color-placeholder)' }}
+                    >
+                      {t('groupAvatar.remove')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!sessionId) return;
+                      if (groupAvatarImage) releaseImage(sessionId);
+                      setGroupAvatar(sessionId, '');
+                    }}
+                    data-group-avatar-reset
+                    className="text-caption underline-offset-2 transition-opacity hover:opacity-80 hover:underline"
+                    style={{ color: 'var(--td-text-color-placeholder)' }}
+                  >
+                    {t('groupAvatar.reset')}
+                  </button>
+                </div>
+              )}
+            </div>
+            {avatarPickerOpen && (
+              <div className="mt-3">
+                <AvatarPickerGrid
+                  value={groupAvatar}
+                  onChange={id => {
+                    if (!sessionId) return;
+                    setGroupAvatar(sessionId, id);
+                    // A160 同款覆盖层语义：改选预设 = 放弃自定义图片。
+                    // 只清标记的话，服务端的引用登记会留着一张永远无人显示的图。
+                    if (groupAvatarImage) releaseImage(sessionId);
+                  }}
+                />
+              </div>
+            )}
+          </div>
+
           <Divider />
 
-          {/* ── 我在本群的昵称（G-5：下方加说明小字，与「群聊备注」区分开）── */}
           <Section label={t('groupSettings.nickname')} />
           <div className="px-4 pb-4">
             {editingNickname ? (
@@ -827,67 +703,9 @@ export function GroupSettingsPanel({
                 {nickname || t('groupSettings.nicknamePlaceholder')}
               </button>
             )}
-            {/* G-5：一行小字说明可见范围 —— 昵称与备注原来只有 placeholder，
-                用户分不清两者差在哪 */}
             <p className="tc-hint mt-1.5">{t('groupSettings.nicknameHint')}</p>
           </div>
-
-          {/* ── 群聊备注 ── */}
-          <Section label={t('groupSettings.remark')} />
-          <div className="px-4 pb-4">
-            {editingRemark ? (
-              <input
-                autoFocus
-                value={remarkDraft}
-                onChange={e => setRemarkDraft(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    saveRemark(true);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    saveRemark(false);
-                  }
-                }}
-                onBlur={() => saveRemark(true)}
-                aria-label={t('groupSettings.remark')}
-                placeholder={t('groupSettings.remarkPlaceholder')}
-                className="w-full rounded-lg px-3 py-2 text-body outline-none"
-                style={{
-                  backgroundColor: 'var(--tc-surface-raised)',
-                  border: '1px solid var(--td-brand-color)',
-                  color: 'var(--td-text-color-primary)',
-                }}
-              />
-            ) : (
-              <button
-                type="button"
-                onClick={startEditRemark}
-                data-group-remark
-                className="w-full rounded-lg px-3 py-2 text-left text-body transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                style={{
-                  backgroundColor: 'var(--tc-surface-raised)',
-                  color: remark ? 'var(--td-text-color-primary)' : 'var(--td-text-color-placeholder)',
-                }}
-              >
-                {remark || t('groupSettings.remarkPlaceholder')}
-              </button>
-            )}
-            <p className="tc-hint mt-1.5">{t('groupSettings.remarkHint')}</p>
-          </div>
-
-          <Divider />
-
-          {/* ── 置顶开关 ──
-              G-2（ui-review）：「消息免打扰」开关已删 —— 它与下面的
-              「群消息设置」下拉共用 notifyMode，是同一状态的两个控件，
-              改一处另一处跟着变。四档齐的下拉是唯一入口。 */}
-          <ToggleRow
-            label={t('groupSettings.pin')}
-            checked={pinned}
-            onToggle={() => sessionId && onTogglePin(!pinned)}
-          />
+          </details>
 
           {/* ── 群消息设置（四档下拉）──
               notifyMode 的唯一完整展示面。收进群助手/屏蔽只有下拉能给 ——
@@ -989,7 +807,7 @@ export function GroupSettingsPanel({
                 border: '1px solid var(--tc-edge-strong)',
               }}
             >
-              <Trash2 size={15} />
+              <Eraser size={15} />
               {t('groupSettings.clearHistory')}
             </button>
             <button
@@ -1008,37 +826,35 @@ export function GroupSettingsPanel({
           </div>
         </div>
 
-        {/* ── 定时任务：钉在底部固定栏（G-1）──
-            群排班是与「置顶 / 免打扰」同层的会话配置。原来它是滚动内容的一员，
-            内容一溢出就被裁一半（236px 窄栏 + 8 组内容的直接后果）。
-            它只有一个入口动作、且是这页除关闭外唯一「跳出面板」的动作 ——
-            钉在底部永远完整可见。危险操作（删记录 / 退群）仍留在滚动区深处，
-            「不能被顺手点到」的取舍（2026-10-20 反馈）不变。 */}
-        <div
-          className="shrink-0 px-4 pb-4 pt-3"
-          style={{ borderTop: '1px solid var(--tc-divider)' }}
-          data-group-schedule-section
-        >
-          <button
-            type="button"
-            onClick={() => setScheduleOpen(true)}
-            data-group-schedule
-            className="tc-btn-secondary w-full"
-          >
-            <CalendarClock size={15} />
-            {t('chat.schedule')}
-          </button>
-        </div>
       </aside>
-
-      {/* A224：群定时任务。与单聊共用同一个对话框（管理的是同一个会话的任务） */}
-      {sessionId && (
-        <ScheduleDialog
-          open={scheduleOpen}
-          session={{ id: sessionId, title, kind: 'group' }}
-          onClose={() => setScheduleOpen(false)}
-        />
-      )}
+      <div className="group-settings-resizer" role="separator" aria-orientation="vertical"
+        aria-label={t('groupSettings.resize')} title={t('groupSettings.resize')}
+        aria-valuemin={PANEL_MIN} aria-valuemax={PANEL_MAX} aria-valuenow={width} tabIndex={0}
+        onPointerDown={event => {
+          if (event.button !== 0 || drag.current) return;
+          event.preventDefault();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          drag.current = { pointerId: event.pointerId, x: event.clientX, width: wrapRef.current?.clientWidth ?? width };
+          document.body.dataset.resizing = '1';
+          event.currentTarget.dataset.dragging = '1';
+        }}
+        onPointerMove={event => {
+          const active = drag.current;
+          if (!active || active.pointerId !== event.pointerId) return;
+          const [min, max] = widthLimits();
+          active.next = Math.max(min, Math.min(max, active.width + active.x - event.clientX));
+          wrapRef.current?.style.setProperty('--tc-group-settings-width', `${active.next}px`);
+        }}
+        onPointerUp={finishDrag} onPointerCancel={finishDrag} onLostPointerCapture={finishDrag}
+        onDoubleClick={() => saveWidth(PANEL_WIDTH)}
+        onKeyDown={event => {
+          const [min, max] = widthLimits();
+          const next = paneWidthFromKey(event.key, wrapRef.current?.clientWidth ?? width, min, max, 'right');
+          if (next === undefined) return;
+          event.preventDefault();
+          saveWidth(next);
+        }}
+      />
 
       {/* 两个确认框都不可恢复，各过一次。删除记录是「普通危险」，
           退出群聊是全红实心 —— 档位要比删除记录更高 */}
@@ -1092,51 +908,6 @@ function Section({ label, count }: { label: string; count?: number }) {
 
 function Divider() {
   return <div className="my-1 h-px" style={{ backgroundColor: 'var(--tc-divider)' }} />;
-}
-
-/** 一行「标签 + 开关」。开启态用主题品牌色实心 */
-function ToggleRow({
-  label,
-  checked,
-  onToggle,
-}: {
-  label: string;
-  checked: boolean;
-  onToggle: () => void;
-}) {
-  return (
-    <div className="flex items-center justify-between px-4 py-3">
-      <span className="text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-        {label}
-      </span>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-label={label}
-        onClick={onToggle}
-        className="relative h-[22px] w-[40px] shrink-0 rounded-full transition-colors duration-150"
-        style={{
-          backgroundColor: checked ? 'var(--td-brand-color)' : 'var(--tc-hover-chrome)',
-          // A115 续：未选中态的轮廓走 --tc-edge-strong（7% 墨）—— 开关是
-          // 控件，轮廓要比内容卡片明确一档；原来的 10% 在 22px 的小开关
-          // 上太抢。
-          border: checked ? 'none' : '1px solid var(--tc-edge-strong)',
-        }}
-      >
-        <span
-          className="absolute top-1/2 block rounded-full bg-white shadow-sm transition-all duration-150"
-          style={{
-            width: 18,
-            height: 18,
-            left: checked ? 20 : 1,
-            transform: 'translateY(-50%)',
-            backgroundColor: checked ? '#fff' : 'var(--td-bg-color-container)',
-          }}
-        />
-      </button>
-    </div>
-  );
 }
 
 /** 面板宽度。导出它，好让测试脚本与将来的窄屏适配共用同一个数 */

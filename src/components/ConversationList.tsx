@@ -1,28 +1,25 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  BookOpenText,
   Plus,
   Search,
-  Trash2,
   Pin,
-  PinOff,
-  Bell,
   BellOff,
-  Copy,
-  MailOpen,
-  Mail,
-  Users,
-  UserPlus,
+  MessagesSquare,
+  RefreshCw,
   Download,
-  PencilLine,
+  SquarePen,
 } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
+import { ClabAvatar } from './ClabAvatar';
 import { AgentHoverCard } from './AgentHoverCard';
 import { ParticleStatusOrb } from './ParticleStatusOrb';
 import { GroupAvatar, groupAvatarMembersOf } from './UserAvatar';
-import { ContextMenu } from './ContextMenu';
-import { ConfirmDialog } from './ConfirmDialog';
-import { RemarkDialog } from './RemarkDialog';
-import { NewGroupDialog } from './NewGroupDialog';
+import type { ConversationMenuTrigger, LocalConversation, LocalConversationPatch } from './ConversationActions';
+import { ConversationRowActions } from './ConversationRowActions';
+import { chatFailureOf } from '../utils/chatFailure';
+import { NewGroupDialog, type CreateGroup } from './NewGroupDialog';
 import { MENU_ITEM_CLASS } from './menuItem';
 import {
   SEARCH_PILL_CLASS,
@@ -33,17 +30,33 @@ import {
 } from './columnHeader';
 import {
   useSessionFlags,
-  toggleMuted,
   setManuallyUnread,
-  setGroupRemark,
 } from '../sessionFlags';
-import { useAgentRemarks, setAgentRemark } from '../agentRemarks';
-import { countFor, usePermissionSnapshot } from '../permissions/permissionStore';
+import { useAgentRemarks } from '../agentRemarks';
+import { usePermissionSnapshot, type PendingPermission } from '../permissions/permissionStore';
 import { permissionWaitingDetail } from './PermissionCard';
 import { useTranslation } from '../i18n';
 import { agentStatusViewOf, availabilityLabelOf, type RegisteredAgent, type Session } from '../types';
+import { isAutoSessionTitle } from '../../shared/session-title';
+import { api } from '../api';
+import { conversationAgent, conversationAgentLabel, matchesConversationProject } from '../../shared/conversation-agent';
+import { ConversationFilterChips, ConversationFilters, type ConversationScope } from './ConversationFilters';
+import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
 
 const LAST_READ_KEY = 'clab:lastRead';
+const ARCHIVE_LIST_PAGE_SIZE = 30;
+const CONVERSATION_VIEWS = [
+  { id: 'chats', label: 'nav.chats' },
+  { id: 'local', label: 'chat.history.local' },
+  { id: 'archived', label: 'chat.history.archived' },
+] as const;
+type ConversationView = (typeof CONVERSATION_VIEWS)[number]['id'];
+const TASK_SECTIONS = [
+  'chat.tasks.approval',
+  'chat.tasks.running',
+  'chat.tasks.pinned',
+  'chat.tasks.recent',
+] as const;
 
 /**
  * 「正在跑」角标的 Canvas 实例预算（2026-11-18 粒子状态行落地）。
@@ -80,6 +93,12 @@ export function markSessionRead(sessionId: string): void {
 interface ConversationListProps {
   sessions: Session[];
   currentSessionId: string | null;
+  authRequired?: boolean;
+  selectedArchiveKey: string | null;
+  libraryRevision: number;
+  initialScope?: ConversationScope;
+  initialQuery?: string;
+  onBackToProject?: () => void;
   /**
    * 正在跑的会话 id（a142 的 runningIds，useChat 按「每会话一轮」记录）。
    * 命中的会话在预览行首挂一颗 16px 星轨粒子环角标（2026-11-19 降噪改版），
@@ -87,110 +106,216 @@ interface ConversationListProps {
    */
   runningIds: string[];
   getAgent: (id: string | undefined) => RegisteredAgent | undefined;
+  onNewTask: () => void;
+  onOpenSchedules: () => void;
+  onOpenKnowledgeSearch: (scope: ConversationScope, query: string) => void;
+  onOpenLocalConversation: (key: string) => void;
+  onCloseLocalConversation: () => void;
   /** 点「+」菜单里的「重新探测」：去通讯录（那里才是发现 / 探测 Agent 的地方） */
   onAddContacts: () => void;
   onSelect: (sessionId: string) => void;
-  onDelete: (sessionId: string) => void;
-  /** 置顶 / 取消置顶 */
-  onTogglePin: (sessionId: string, pinned: boolean) => void;
-  /** 导出为 Markdown */
-  onExport?: (sessionId: string) => void;
+  onConversationMenu: ConversationMenuTrigger;
+  onPinConversation: (id: string, pinned: boolean) => Promise<unknown>;
+  onArchiveConversation: (id: string, archived: boolean) => Promise<unknown>;
+  onUpdateLocal: (key: string, patch: LocalConversationPatch) => Promise<unknown>;
   /** 窄屏单栏模式：铺满整宽、不要右边线 */
   compact?: boolean;
+  hidden?: boolean;
   /** 「发起群聊」弹窗的成员池：通讯录里的全部 Agent */
   agents: RegisteredAgent[];
   /** 「发起群聊」弹窗里「选择一个已有群」的数据源 */
   groups: Session[];
   /** 建群：把勾选到的成员 id 交给上层（与通讯录建群同一条路径） */
-  onCreateGroup: (agentIds: string[]) => void;
+  onCreateGroup: CreateGroup;
   /** 建群弹窗里点已有群：直接进那个群 */
   onSelectGroup: (sessionId: string) => void;
 }
 
-/**
- * 会话列表 —— 社交应用里的「消息」页。
- *
- * 与工具型界面的关键差别：一对一会话的主标题是**联系人的名字**（Agent 名），
- * 而不是从第一条消息截出来的会话标题。会话标题降级为副信息，
- * 只在标题确实提供额外信息（用户改过名）时才显示。
- */
+/** 按需处理的状态优先，每个会话只出现在一个分区。 */
 export function ConversationList({
   sessions,
   currentSessionId,
+  authRequired = false,
+  selectedArchiveKey,
+  libraryRevision,
+  initialScope = { agent: '', project: '' },
+  initialQuery = '',
+  onBackToProject,
   runningIds,
   getAgent,
+  onNewTask,
+  onOpenSchedules,
+  onOpenKnowledgeSearch,
+  onOpenLocalConversation,
+  onCloseLocalConversation,
   onAddContacts,
   onSelect,
-  onDelete,
-  onTogglePin,
-  onExport,
+  onConversationMenu,
+  onPinConversation,
+  onArchiveConversation,
+  onUpdateLocal,
   compact = false,
+  hidden = false,
   agents,
   groups,
   onCreateGroup,
   onSelectGroup,
 }: ConversationListProps) {
-  const [keyword, setKeyword] = useState('');
+  const [keyword, setKeyword] = useState(initialQuery);
+  const [scope, setScope] = useState(initialScope);
+  const [view, setView] = useState<ConversationView>(selectedArchiveKey ? 'local' : 'chats');
+  const showArchived = view === 'archived';
+  const showLocalHistory = view === 'local';
+  const archivedQuery = showLocalHistory ? undefined : showArchived ? '1' : '0';
+  const selectedIsArchived = sessions.some(session => session.id === currentSessionId && session.archivedAt);
+  const hasActiveSessions = sessions.some(session => !session.archivedAt);
+  useEffect(() => {
+    if (currentSessionId) setView(selectedIsArchived ? 'archived' : 'chats');
+  }, [selectedIsArchived, currentSessionId]);
+  const [dimensions, setDimensions] = useState<{ view: ConversationView; agents: string[]; projects: string[] }>();
+  const filterOptions = dimensions?.view === view ? dimensions : undefined;
+  const query = keyword.trim();
+  const hasFilters = Boolean(query || scope.agent || scope.project);
+  const resultKey = JSON.stringify([view, query, scope.agent, scope.project]);
+  const [localResults, setLocalResults] = useState<{
+    key: string; rows: LocalConversation[]; offset: number; hasMore: boolean; pending: boolean; error: string | null;
+  } | null>(null);
+  const archiveRequest = useRef<AbortController | null>(null);
+  const results = localResults?.key === resultKey ? localResults : null;
+  const localConversations = results?.rows ?? [];
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [archiveRevision, setArchiveRevision] = useState(0);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    const path = archivedQuery === undefined ? '/api/library/stats' : `/api/library/stats?archived=${archivedQuery}`;
+    void api.get(path, { signal: abort.signal }).then(async res => {
+      if (!res.ok) return;
+      const stats = await res.json();
+      if (!abort.signal.aborted) setDimensions({
+        view,
+        agents: (stats.byAgent ?? []).map((row: { agent: string }) => row.agent),
+        projects: (stats.projects ?? []).map((row: { project_dir: string }) => row.project_dir),
+      });
+    }).catch(() => {});
+    return () => abort.abort();
+  }, [archiveRevision, libraryRevision, view, archivedQuery]);
+
+  const loadArchivePage = useCallback(async (offset: number) => {
+    archiveRequest.current?.abort();
+    const abort = new AbortController();
+    archiveRequest.current = abort;
+    const existingRows = (previous: typeof localResults) => offset > 0 && previous?.key === resultKey ? previous.rows : [];
+    setLocalResults(previous => ({
+      key: resultKey, rows: existingRows(previous), offset, hasMore: false, pending: true, error: null,
+    }));
+    try {
+      const params = new URLSearchParams({ archive: '1',
+        limit: String(ARCHIVE_LIST_PAGE_SIZE + 1), offset: String(offset) });
+      if (archivedQuery !== undefined) params.set('archived', archivedQuery);
+      if (scope.agent) params.set('agent', scope.agent);
+      if (scope.project) params.set('project', scope.project);
+      if (query) { params.set('q', query); params.set('searchMessages', '1'); }
+      const response = await api.get(`/api/library/conversations?${params}`, { signal: abort.signal });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.error || '读取本机会话失败');
+      const page: LocalConversation[] = Array.isArray(result.conversations) ? result.conversations : [];
+      const nextRows = page.slice(0, ARCHIVE_LIST_PAGE_SIZE)
+        .filter(row => archivedQuery === undefined || (archivedQuery === '1' ? row.archived !== 0 : row.archived === 0));
+      if (abort.signal.aborted) return;
+      setLocalResults(previous => ({
+        key: resultKey,
+        rows: [...new Map([...existingRows(previous), ...nextRows].map(row => [row.conv_key, row])).values()],
+        offset: offset + Math.min(page.length, ARCHIVE_LIST_PAGE_SIZE),
+        hasMore: page.length > ARCHIVE_LIST_PAGE_SIZE,
+        pending: false,
+        error: null,
+      }));
+    } catch (err) {
+      if (abort.signal.aborted) return;
+      setLocalResults(previous => ({
+        key: resultKey,
+        rows: existingRows(previous),
+        offset,
+        hasMore: false,
+        pending: false,
+        error: err instanceof Error ? err.message : '读取本机会话失败',
+      }));
+    }
+  }, [query, scope.agent, scope.project, resultKey, archivedQuery]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => void loadArchivePage(0), query ? 250 : 0);
+    return () => { clearTimeout(timer); archiveRequest.current?.abort(); };
+  }, [query, loadArchivePage, archiveRevision, libraryRevision]);
+
+  const importLocalConversations = async () => {
+    setSyncing(true);
+    setSyncError(null);
+    try {
+      const response = await api.post('/api/library/sync?conversations=1');
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || '导入本机会话失败');
+      setArchiveRevision(value => value + 1);
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : '导入本机会话失败');
+    } finally {
+      setSyncing(false);
+    }
+  };
   /** 「+」的下拉菜单是否打开（发起群聊 / 重新探测） */
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   /** 发起群聊弹窗是否打开 */
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
-  /** 右键菜单：位置来自指针坐标，targetId 是它指向的那一行 */
-  const [menu, setMenu] = useState<{ targetId: string; x: number; y: number } | null>(null);
-  /** 待确认删除的会话（null = 没有对话框） */
-  const [confirmDelete, setConfirmDelete] = useState<{ id: string; name: string } | null>(null);
-
-  const lastRead = useMemo(() => readLastReadMap(), [sessions, currentSessionId]);
   /** 免打扰 / 手动标记未读（本地标记，见 sessionFlags.ts） */
   const flags = useSessionFlags();
+  const lastRead = useMemo(() => readLastReadMap(), [sessions, currentSessionId, flags]);
   const { t } = useTranslation();
-  // A132：「等授权」角标。**必须调这个 hook** —— `countFor()` 只是普通函数，
-  // 光调它组件不会订阅 store，角标会永久停在旧值（切走会话前是 0 就永远是 0）。
-  // 2026-11-18（P-5）：预览也吃同一份快照 —— 有待授权的会话不再显示「还没有消息」，
-  // 改为「等待授权：{工具} {命令/路径}」，切走的会话正卡在哪一步一眼可见。
   const permissionItems = usePermissionSnapshot().items;
   /** Agent 备注（本地别名，见 agentRemarks.ts） */
   const remarks = useAgentRemarks();
-  /** 正在改备注的那一行（null = 没开弹窗） */
-  const [remarkTarget, setRemarkTarget] = useState<{
-    sessionId: string;
-    agentId?: string;
-    name: string;
-    value: string;
-  } | null>(null);
-
-  /** 把会话整理成 IM 条目 */
   const items = useMemo(() => {
+    if (showLocalHistory) return [];
+    const keywordText = keyword.trim().toLocaleLowerCase();
+    const running = new Set(runningIds);
+    const waitingBySession = new Map<string, PendingPermission>();
+    for (const item of permissionItems) {
+      if (item.state !== 'pending') continue;
+      const previous = waitingBySession.get(item.sessionId);
+      if (!previous || item.receivedAt < previous.receivedAt) waitingBySession.set(item.sessionId, item);
+    }
+
     return sessions
+      .filter(session => Boolean(session.archivedAt) === showArchived)
       .map(session => {
         const agent = getAgent(session.agentId);
         const lastMessage = session.messages[session.messages.length - 1];
         const lastAt = lastMessage?.timestamp
           ? new Date(lastMessage.timestamp)
-          : session.createdAt;
+          : (session.updatedAt ?? session.createdAt);
 
-        // 一对一会话：显示联系人名。
-        // 群聊：优先会话标题，没起名就拼成员名 —— 之前这里直接退到「新对话」，
-        // 于是消息列表里每个没起名的群都叫「新对话」，完全分不出是哪个群。
-        //
-        // 备注**替换**显示名：一对一路由 agentId 取备注，
-        // 群聊取群聊备注。用户写备注的目的就是不想再看到原名。
         const memberNames = (session.agentIds ?? [])
           .map(id => getAgent(id)?.name)
-          .filter(Boolean) as string[];
+          .filter(Boolean);
         const displayName =
           session.kind === 'group'
             ? flags[session.id]?.remark || session.title || memberNames.join('、') || '群聊'
-            : remarks[session.agentId ?? ''] || agent?.name || session.title || '新对话';
-        // P-5：这条会话有挂着等人批的授权吗？取先到的那条（与审批卡「先来先批」
-        // 同一顺序），预览写成「等待授权：编辑文件 demo-shop/README.md」——
-        // 角标说「要你动手」，预览说「动什么」。没有待授权才回落到消息预览。
-        const waiting = permissionItems
-          .filter(it => it.sessionId === session.id && it.state === 'pending')
-          .sort((a, b) => a.receivedAt - b.receivedAt)[0];
+            : remarks[session.agentId ?? ''] || agent?.name || t('chat.newSession');
+        const title = session.id === ASSISTANT_SESSION_ID ? session.title || ASSISTANT_SESSION_TITLE
+          : session.kind === 'group' || isAutoSessionTitle(session.title) || session.title === agent?.name
+            ? displayName : session.title;
+        const waiting = waitingBySession.get(session.id);
+        const isRunning = running.has(session.id);
+        const section = showArchived ? 5 : waiting ? 0 : isRunning ? 1 : session.pinned ? 2 : session.sidebarSection ? 3 : 4;
+        const sectionName = section === 3 ? session.sidebarSection : undefined;
+        const failure = lastMessage && chatFailureOf(lastMessage);
+        const lastContent = lastMessage?.content?.trim() ?? '';
         const preview = waiting
           ? t('permission.list.waiting', { detail: permissionWaitingDetail(waiting.request) })
-          : lastMessage?.content?.trim() || '还没有消息';
+          : failure
+            ? t(failure.kind === 'auth' ? (agent?.kind === 'http' || agent?.apiKeyOnly ? 'status.needs-key' : 'status.needs-auth') : 'chat.error.callFailed')
+            : lastContent === title.trim() ? '' : lastContent;
 
         const muted = !!flags[session.id]?.muted;
         const readAt = lastRead[session.id];
@@ -201,101 +326,66 @@ export function ConversationList({
             session.messages.length > 0 &&
             (!readAt || new Date(readAt) < lastAt));
 
-        return { session, agent, displayName, preview, lastAt, unread, muted };
+        return { session, agent, displayName, title, preview, lastAt, unread, muted, waiting, isRunning, section, sectionName };
       })
-      .filter(({ displayName, preview }) =>
-        keyword
-          ? displayName.toLowerCase().includes(keyword.toLowerCase()) ||
-            preview.toLowerCase().includes(keyword.toLowerCase())
-          : true
-      )
-      .sort((a, b) => {
-        // 置顶的永远在最前，与最近活跃时间无关 —— 这正是「置顶」的意思。
-        // 两个都置顶或都不置顶时，才退回按时间倒序。
-        const pinA = a.session.pinned ? 1 : 0;
-        const pinB = b.session.pinned ? 1 : 0;
-        if (pinA !== pinB) return pinB - pinA;
-        return b.lastAt.getTime() - a.lastAt.getTime();
-      });
-  }, [sessions, getAgent, lastRead, currentSessionId, keyword, flags, remarks, permissionItems, t]);
+      .filter(({ title, displayName, preview, agent, session }) => {
+        const ids = session.agentIds?.length ? session.agentIds : [session.agentId];
+        return (!scope.agent || ids.some(id => conversationAgent(id) === scope.agent)) &&
+          matchesConversationProject(scope.project, session.cwd) &&
+          [title, displayName, preview, agent?.name, session.title].some(text => text?.toLocaleLowerCase().includes(keywordText));
+      })
+      .sort((a, b) => showArchived
+        ? (b.session.archivedAt ?? '').localeCompare(a.session.archivedAt ?? '')
+        : a.section - b.section || (a.sectionName ?? '').localeCompare(b.sectionName ?? '') || b.lastAt.getTime() - a.lastAt.getTime());
+  }, [sessions, getAgent, lastRead, currentSessionId, keyword, flags, remarks, permissionItems, runningIds, t, scope, showArchived, showLocalHistory]);
 
   /** 本屏吃到 Canvas 预算的「正在跑」会话（见上方 CANVAS_ORB_BUDGET 注释） */
   const canvasOrbIds = (() => {
     const ids = new Set<string>();
     for (const item of items) {
       if (ids.size >= CANVAS_ORB_BUDGET) break;
-      if (runningIds.includes(item.session.id)) ids.add(item.session.id);
+      if (item.isRunning && !item.waiting) ids.add(item.session.id);
     }
     return ids;
   })();
 
   return (
     <div
-      className={`flex flex-col ${compact ? 'w-full' : 'shrink-0'}`}
+      data-conversation-panel
+      className={`${hidden ? 'hidden' : 'flex'} flex-col ${compact ? 'w-full' : 'shrink-0'}`}
       style={{
-        // 框架面：与导航条、标题栏同色（见 index.css 的 --tc-surface-chrome）
         backgroundColor: 'var(--tc-surface-chrome)',
-        // 宽度走令牌（--tc-sidebar-width）：通讯录用同一个值，切栏不跳宽
         width: compact ? undefined : 'var(--tc-sidebar-width)',
-        // A103：微圆角。父级容器有 6px 内缩 + 6px 缝，四个角都看得见。
-        //
-        // 原来这里挂着 `tc-split-hairline`（右缘一条 1px 渐隐线）—— A26 加它是
-        // 为了在两栏**紧贴**时交代边界。现在边界由缝与圆角承担，那条线只会
-        // 在圆角卡片右侧再画一道多余的竖痕，故移除（该类已无使用者）。
         borderRadius: 'var(--tc-column-radius)',
       }}
     >
-      {/*
-        顶部：搜索框 + 新建会话。没有标题行。
-
-        之前这里是 PanelHeader（「消息」+「N 个会话」+ 右侧 +），搜索框被挤到
-        列表区里 sticky 吸顶 —— 一个栏头要同时装标题、计数、按钮和搜索框，
-        结果搜索框只能缩成一个 32px 的小格子。现在标题与计数都去掉：
-        会话栏里排着的就是会话，「这是消息页」「有 12 个会话」都是用户
-        一眼就看得见的事，标题只是在重复。
-
-        省下的高度全部给搜索框，它变成栏头的一等公民；新建按钮挪到它右边，
-        **两者同高（h-9）同圆角（全圆）** —— 高度差 1px 都会在 52px 的行里
-        显出一条毛边。
-
-        整行高度 = py-2 (8+8) + h-9 (36) = 52px，与聊天头部（PanelHeader
-        compact 的 52px）齐平，两栏的底边线在顶部连成一条直线。
-        用 <header> 而不是 <div>：它是这一栏的栏头，语义上就该是 header
-        （打靶脚本也靠 `document.querySelectorAll('header')` 的下标定位它）。
-      */}
       <header
-        className={`${SEARCH_ROW_CLASS} shrink-0`}
+        className={`${SEARCH_ROW_CLASS} relative shrink-0`}
         style={{
           backgroundColor: 'var(--tc-surface-chrome)',
           borderBottom: '1px solid var(--tc-divider)',
-          // A110：栏头必须自己带顶部圆角。
-          //
-          // 这一栏的父容器有 `border-radius: var(--tc-column-radius)`，但父级
-          // `overflow` 是默认的 visible —— 它不裁剪子元素。而栏头从父容器的
-          // 左上角起、铺满整个栏宽、底色又不透明，于是它那两个**直角**正好
-          // 盖在父容器的圆角上，把圆角「填平」了：量出来父级 radius 是 8px，
-          // 屏幕上看到的却是直角。
-          //
-          // 导航条（NavRail）没这个毛病，因为它的子元素是按钮、不铺满，
-          // 圆角自然露得出来 —— 这正是「左一栏是圆的、左二栏是方的」观感来源。
-          //
-          // 不给父容器加 `overflow: hidden`：会话栏里有绝对定位的「新建」菜单
-          // 和右键菜单，一旦裁剪就会被切掉（菜单 `top-full` 正好在栏头下沿之外）。
           borderRadius: 'var(--tc-column-radius) var(--tc-column-radius) 0 0',
         }}
       >
-        {/* A84：底色收进 SEARCH_PILL_CLASS（常态透明、hover/聚焦才浮现）。
-            原先这里内联一块 `--tc-surface-raised` 常驻圆块，视觉上就是压在
-            栏头浅底上的一块浅白补丁，放大镜本身反而不显眼。 */}
-        <div className={SEARCH_PILL_CLASS}>
-          <Search size={SEARCH_ICON_SIZE} style={{ color: 'var(--td-text-color-placeholder)' }} />
+        {onBackToProject && (
+          <button type="button" onClick={onBackToProject} title="返回项目" aria-label="返回项目"
+            className="grid size-8 shrink-0 place-items-center rounded-md text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
+            <ArrowLeft size={16} aria-hidden="true" />
+          </button>
+        )}
+        <div className={`tc-sidebar-search ${SEARCH_PILL_CLASS} !gap-1.5 !pr-1`}>
+          <Search size={SEARCH_ICON_SIZE} className="shrink-0" style={{ color: 'var(--td-text-color-placeholder)' }} />
           <input
             value={keyword}
             onChange={e => setKeyword(e.target.value)}
-            placeholder="搜索会话"
-            className="w-full bg-transparent text-body outline-none"
+            placeholder={t('chat.tasks.search')}
+            aria-label={t('chat.tasks.search')}
+            className="min-w-0 flex-1 bg-transparent text-body-lg leading-[22px] outline-none"
             style={{ color: 'var(--td-text-color-primary)' }}
           />
+          <ConversationFilters scope={scope} onChange={setScope}
+            agents={[...(filterOptions?.agents ?? []), ...sessions.flatMap(session => (session.agentIds?.length ? session.agentIds : [session.agentId]).map(id => conversationAgent(id)))]}
+            projects={[...(filterOptions?.projects ?? []), ...sessions.map(session => session.cwd ?? '')]} />
         </div>
         {/* A45：这个「+」不再直接跳到新对话页，而是先出菜单（发起群聊 /
             重新探测）—— 需求「点加号弹窗，再选发起群聊」。
@@ -327,14 +417,31 @@ export function ConversationList({
                   type="button"
                   onClick={() => {
                     setAddMenuOpen(false);
+                    setView('chats');
+                    onNewTask();
+                  }}
+                  className={MENU_ITEM_CLASS}
+                  style={{ color: 'var(--td-text-color-primary)' }}
+                >
+                  <SquarePen size={14} />
+                  {t('chat.newSession')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddMenuOpen(false);
                     setGroupDialogOpen(true);
                   }}
                   className={MENU_ITEM_CLASS}
                   style={{ color: 'var(--td-text-color-primary)' }}
                   data-start-group
                 >
-                  <Users size={14} />
+                  <MessagesSquare size={14} />
                   发起群聊
+                </button>
+                <button type="button" className={MENU_ITEM_CLASS}
+                  onClick={() => { setAddMenuOpen(false); onOpenSchedules(); }}>
+                  {t('sched.title')}
                 </button>
                 <button
                   type="button"
@@ -346,18 +453,58 @@ export function ConversationList({
                   style={{ color: 'var(--td-text-color-primary)' }}
                   data-add-contacts
                 >
-                  <UserPlus size={14} />
+                  <RefreshCw size={14} />
                   重新探测
+                </button>
+                <button type="button" className={MENU_ITEM_CLASS}
+                  onClick={() => { setAddMenuOpen(false); onOpenKnowledgeSearch(scope, query); }}>
+                  <BookOpenText size={14} /> 知识检索
                 </button>
               </div>
             </>
           )}
         </div>
       </header>
+      <div role="group" aria-label={t('chat.history.views')}
+        className="flex shrink-0 items-center gap-1 px-3 py-2">
+        {CONVERSATION_VIEWS.map(({ id, label }) => (
+          <button type="button" key={id} aria-pressed={view === id}
+            onClick={() => {
+              if (id === view) return;
+              if (selectedArchiveKey) onCloseLocalConversation();
+              setView(id);
+            }}
+            className={`min-h-8 flex-1 rounded-md px-1.5 py-1 text-caption transition-colors ${view === id
+              ? 'bg-[var(--tc-fill-selected)] font-medium text-[var(--td-text-color-primary)]'
+              : 'text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-fill-hover)]'}`}>
+            {t(label)}
+          </button>
+        ))}
+      </div>
+      <ConversationFilterChips scope={scope} onChange={setScope} />
+      {showLocalHistory && (
+        <div className="flex shrink-0 px-3 pb-1">
+          <button type="button" disabled={syncing} onClick={() => void importLocalConversations()}
+            className="flex min-h-8 items-center gap-1.5 rounded-md px-2 py-1 text-caption font-medium text-[var(--td-text-color-primary)] ring-1 ring-inset ring-[var(--tc-divider)] hover:bg-[var(--tc-fill-hover)] disabled:opacity-60">
+            <Download size={14} aria-hidden="true" />
+            {t(syncing ? 'chat.history.importing' : 'chat.history.import')}
+          </button>
+        </div>
+      )}
 
       {/* 列表。搜索框已在栏头里，这里不再需要 sticky 那一层 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-1">
-        {items.length === 0 ? (
+        {syncing && <p role="status" className="sr-only">{t('chat.history.importing')}</p>}
+        {syncError && <p role="alert" className="mx-2.5 my-2 text-caption text-[var(--td-error-color)]">{syncError}</p>}
+        {showArchived && items.length === 0 && localConversations.length === 0 && results && !results.pending && !results.error && <p className="mx-2.5 my-3 text-body text-[var(--td-text-color-secondary)]">
+          {hasFilters ? '没有匹配的归档会话' : '没有已归档的会话'}
+        </p>}
+        {showLocalHistory && localConversations.length === 0 && results && !results.pending && !results.error && !syncing && (
+          <p className="mx-2.5 my-3 text-body text-[var(--td-text-color-secondary)]">
+            {t(hasFilters ? 'chat.history.noMatches' : 'chat.history.importHint')}
+          </p>
+        )}
+        {items.length === 0 ? (view === 'chats' && localConversations.length === 0 && results && !results.pending && !results.error && (
           <div
             className="mx-1 mt-3 rounded-xl border px-4 py-6 text-center"
             style={{
@@ -365,296 +512,249 @@ export function ConversationList({
               backgroundColor: 'var(--td-bg-color-container)',
             }}
           >
-            <span className="tc-eyebrow">CLAB / CHATS</span>
             <p
-              className="mt-2 text-body-lg font-medium"
+              className="text-body-lg font-medium"
               style={{ color: 'var(--td-text-color-primary)' }}
             >
-              {sessions.length === 0 ? '还没有会话' : '没有匹配的会话'}
+              {t(!hasActiveSessions ? 'chat.tasks.empty' : 'chat.tasks.noResults')}
             </p>
             <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {sessions.length === 0 ? '点右上角 +，从通讯录里找人聊聊' : '换个关键词试试'}
+              {t(!hasActiveSessions ? 'chat.tasks.emptyHint' : 'chat.tasks.searchHint')}
             </p>
           </div>
+        )
         ) : (
-          items.map(({ session, agent, displayName, preview, lastAt, unread, muted }) => {
+          items.map(({ session, agent, displayName, title, preview, lastAt, unread, muted, waiting, isRunning, section, sectionName }, index) => {
             const isActive = session.id === currentSessionId;
+            const agentLabel = displayName === title ? '' : displayName;
+            const previewText = preview === title ? '' : preview;
             return (
-              <div
-                key={session.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  // 点开即清掉「手动未读」标记，否则红点会一直挂着
-                  setManuallyUnread(session.id, false);
-                  markSessionRead(session.id);
-                  onSelect(session.id);
-                }}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') onSelect(session.id);
-                }}
-                // 会话操作（置顶 / 删除）收进右键菜单。
-                // 原先删除按钮在悬停时浮现在行右上角，会压住时间戳和未读点，
-                // 而且鼠标扫过列表时一直在闪 —— 一个不可逆的破坏性操作，
-                // 不该靠「碰巧划过」触发。
-                onContextMenu={e => {
-                  e.preventDefault();
-                  setMenu({ targetId: session.id, x: e.clientX, y: e.clientY });
-                }}
-                className={`tc-list-item group relative mb-0.5 flex cursor-pointer items-center gap-2.5 px-2.5 py-2.5${isActive ? ' is-active' : ''}`}
-                // A132：给列表项一个稳定锚点。以前只能靠 `.tc-list-item` 序号选，
-                // 排序一变断言就指向别的会话 —— 那种「点了但不是它」的假绿最难查。
-                data-conversation-item={session.id}
-              >
-                {/* 头像悬停出名片：扫列表时想确认「这是谁」不必点进会话。
-                    未注册的 Agent（后端已下线）没有资料可看，就不挂名片。 */}
-                {session.kind === 'group' ? (
-                  // 群聊没有单一 Agent。A115：换成 GroupAvatar；2026-11-12 起
-                  // 渲染链是 自定义图片 > 预设 > 成员拼贴（前 4 位）> 兜底图标，
-                  // 图片与预设读 sessionFlags，成员按 agentIds 反查注册表。
-                  <GroupAvatar
-                    avatar={flags[session.id]?.avatar}
-                    image={flags[session.id]?.avatarImage}
-                    members={groupAvatarMembersOf(session.agentIds, getAgent)}
-                    size={42}
-                  />
-                ) : agent ? (
-                  <AgentHoverCard agent={agent}>
-                    <AgentAvatar
-                      id={agent.id}
-                      name={displayName}
-                      icon={agent.icon}
-                      src={agent.logoUrl}
-                      color={agent.color}
-                      availability={agent.status.availability}
-                      size={42}
-                    />
-                  </AgentHoverCard>
-                ) : (
-                  <AgentAvatar
-                    id={session.id}
-                    name={displayName}
-                    availability={undefined}
-                    size={42}
-                  />
+              <Fragment key={session.id}>
+                {(items[index - 1]?.section !== section || items[index - 1]?.sectionName !== sectionName) && (
+                  <h2 className="tc-task-section" data-task-section={section === 4 ? TASK_SECTIONS[3] : section < 3 ? TASK_SECTIONS[section] : undefined}>
+                    {showArchived ? '已归档' : sectionName ?? t(section === 4 ? TASK_SECTIONS[3] : TASK_SECTIONS[section])}
+                  </h2>
                 )}
+                <div className={`tc-list-item tc-conversation-row mb-0.5${isActive ? ' is-active' : ''}`}
+                  data-conversation-item={session.id} onContextMenu={event => onConversationMenu(session.id, event)}>
+                  <div role="button"
+                    tabIndex={0}
+                    aria-current={isActive ? 'true' : undefined}
+                    aria-haspopup="menu"
+                    onClick={() => {
+                      // 点开即清掉「手动未读」标记，否则红点会一直挂着
+                      setManuallyUnread(session.id, false);
+                      markSessionRead(session.id);
+                      onSelect(session.id);
+                    }}
+                    onKeyDown={e => {
+                      if (e.target === e.currentTarget && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
+                        onConversationMenu(session.id, e);
+                      } else if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        e.currentTarget.click();
+                      }
+                    }}
+                    className="tc-task-row flex w-full cursor-pointer items-center gap-2.5 rounded-[inherit] px-2.5 py-2"
+                  >
+                    {/* 头像悬停出名片：扫列表时想确认「这是谁」不必点进会话。
+                        未注册的 Agent（后端已下线）没有资料可看，就不挂名片。 */}
+                    {session.id === ASSISTANT_SESSION_ID ? (
+                      <ClabAvatar name={title} />
+                    ) : session.kind === 'group' ? (
+                      // 群聊没有单一 Agent。A115：换成 GroupAvatar；2026-11-12 起
+                      // 渲染链是 自定义图片 > 预设 > 成员拼贴（最多九位）> 兜底图标，
+                      // 图片与预设读 sessionFlags，成员按 agentIds 反查注册表。
+                      <GroupAvatar
+                        avatar={flags[session.id]?.avatar}
+                        image={flags[session.id]?.avatarImage}
+                        members={groupAvatarMembersOf(session.agentIds, getAgent)}
+                      />
+                    ) : agent ? (
+                      <AgentHoverCard agent={agent}>
+                        <AgentAvatar
+                          id={agent.id}
+                          name={displayName}
+                          icon={agent.icon}
+                          src={agent.logoUrl}
+                          color={agent.color}
+                          availability={isActive && authRequired ? 'needs-auth' : agent.status.availability}
+                        />
+                      </AgentHoverCard>
+                    ) : (
+                      <AgentAvatar id={session.agentId} name={displayName} />
+                    )}
 
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-baseline gap-2">
-                    <span
-                      className="truncate text-body-lg font-medium"
-                      style={{ color: 'var(--td-text-color-primary)' }}
-                    >
-                      {displayName}
-                    </span>
-                    {/* 置顶标记：不标的话用户看不出「这条为什么排在最上面」 */}
-                    {session.pinned && (
-                      <Pin
-                        size={11}
-                        className="shrink-0"
-                        style={{ color: 'var(--td-text-color-placeholder)' }}
-                        aria-label="已置顶"
-                      />
-                    )}
-                    <span
-                      className="ml-auto shrink-0 text-caption"
-                      style={{ color: 'var(--td-text-color-placeholder)' }}
-                    >
-                      {formatTime(lastAt)}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 flex items-center gap-2">
-                    {/* 「正在跑」角标：16px 星轨粒子环（12 颗稀疏尺寸）。
-                        超出 CANVAS_ORB_BUDGET 的并发会话降级为 CSS 旋转圆环，
-                        注释见上方 canvasOrbIds。纯状态指示，title 即无障碍名。 */}
-                    {runningIds.includes(session.id) && (
-                      <ParticleStatusOrb
-                        state="working"
-                        size={16}
-                        degrade={!canvasOrbIds.has(session.id)}
-                        title={t('chat.status.turnRunning')}
-                      />
-                    )}
-                    <span
-                      className="truncate text-secondary"
-                      style={{ color: 'var(--td-text-color-secondary)' }}
-                    >
-                      {preview}
-                    </span>
-                    {/* A132：「等授权」是独立的一维状态 —— 它不是「有新消息」，
-                        用户必须能在切走的会话上看见「这条正卡着等人批」，
-                        否则六个并行 Agent 里那个卡住的永远不会被想起来。
-                        用 warning 色而不是未读红：红点是「来看」，这是「要你动手」。 */}
-                    {countFor(session.id) > 0 && (
-                      <span
-                        className="shrink-0 rounded px-1 text-caption"
-                        data-permission-waiting={session.id}
-                        style={{
-                          backgroundColor: 'var(--td-warning-color-1)',
-                          color: 'var(--td-warning-color)',
-                        }}
-                      >
-                        等授权
-                      </span>
-                    )}
-                    {/* 未读与免打扰：
-                        · 免打扰**不隐藏**未读点，只把它从红色降为灰色 ——
-                          原话是「别打扰我」，不是「别让我知道」。
-                          隐藏红点等于把消息彻底藏起来，那是「折叠」，不是免打扰。
-                        · 静音图标常驻，表示这条会话的提醒是关着的。 */}
-                    {(muted || unread) && (
-                      <span className="ml-auto flex shrink-0 items-center gap-1">
-                        {muted && (
-                          <BellOff
+                    <div className="min-w-0 flex-1">
+                      <div className="tc-conversation-row-heading flex items-baseline gap-2">
+                        <span
+                          className="tc-sidebar-row-title truncate text-body font-medium leading-[1.3]"
+                          title={title}
+                        >
+                          {title}
+                        </span>
+                        {/* 置顶标记：不标的话用户看不出「这条为什么排在最上面」 */}
+                        {session.pinned && (
+                          <Pin
                             size={11}
+                            className="shrink-0"
                             style={{ color: 'var(--td-text-color-placeholder)' }}
-                            aria-label="消息免打扰"
+                            aria-label="已置顶"
                           />
                         )}
-                        {unread && (
+                        <span
+                          className="tc-conversation-row-time ml-auto shrink-0 text-caption tabular-nums"
+                          style={{ color: 'var(--td-text-color-placeholder)' }}
+                        >
+                          {formatTime(lastAt)}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-2">
+                        {/* 「正在跑」角标：16px 星轨粒子环（12 颗稀疏尺寸）。
+                            超出 CANVAS_ORB_BUDGET 的并发会话降级为 CSS 旋转圆环，
+                            注释见上方 canvasOrbIds。纯状态指示，title 即无障碍名。 */}
+                        {isRunning && !waiting && (
+                          <ParticleStatusOrb
+                            state="working"
+                            size={16}
+                            degrade={!canvasOrbIds.has(session.id)}
+                            title={t('chat.status.turnRunning')}
+                          />
+                        )}
+                        {waiting ? (
                           <span
-                            className="h-2 w-2 rounded-full"
-                            style={{
-                              backgroundColor: muted
-                                ? 'var(--td-text-color-disabled)'
-                                : 'var(--td-error-color)',
-                            }}
-                            title="有新消息"
-                          />
+                            className="truncate text-caption font-normal"
+                            data-permission-waiting={session.id}
+                            style={{ color: 'var(--td-warning-color)' }}
+                            title={preview}
+                          >
+                            {preview}
+                          </span>
+                        ) : (
+                          <span
+                            className="truncate text-caption font-normal"
+                            style={{ color: 'var(--td-text-color-secondary)' }}
+                          >
+                            {[agentLabel, previewText].filter(Boolean).join(' · ')}
+                          </span>
                         )}
-                      </span>
-                    )}
+                        {/* 未读与免打扰：
+                            · 免打扰**不隐藏**未读点，只把它从红色降为灰色 ——
+                              原话是「别打扰我」，不是「别让我知道」。
+                              隐藏红点等于把消息彻底藏起来，那是「折叠」，不是免打扰。
+                            · 静音图标常驻，表示这条会话的提醒是关着的。 */}
+                        {(muted || unread) && (
+                          <span className="ml-auto flex shrink-0 items-center gap-1">
+                            {muted && (
+                              <BellOff
+                                size={11}
+                                style={{ color: 'var(--td-text-color-placeholder)' }}
+                                aria-label="消息免打扰"
+                              />
+                            )}
+                            {unread && (
+                              <span
+                                className="h-2 w-2 rounded-full"
+                                style={{
+                                  backgroundColor: muted
+                                    ? 'var(--td-text-color-disabled)'
+                                    : 'var(--td-error-color)',
+                                }}
+                                title="有新消息"
+                              />
+                            )}
+                          </span>
+                        )}
+                      </div>
+                      {agent && agent.status.availability !== 'ready' && (
+                        <span
+                          className="mt-1 inline-block text-caption"
+                          style={{ color: agentStatusViewOf(agent).color }}
+                        >
+                          {availabilityLabelOf(agent)}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  {agent && agent.status.availability !== 'ready' && (
-                    <span
-                      className="mt-1 inline-block text-caption"
-                      style={{ color: agentStatusViewOf(agent).color }}
-                    >
-                      {availabilityLabelOf(agent)}
-                    </span>
-                  )}
+                  <ConversationRowActions pinned={session.pinned} archived={!!session.archivedAt} running={isRunning}
+                    onPin={pinned => onPinConversation(session.id, pinned)} onArchive={archived => onArchiveConversation(session.id, archived)} />
                 </div>
-              </div>
+              </Fragment>
             );
           })
         )}
+        {localConversations.length > 0 && (
+          <section data-local-conversations>
+            {!showLocalHistory && <h2 className="tc-task-section">{t('chat.history.local')}</h2>}
+            {localConversations.map(conversation => {
+              const agentId = conversationAgent(conversation.agent, conversation.source);
+              const agent = getAgent(agentId);
+              const agentName = agent?.name ?? conversationAgentLabel(agentId);
+              const project = conversation.project_dir?.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+              const updatedAt = conversation.updated_at ? new Date(conversation.updated_at) : null;
+              const title = conversation.title || t('chat.history.untitled');
+              const selected = conversation.conv_key === selectedArchiveKey;
+              const flagId = `library:${conversation.conv_key}`;
+              return (
+                <div key={conversation.conv_key} className={`tc-list-item tc-conversation-row mb-0.5${selected ? ' is-active' : ''}`}
+                  data-local-conversation={conversation.conv_key} onContextMenu={event => onConversationMenu(conversation.conv_key, event, conversation)}>
+                  <button type="button"
+                    aria-current={selected ? 'true' : undefined}
+                    aria-haspopup="menu"
+                    onClick={() => {
+                      if (flags[flagId]?.unread) setManuallyUnread(flagId, false);
+                      onOpenLocalConversation(conversation.conv_key);
+                    }}
+                    onKeyDown={event => {
+                      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                        onConversationMenu(conversation.conv_key, event, conversation);
+                      }
+                    }}
+                    className="tc-task-row flex w-full items-center gap-2.5 rounded-[inherit] px-2.5 py-2 text-left"
+                  >
+                    <AgentAvatar
+                      id={agentId}
+                      name={agentName}
+                      icon={agent?.icon ?? agentId}
+                      src={agent?.logoUrl}
+                      color={agent?.color}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="tc-conversation-row-heading flex items-baseline gap-2">
+                        <span className="tc-sidebar-row-title truncate text-body font-medium leading-[1.3]" title={title}>
+                          {title}
+                        </span>
+                        {!!conversation.pinned && <Pin size={11} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-label="已置顶" />}
+                        {conversation.archived === 0 && flags[flagId]?.unread && <span className="size-2 shrink-0 rounded-full bg-[var(--td-error-color)]" aria-label="未读" />}
+                        {updatedAt && Number.isFinite(updatedAt.getTime()) && (
+                          <time dateTime={updatedAt.toISOString()} className="tc-conversation-row-time ml-auto shrink-0 text-caption tabular-nums text-[var(--td-text-color-placeholder)]">
+                            {formatTime(updatedAt)}
+                          </time>
+                        )}
+                      </span>
+                      <span className="mt-0.5 block truncate text-caption text-[var(--td-text-color-secondary)]">
+                        {[agentName, project].filter(Boolean).join(' · ')}
+                      </span>
+                    </span>
+                  </button>
+                  <ConversationRowActions pinned={!!conversation.pinned} archived={!!conversation.archived}
+                    onPin={pinned => onUpdateLocal(conversation.conv_key, { pinned })}
+                    onArchive={archived => onUpdateLocal(conversation.conv_key, { archived })} />
+                </div>
+              );
+            })}
+          </section>
+        )}
+        {results?.pending && <p role="status" className="mx-2.5 my-2 text-caption text-[var(--td-text-color-secondary)]">正在读取本机会话…</p>}
+        {results?.error && <p role="alert" className="mx-2.5 my-2 text-caption text-[var(--td-error-color)]">{results.error}</p>}
+        {results && (results.hasMore || results.error) && (
+          <button type="button" onClick={() => void loadArchivePage(results.offset)}
+            className="mx-2.5 my-2 text-caption text-[var(--td-text-color-secondary)] hover:underline"
+            data-load-more-conversations>
+            {results.error ? '重试' : '加载更多会话'}
+          </button>
+        )}
       </div>
-
-      {/* 右键菜单 */}
-      {menu && (() => {
-        const target = items.find(i => i.session.id === menu.targetId);
-        if (!target) return null;
-        const isPinned = !!target.session.pinned;
-        const isMuted = !!flags[target.session.id]?.muted;
-        const markedUnread = !!flags[target.session.id]?.unread;
-        return (
-          <ContextMenu
-            x={menu.x}
-            y={menu.y}
-            onClose={() => setMenu(null)}
-            items={[
-              // 修改备注放第一项：它是「这条是谁」的入口，比置顶/免打扰更基础。
-              // 一对一改的是 Agent 备注（通讯录同步），群聊改的是群聊备注。
-              {
-                key: 'remark',
-                label: '修改备注',
-                icon: <PencilLine size={14} />,
-                onSelect: () => {
-                  setRemarkTarget({
-                    sessionId: target.session.id,
-                    agentId: target.session.kind === 'group' ? undefined : target.session.agentId,
-                    name: target.displayName,
-                    value:
-                      target.session.kind === 'group'
-                        ? (flags[target.session.id]?.remark ?? '')
-                        : (remarks[target.session.agentId ?? ''] ?? ''),
-                  });
-                },
-              },
-              {
-                key: 'pin',
-                label: isPinned ? '取消置顶' : '置顶',
-                icon: isPinned ? <PinOff size={14} /> : <Pin size={14} />,
-                onSelect: () => onTogglePin(target.session.id, !isPinned),
-              },
-              {
-                key: 'unread',
-                // 已是手动未读时给「标记已读」—— 菜单项永远是「点了会发生什么」
-                label: markedUnread ? '标记已读' : '标记未读',
-                icon: markedUnread ? <MailOpen size={14} /> : <Mail size={14} />,
-                onSelect: () => setManuallyUnread(target.session.id, !markedUnread),
-              },
-              {
-                key: 'mute',
-                label: isMuted ? '取消免打扰' : '消息免打扰',
-                icon: isMuted ? <Bell size={14} /> : <BellOff size={14} />,
-                onSelect: () => toggleMuted(target.session.id),
-              },
-              {
-                key: 'copy',
-                label: '复制名称',
-                icon: <Copy size={14} />,
-                onSelect: () => void copyText(target.displayName),
-              },
-              // 导出放在删除之前、且有分隔线：和「置顶/未读/免打扰/复制」
-              // 这些日常操作分段，与破坏性的删除拉开距离
-              ...(onExport
-                ? [
-                    {
-                      key: 'export',
-                      label: '导出为 Markdown',
-                      icon: <Download size={14} />,
-                      divider: true,
-                      onSelect: () => onExport(target.session.id),
-                    },
-                  ]
-                : []),
-              {
-                key: 'delete',
-                label: '删除会话',
-                icon: <Trash2 size={14} />,
-                danger: true,
-                divider: true,
-                onSelect: () =>
-                  setConfirmDelete({ id: target.session.id, name: target.displayName }),
-              },
-            ]}
-          />
-        );
-      })()}
-
-      {/* 删除确认。菜单里点「删除会话」不直接删 —— 后端是硬 DELETE，
-          删掉的消息找不回来，值得多一次明确的确认。 */}
-      <ConfirmDialog
-        open={!!confirmDelete}
-        title="删除会话"
-        confirmText="删除"
-        danger
-        onCancel={() => setConfirmDelete(null)}
-        onConfirm={() => {
-          if (confirmDelete) onDelete(confirmDelete.id);
-          setConfirmDelete(null);
-        }}
-      >
-        <p>确定删除「{confirmDelete?.name}」吗？</p>
-        <p className="mt-1.5" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          该会话的全部消息会一并删除，无法恢复。
-        </p>
-      </ConfirmDialog>
-
-      {/* 改备注。一对一写 Agent 备注（通讯录、聊天头部同步显示），
-          群聊写群聊备注。留空保存 = 恢复原名。 */}
-      <RemarkDialog
-        open={!!remarkTarget}
-        name={remarkTarget?.name ?? ''}
-        value={remarkTarget?.value ?? ''}
-        onCancel={() => setRemarkTarget(null)}
-        onSave={next => {
-          if (remarkTarget?.agentId) setAgentRemark(remarkTarget.agentId, next);
-          else if (remarkTarget) setGroupRemark(remarkTarget.sessionId, next);
-          setRemarkTarget(null);
-        }}
-      />
 
       {/* 发起群聊（A45）：左右两栏的建群弹窗，勾完点「完成」直接落到群会话。
           建群本身走的是通讯录那条老路（App.handleCreateGroup），不另开一套。 */}
@@ -664,10 +764,7 @@ export function ConversationList({
         groups={groups}
         getAgent={getAgent}
         onClose={() => setGroupDialogOpen(false)}
-        onCreate={ids => {
-          setGroupDialogOpen(false);
-          onCreateGroup(ids);
-        }}
+        onCreate={onCreateGroup}
         onOpenGroup={id => {
           setGroupDialogOpen(false);
           onSelectGroup(id);
@@ -675,21 +772,6 @@ export function ConversationList({
       />
     </div>
   );
-}
-
-/**
- * 复制到剪贴板。
- *
- * Electron 里页面是 http://127.0.0.1:<port>（安全上下文），`navigator.clipboard`
- * 可用；但纯静态预览（file://）下会被拒绝 —— 那种情况静默失败即可，
- * 复制名称不是什么必须成功的操作，弹一个错误框反而打扰。
- */
-async function copyText(text: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    /* 剪贴板不可用：忽略 */
-  }
 }
 
 /** IM 风格的时间：今天只显示时分，昨天显示「昨天」，更早显示月/日 */function formatTime(date: Date): string {

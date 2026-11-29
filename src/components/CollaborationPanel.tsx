@@ -1,3 +1,5 @@
+import { CompactButton } from './CompactButton';
+import { EnumSelect } from './EnumSelect';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Button,
@@ -11,9 +13,11 @@ import {
   Check,
   CircleAlert,
   Copy,
+  KeyRound,
   LoaderCircle,
   PencilLine,
   Plus,
+  Radar,
   RefreshCw,
   Send,
   Server,
@@ -627,7 +631,6 @@ export function CollaborationPanel() {
       <section>
         <div className="flex items-start justify-between gap-4">
           <div>
-            <span className="tc-eyebrow mb-1 block">A2A / LOCAL NODE</span>
             <h2 className="tc-section-title">{t('settings.collab.nodeTitle')}</h2>
             <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
               {t('settings.collab.nodeHint')}
@@ -745,7 +748,7 @@ export function CollaborationPanel() {
                   content={t('settings.collab.rotateConfirm')}
                   onConfirm={() => void rotateToken()}
                 >
-                  <Button variant="outline" loading={rotating} icon={<RefreshCw />}>
+                  <Button variant="outline" loading={rotating} icon={<KeyRound />}>
                     {t('settings.collab.rotate')}
                   </Button>
                 </Popconfirm>
@@ -773,7 +776,6 @@ export function CollaborationPanel() {
       <section>
         <div className="flex items-start justify-between gap-3">
           <div>
-            <span className="tc-eyebrow mb-1 block">A2A / PEERS</span>
             <h2 className="tc-section-title">{t('settings.collab.peersTitle')}</h2>
             <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
               {t('settings.collab.peersHint')}
@@ -900,17 +902,15 @@ export function CollaborationPanel() {
                   )}
                 </div>
                 <div className="flex shrink-0 gap-1">
-                  <Button
-                    size="small"
+                  <CompactButton
                     variant="outline"
                     loading={probingId === peer.id}
-                    icon={<RefreshCw />}
+                    icon={<Radar />}
                     onClick={() => void probePeer(peer)}
                   >
                     {t('settings.collab.probe')}
-                  </Button>
-                  <Button
-                    size="small"
+                  </CompactButton>
+                  <CompactButton
                     variant="text"
                     icon={<PencilLine />}
                     aria-label={t('settings.collab.editPeer')}
@@ -922,8 +922,7 @@ export function CollaborationPanel() {
                     content={t('settings.collab.deleteConfirm')}
                     onConfirm={() => void deletePeer(peer.id)}
                   >
-                    <Button
-                      size="small"
+                    <CompactButton
                       variant="text"
                       loading={deletingId === peer.id}
                       icon={<Trash2 />}
@@ -938,7 +937,6 @@ export function CollaborationPanel() {
       </section>
 
       <section>
-        <span className="tc-eyebrow mb-1 block">A2A / REMOTE TASK</span>
         <h2 className="tc-section-title">{t('settings.collab.taskTitle')}</h2>
         <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
           {t('settings.collab.taskHint')}
@@ -949,44 +947,15 @@ export function CollaborationPanel() {
             <div className="space-y-3">
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label={t('settings.collab.peer')}>
-                  <select
-                    value={selectedPeerId}
-                    onChange={e => setSelectedPeerId(e.target.value)}
-                    className="h-8 w-full rounded-lg border px-2 text-sm outline-none"
-                    style={{
-                      borderColor: 'var(--tc-divider)',
-                      backgroundColor: 'var(--td-bg-color-container)',
-                      color: 'var(--td-text-color-primary)',
-                    }}
-                  >
-                    {peers.length === 0 && <option value="">{t('settings.collab.needPeer')}</option>}
-                    {peers.map(peer => (
-                      <option key={peer.id} value={peer.id}>
-                        {peer.name} · {peer.url}
-                      </option>
-                    ))}
-                  </select>
+                  <EnumSelect label={t('settings.collab.peer')} size="field" value={selectedPeerId} onChange={setSelectedPeerId}
+                    disabled={!peers.length} options={peers.length
+                      ? peers.map(peer => ({ value: peer.id, label: `${peer.name} · ${peer.url}`, hint: peer.url }))
+                      : [{ value: '', label: t('settings.collab.needPeer') }]} />
                 </Field>
                 <Field label={t('settings.collab.skill')} hint={t('settings.collab.skillHint')}>
-                  <select
-                    value={remoteSkill}
-                    onChange={e =>
-                      setRemoteSkill(
-                        e.target.value === 'knowledge_query' ? 'knowledge_query' : 'run_agent'
-                      )
-                    }
-                    className="h-8 w-full rounded-lg border px-2 text-sm outline-none"
-                    style={{
-                      borderColor: 'var(--tc-divider)',
-                      backgroundColor: 'var(--td-bg-color-container)',
-                      color: 'var(--td-text-color-primary)',
-                    }}
-                  >
-                    <option value="run_agent">{t('settings.collab.skillRunAgent')}</option>
-                    <option value="knowledge_query">
-                      {t('settings.collab.skillKnowledge')}
-                    </option>
-                  </select>
+                  <EnumSelect label={t('settings.collab.skill')} size="field" value={remoteSkill} onChange={setRemoteSkill}
+                    options={[{ value: 'run_agent', label: t('settings.collab.skillRunAgent') },
+                      { value: 'knowledge_query', label: t('settings.collab.skillKnowledge') }]} />
                 </Field>
               </div>
               {remoteSkill === 'run_agent' ? (
@@ -1000,22 +969,8 @@ export function CollaborationPanel() {
                       />
                     </Field>
                     <Field label={t('settings.collab.permission')} hint={t('settings.collab.permissionHint')}>
-                      <select
-                        value={remotePermission}
-                        onChange={e => setRemotePermission(e.target.value)}
-                        className="h-8 w-full rounded-lg border px-2 text-sm outline-none"
-                        style={{
-                          borderColor: 'var(--tc-divider)',
-                          backgroundColor: 'var(--td-bg-color-container)',
-                          color: 'var(--td-text-color-primary)',
-                        }}
-                      >
-                        {PERMISSION_MODES.map(item => (
-                          <option key={item.value} value={item.value}>
-                            {item.label}
-                          </option>
-                        ))}
-                      </select>
+                      <EnumSelect label={t('settings.collab.permission')} size="field" value={remotePermission}
+                        onChange={setRemotePermission} options={PERMISSION_MODES} />
                     </Field>
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -1037,21 +992,11 @@ export function CollaborationPanel() {
                 </>
               ) : (
                 <Field label={t('settings.collab.scope')} hint={t('settings.collab.scopeHint')}>
-                  <select
-                    value={remoteScope}
-                    onChange={e => setRemoteScope(e.target.value)}
-                    className="h-8 w-full rounded-lg border px-2 text-sm outline-none"
-                    style={{
-                      borderColor: 'var(--tc-divider)',
-                      backgroundColor: 'var(--td-bg-color-container)',
-                      color: 'var(--td-text-color-primary)',
-                    }}
-                  >
-                    <option value="all">{t('settings.collab.scopeAll')}</option>
-                    <option value="paper">{t('settings.collab.scopePaper')}</option>
-                    <option value="session">{t('settings.collab.scopeSession')}</option>
-                    <option value="memory">{t('settings.collab.scopeMemory')}</option>
-                  </select>
+                  <EnumSelect label={t('settings.collab.scope')} size="field" value={remoteScope} onChange={setRemoteScope}
+                    options={[
+                      { value: 'all', label: t('settings.collab.scopeAll') }, { value: 'paper', label: t('settings.collab.scopePaper') },
+                      { value: 'session', label: t('settings.collab.scopeSession') }, { value: 'memory', label: t('settings.collab.scopeMemory') },
+                    ]} />
                 </Field>
               )}
               <Field label={t('settings.collab.prompt')}>
@@ -1096,14 +1041,13 @@ export function CollaborationPanel() {
                 {t('settings.collab.result')}
               </div>
               {taskArtifact && (
-                <Button
-                  size="small"
+                <CompactButton
                   variant="text"
                   icon={<Copy />}
                   onClick={() => void copyText(taskArtifact)}
                 >
                   {t('settings.collab.copy')}
-                </Button>
+                </CompactButton>
               )}
             </div>
             <div
@@ -1139,7 +1083,6 @@ export function CollaborationPanel() {
       <section>
         <div className="flex items-start justify-between gap-3">
           <div>
-            <span className="tc-eyebrow mb-1 block">A2A / TASK LEDGER</span>
             <h2 className="tc-section-title">任务记录</h2>
             <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
               本机收到与发出的 A2A 任务；任务落盘在 a2a.db，重启后仍可查看。
@@ -1182,22 +1125,22 @@ export function CollaborationPanel() {
                         <div className="truncate text-caption font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
                           {task.title}
                         </div>
-                        <div className="mt-0.5 text-[10px]" style={{ color: 'var(--td-text-color-placeholder)' }}>
+                        <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                           {task.agentId || '—'} · {task.stateLabel} ·{' '}
                           {new Date(task.updatedAt).toLocaleString()}
                         </div>
                       </div>
                       {(task.state === 1 || task.state === 2) && (
-                        <Button size="small" variant="text" onClick={() => void cancelReceivedTask(task.id)}>
+                        <CompactButton variant="text" onClick={() => void cancelReceivedTask(task.id)}>
                           中止
-                        </Button>
+                        </CompactButton>
                       )}
                     </div>
                     <div className="mt-1 line-clamp-2 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
                       {task.prompt}
                     </div>
                     {task.artifactText && (
-                      <div className="mt-1 line-clamp-2 rounded px-1.5 py-1 text-[10px]" style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}>
+                      <div className="mt-1 line-clamp-2 rounded px-1.5 py-1 text-caption" style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}>
                         {task.artifactText}
                       </div>
                     )}
@@ -1233,7 +1176,7 @@ export function CollaborationPanel() {
                         <div className="truncate text-caption font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
                           {task.peerName || task.peerId} · {task.skill === 'knowledge_query' ? '检索知识库' : '运行 Agent'}
                         </div>
-                        <div className="mt-0.5 text-[10px]" style={{ color: 'var(--td-text-color-placeholder)' }}>
+                        <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                           {task.agentId || '—'} · {TASK_STATE_LABEL[task.state] ?? task.state} ·{' '}
                           {new Date(task.updatedAt).toLocaleString()}
                         </div>
@@ -1243,11 +1186,11 @@ export function CollaborationPanel() {
                       {task.prompt}
                     </div>
                     {task.error ? (
-                      <div className="mt-1 text-[10px]" style={{ color: 'var(--td-error-color)' }}>
+                      <div className="mt-1 text-caption" style={{ color: 'var(--td-error-color)' }}>
                         {task.error}
                       </div>
                     ) : task.artifactText ? (
-                      <div className="mt-1 line-clamp-2 rounded px-1.5 py-1 text-[10px]" style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}>
+                      <div className="mt-1 line-clamp-2 rounded px-1.5 py-1 text-caption" style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}>
                         {task.artifactText}
                       </div>
                     ) : null}

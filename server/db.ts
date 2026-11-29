@@ -18,6 +18,8 @@ import type {
   EventCapability,
 } from '../shared/capabilities.js';
 import { capabilityKeyString } from '../shared/capabilities.js';
+import { SCENARIOS } from '../shared/scenarios.js';
+import { AI_CROSS_DEFAULT_MEMBERS, AI_CROSS_SESSION_ID, AI_CROSS_SESSION_TITLE } from '../shared/ai-cross.js';
 
 // 路径推导已拆到 `paths.ts`（无副作用），这里只做 re-export：
 // 既有 `import { dataDirPath } from './db.js'` 的调用点无需改动，
@@ -72,12 +74,15 @@ db.exec(`
     scenario_id TEXT,
     -- 会话级系统提示词（场景注入），发送时优先于 Agent 自带
     system_prompt TEXT,
+    group_memory TEXT,
     -- A123：会话级权限模式（default | acceptEdits | plan | bypassPermissions）。
     -- NULL = 没选过 → 按 'default' 跑。这一档以前**只活在内存里一个 useState**：
     -- 芯片显示「全放行」、发出去的却是 'default'，等于一个假控件。加这列来终结它。
     permission_mode TEXT,
     -- 置顶：1 = 钉在消息列表顶部。右键菜单切换
     pinned INTEGER NOT NULL DEFAULT 0,
+    archived_at TEXT,
+    sidebar_section TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -100,6 +105,18 @@ db.exec(`
 
   -- 为会话 ID 创建索引
   CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
+
+  CREATE TABLE IF NOT EXISTS conversation_forwards (
+    id TEXT PRIMARY KEY,
+    source_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    source_message_id TEXT NOT NULL,
+    target_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    context TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    error TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_forwards_source ON conversation_forwards(source_session_id);
+  CREATE INDEX IF NOT EXISTS idx_forwards_target ON conversation_forwards(target_session_id);
 
   -- 验证结果（A97）：一次命令执行 = 一行。
   --
@@ -124,6 +141,7 @@ db.exec(`
     duration_ms INTEGER,
     output TEXT,
     output_truncated INTEGER NOT NULL DEFAULT 0,
+    workspace_version TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
   );
@@ -428,6 +446,17 @@ ensureColumn('sessions', 'cwd', 'cwd TEXT');
 ensureColumn('sessions', 'reasoning_effort', 'reasoning_effort TEXT');
 ensureColumn('sessions', 'scenario_id', 'scenario_id TEXT');
 ensureColumn('sessions', 'system_prompt', 'system_prompt TEXT');
+
+// 旧版场景菜单的预设退出会话配置。用户自定义提示词和权限沿用原值。
+const clearScenarioPreset = db.prepare(`
+  UPDATE sessions
+  SET scenario_id = NULL, system_prompt = CASE WHEN system_prompt = ? THEN NULL ELSE system_prompt END
+  WHERE scenario_id = ?
+`);
+for (const scenario of SCENARIOS) clearScenarioPreset.run(scenario.systemPrompt, scenario.id);
+
+ensureColumn('sessions', 'group_memory', 'group_memory TEXT');
+ensureColumn('verifications', 'workspace_version', 'workspace_version TEXT');
 /**
  * A123：会话级权限模式。老库里为 NULL = 「没选过」，读取侧按 'default' 处理，
  * 语义与迁移前完全一致（迁移前它本来每条消息都是 'default'）。
@@ -450,6 +479,8 @@ ensureColumn('sessions', 'permission_mode', 'permission_mode TEXT');
  */
 ensureColumn('sessions', 'sdk_thread_permission', 'sdk_thread_permission TEXT');
 ensureColumn('sessions', 'pinned', 'pinned INTEGER NOT NULL DEFAULT 0');
+ensureColumn('sessions', 'archived_at', 'archived_at TEXT');
+ensureColumn('sessions', 'sidebar_section', 'sidebar_section TEXT');
 /**
  * A166（P1）：扩展的归一化前原文。
  *
@@ -479,6 +510,10 @@ ensureColumn('sessions', 'project_id', 'project_id TEXT');
 // 语义是「一次性」：下一轮 /api/chat 把它前置进 prompt 后立刻清空，
 // 不留在会话上反复注入（它描述的是「转交那一刻的历史」，不是长期人设）。
 ensureColumn('sessions', 'handoff_context', 'handoff_context TEXT');
+ensureColumn('sessions', 'paused_message_id', 'paused_message_id TEXT');
+ensureColumn('sessions', 'paused_reply_id', 'paused_reply_id TEXT');
+ensureColumn('sessions', 'paused_permission_mode', 'paused_permission_mode TEXT');
+ensureColumn('sessions', 'paused_guidance', 'paused_guidance TEXT');
 // A229：项目任务的指派人（Agent id）。NULL = 未指派。
 // 刻意**不校验**名册：指给一个还没装的 Agent 是合法的排班，装好即生效。
 ensureColumn('project_tasks', 'assignee_agent_id', 'assignee_agent_id TEXT');
@@ -498,6 +533,7 @@ ensureColumn('messages', 'tokens', 'tokens INTEGER');
  * NULL，读取侧用 legacyToBlocks() 从旧字段还原，不需要数据迁移。
  */
 ensureColumn('messages', 'blocks', 'blocks TEXT');
+ensureColumn('messages', 'kb_refs', 'kb_refs TEXT');
 
 /** node:sqlite 的 changes 在部分版本返回 BigInt，统一转成 number */
 function toNumber(value: number | bigint): number {
@@ -530,6 +566,8 @@ function bind(value: unknown): SqlValue {
 // 类型定义
 export interface DbSession {
   id: string;
+  archived_at?: string | null;
+  sidebar_section?: string | null;
   title: string;
   model: string;
   /** 该会话绑定的 Agent id，用于前端反查注册表（头像/状态/能力）。群聊时为 NULL */
@@ -554,6 +592,7 @@ export interface DbSession {
   scenario_id: string | null;
   /** 会话级系统提示词（场景注入） */
   system_prompt: string | null;
+  group_memory?: string | null;
   /**
    * A123：会话级权限模式（`'default' | 'acceptEdits' | 'plan' | 'bypassPermissions'`）。
    *
@@ -594,6 +633,10 @@ export interface DbSession {
    * 存的是已经裁剪好的纯文本，读取侧不需要再碰消息表。
    */
   handoff_context?: string | null;
+  paused_message_id?: string | null;
+  paused_reply_id?: string | null;
+  paused_permission_mode?: string | null;
+  paused_guidance?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -621,6 +664,8 @@ export interface DbMessage {
    * 读取侧优先用它，为空再退回 content / tool_calls / images。
    */
   blocks: string | null;
+  /** Redacted excerpts supplied for this answer. NULL for ordinary turns, [] for an empty search. */
+  kb_refs?: string | null;
 }
 
 /**
@@ -916,6 +961,18 @@ export function getAllSessions(): DbSession[] {
   return stmt.all() as unknown as DbSession[];
 }
 
+export function getSessionsWithMessageCounts(includeArchived = false): Array<DbSession & { messageCount: number }> {
+  return db.prepare(
+    'SELECT sessions.*, (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) AS messageCount FROM sessions WHERE ? OR archived_at IS NULL ORDER BY updated_at DESC'
+  ).all(Number(includeArchived)) as unknown as Array<DbSession & { messageCount: number }>;
+}
+
+export function setSessionArchived(id: string, archived: boolean): DbSession | undefined {
+  db.prepare(`UPDATE sessions SET archived_at = CASE WHEN ? THEN COALESCE(archived_at, ?) ELSE NULL END
+    WHERE id = ?`).run(Number(archived), new Date().toISOString(), id);
+  return getSession(id);
+}
+
 // 获取单个会话
 export function getSession(id: string): DbSession | undefined {
   const stmt = db.prepare('SELECT * FROM sessions WHERE id = ?');
@@ -974,9 +1031,9 @@ export function createSession(session: DbSession): DbSession {
       id, title, model, agent_id, sdk_session_id,
       kind, agent_ids, orchestration,
       cwd, reasoning_effort, scenario_id, system_prompt, permission_mode, pinned, project_id,
-      created_at, updated_at
+      created_at, updated_at, archived_at, sidebar_section
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     bind(session.id),
@@ -995,9 +1052,44 @@ export function createSession(session: DbSession): DbSession {
     bind(session.pinned ?? 0),
     bind(session.project_id),
     bind(session.created_at),
-    bind(session.updated_at)
+    bind(session.updated_at),
+    bind(session.archived_at ?? null),
+    bind(session.sidebar_section ?? null)
   );
   return session;
+}
+
+let aiCrossSeedChecked = false;
+
+export function ensureAiCrossSession(): void {
+  if (aiCrossSeedChecked) return;
+  db.exec('CREATE TABLE IF NOT EXISTS applied_defaults (key TEXT PRIMARY KEY)');
+  db.exec('SAVEPOINT seed_ai_cross');
+  try {
+    const applyDefault = db.prepare('INSERT OR IGNORE INTO applied_defaults (key) VALUES (?)');
+    const seed = applyDefault.run(AI_CROSS_SESSION_ID);
+    const members = JSON.stringify(AI_CROSS_DEFAULT_MEMBERS);
+    if (seed.changes && !getSession(AI_CROSS_SESSION_ID)) {
+      const now = new Date().toISOString();
+      createSession({
+        id: AI_CROSS_SESSION_ID, title: AI_CROSS_SESSION_TITLE, kind: 'group',
+        model: '', agent_id: null, sdk_session_id: null,
+        agent_ids: members, orchestration: 'ai-cross',
+        cwd: null, reasoning_effort: null, scenario_id: null, system_prompt: null,
+        permission_mode: 'plan', created_at: now, updated_at: now,
+      });
+    }
+    if (applyDefault.run(`${AI_CROSS_SESSION_ID}:antigravity`).changes) {
+      // Apply only to rooms that still use the original default roster.
+      db.prepare(`UPDATE sessions SET agent_ids = ? WHERE id = ? AND kind = 'group' AND agent_ids = ?`)
+        .run(members, AI_CROSS_SESSION_ID, JSON.stringify(['codex', 'claude', 'gemini']));
+    }
+    db.exec('RELEASE seed_ai_cross');
+    aiCrossSeedChecked = true;
+  } catch (error) {
+    db.exec('ROLLBACK TO seed_ai_cross; RELEASE seed_ai_cross');
+    throw error;
+  }
 }
 
 // 更新会话
@@ -1017,11 +1109,17 @@ export function updateSession(
       | 'reasoning_effort'
       | 'scenario_id'
       | 'system_prompt'
+      | 'group_memory'
       | 'permission_mode'
       | 'sdk_thread_permission'
       | 'pinned'
+      | 'sidebar_section'
       | 'project_id'
       | 'handoff_context'
+      | 'paused_message_id'
+      | 'paused_reply_id'
+      | 'paused_permission_mode'
+      | 'paused_guidance'
     >
   >
 ): boolean {
@@ -1074,6 +1172,10 @@ export function updateSession(
     fields.push('system_prompt = ?');
     values.push(updates.system_prompt);
   }
+  if (updates.group_memory !== undefined) {
+    fields.push('group_memory = ?');
+    values.push(updates.group_memory);
+  }
   // A123：与 reasoning_effort 同构 —— null = 清空（回到「没选过」），
   // undefined = 这一项不动。合法性由路由层校验，这里不认值只认列。
   if (updates.permission_mode !== undefined) {
@@ -1090,9 +1192,29 @@ export function updateSession(
     fields.push('handoff_context = ?');
     values.push(updates.handoff_context);
   }
+  if (updates.paused_message_id !== undefined) {
+    fields.push('paused_message_id = ?');
+    values.push(updates.paused_message_id);
+  }
+  if (updates.paused_reply_id !== undefined) {
+    fields.push('paused_reply_id = ?');
+    values.push(updates.paused_reply_id);
+  }
+  if (updates.paused_permission_mode !== undefined) {
+    fields.push('paused_permission_mode = ?');
+    values.push(updates.paused_permission_mode);
+  }
+  if (updates.paused_guidance !== undefined) {
+    fields.push('paused_guidance = ?');
+    values.push(updates.paused_guidance);
+  }
   if (updates.pinned !== undefined) {
     fields.push('pinned = ?');
     values.push(updates.pinned ? 1 : 0);
+  }
+  if (updates.sidebar_section !== undefined) {
+    fields.push('sidebar_section = ?');
+    values.push(updates.sidebar_section);
   }
   // A98：换工作目录时项目跟着换。传 null = 解除项目绑定（cwd 被清空）。
   if (updates.project_id !== undefined) {
@@ -1131,9 +1253,18 @@ export function invalidateAgentResumeTokens(agentId: string): number {
 
 // 删除会话
 export function deleteSession(id: string): boolean {
-  const stmt = db.prepare('DELETE FROM sessions WHERE id = ?');
-  const result = stmt.run(bind(id));
-  const changed = toNumber(result.changes) > 0;
+  let changed: boolean;
+  db.exec('BEGIN');
+  try {
+    changed = toNumber(db.prepare('DELETE FROM sessions WHERE id = ?').run(id).changes) > 0;
+    for (const table of ['agent_messages', 'group_state', 'run_checkpoints']) {
+      db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(id);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
   if (changed) notifyKbPersist({ type: 'session-deleted', sessionId: id });
   return changed;
 }
@@ -1292,8 +1423,8 @@ export function getMessage(id: string): DbMessage | undefined {
 // 创建消息
 export function createMessage(message: DbMessageInput): DbMessage {
   const stmt = db.prepare(`
-    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, created_at, tool_calls, images, duration_ms, cost, tokens, blocks)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     bind(message.id),
@@ -1308,19 +1439,13 @@ export function createMessage(message: DbMessageInput): DbMessage {
     bind(message.duration_ms),
     bind(message.cost),
     bind(message.tokens),
-    bind(message.blocks)
+    bind(message.blocks),
+    bind(message.kb_refs)
   );
 
   // 更新会话的 updated_at
   const updateStmt = db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?');
   updateStmt.run(bind(new Date().toISOString()), bind(message.session_id));
-
-  // 知识库增量索引：只在提交成功后通知
-  notifyKbPersist({
-    type: 'messages-upserted',
-    sessionId: message.session_id,
-    messageIds: [message.id],
-  });
 
   // 返回值对齐 DbMessage：三个可选列没传就是 NULL，不是 undefined
   return {
@@ -1330,6 +1455,7 @@ export function createMessage(message: DbMessageInput): DbMessage {
     cost: message.cost ?? null,
     tokens: message.tokens ?? null,
     blocks: message.blocks ?? null,
+    kb_refs: message.kb_refs ?? null,
   };
 }
 
@@ -1369,7 +1495,7 @@ export function updateMessage(
   // 图片/工具字段不影响正文索引；只有 content / blocks 变了才重建切片
   const affectsIndex = updates.content !== undefined || updates.blocks !== undefined;
   if (changed && affectsIndex && existing) {
-    notifyKbPersist({ type: 'message-updated', sessionId: existing.session_id });
+    notifyKbPersist({ type: 'message-updated', sessionId: existing.session_id, messageId: id });
   }
   return changed;
 }
@@ -1381,7 +1507,7 @@ export function deleteMessage(id: string): boolean {
   const result = stmt.run(bind(id));
   const changed = toNumber(result.changes) > 0;
   if (changed && existing) {
-    notifyKbPersist({ type: 'message-deleted', sessionId: existing.session_id });
+    notifyKbPersist({ type: 'message-deleted', sessionId: existing.session_id, messageId: id });
   }
   return changed;
 }
@@ -1389,8 +1515,8 @@ export function deleteMessage(id: string): boolean {
 // 批量创建消息（用于保存对话）
 export function createMessages(messages: DbMessageInput[]): void {
   const stmt = db.prepare(`
-    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, created_at, tool_calls, images, duration_ms, cost, tokens, blocks)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   db.exec('BEGIN');
@@ -1409,7 +1535,8 @@ export function createMessages(messages: DbMessageInput[]): void {
         bind(msg.duration_ms),
         bind(msg.cost),
         bind(msg.tokens),
-        bind(msg.blocks)
+        bind(msg.blocks),
+        bind(msg.kb_refs)
       );
     }
     db.exec('COMMIT');
@@ -1418,16 +1545,6 @@ export function createMessages(messages: DbMessageInput[]): void {
     throw e;
   }
 
-  // 提交成功后按会话增量索引（批写通常是分支/导入，可能跨多个会话）
-  const bySession = new Map<string, string[]>();
-  for (const msg of messages) {
-    const ids = bySession.get(msg.session_id) ?? [];
-    ids.push(msg.id);
-    bySession.set(msg.session_id, ids);
-  }
-  for (const [sessionId, messageIds] of bySession) {
-    notifyKbPersist({ type: 'messages-upserted', sessionId, messageIds });
-  }
 }
 
 // 清空所有数据
@@ -1513,6 +1630,7 @@ export interface DbVerification {
   duration_ms: number | null;
   output: string | null;
   output_truncated: number;
+  workspace_version?: string | null;
   created_at: string;
 }
 
@@ -1531,8 +1649,8 @@ export function createVerification(v: DbVerification): DbVerification {
   db.prepare(`
     INSERT INTO verifications (
       id, session_id, message_id, command_id, command, kind, label,
-      status, exit_code, duration_ms, output, output_truncated, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      status, exit_code, duration_ms, output, output_truncated, workspace_version, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     bind(v.id),
     bind(v.session_id),
@@ -1546,6 +1664,7 @@ export function createVerification(v: DbVerification): DbVerification {
     bind(v.duration_ms),
     bind(v.output),
     bind(v.output_truncated),
+    bind(v.workspace_version ?? null),
     bind(v.created_at)
   );
 

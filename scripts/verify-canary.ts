@@ -18,6 +18,7 @@ import './lib/temp-data-dir.js';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const probe = (() => {
   const eq = process.argv.find(a => a.startsWith('--probe='));
@@ -92,11 +93,11 @@ function contracts(mutate?: (src: string, file: string) => string): void {
   }
   if (!probe || probe === 'no-classify') {
     check('canary 失败必须走诊断归类（不许一律 unknown）', () => {
-      assert.match(S('server/agents/canary.ts'), /classifyErrorMessage\(/, 'canary 未调用分类器');
+      assert.match(S('server/agents/canary.ts'), /classifyErrorMessage\(ev\.message\)/, 'canary 未归类流式错误');
       assert.match(S('server/agents/canary.ts'), /authDiagnosticFor\(/, 'auth 细分缺失');
     });
-    check('自动触发必须吃总开关（canaryEnabled=false 时不跑）', () => {
-      assert.match(S('server/agents/canary.ts'), /canaryEnabled === false/, '缺少开关判定');
+    check('自动发测试消息需要显式启用', () => {
+      assert.match(S('server/agents/canary.ts'), /canaryEnabled !== true/, '缺少默认关闭的开关判定');
     });
     check('GET /api/agents 必须触发自动补跑；手动端点必须存在', () => {
       // F0-02②：名册路由已迁 server/routes/agent-roster.ts，接线判据跟着搬；
@@ -133,7 +134,7 @@ async function serverRoundTrip(): Promise<void> {
     customCliSpecToDefinition,
     deleteCustomCliSpec,
   } = await import('../server/agents/customCliAgents.js');
-  const { runCanary } = await import('../server/agents/canary.js');
+  const { runCanary, startAgentHealthChecks, stopAgentHealthChecks } = await import('../server/agents/canary.js');
 
   const node = process.execPath;
   const specs = [
@@ -146,6 +147,11 @@ async function serverRoundTrip(): Promise<void> {
       key: 'auth',
       name: '回声401',
       args: ['-e', 'console.error("401 Unauthorized"); process.exit(1)'],
+    },
+    {
+      key: 'missingKey',
+      name: '握手成功但未配置密钥',
+      args: ['-e', 'console.log(JSON.stringify({type:"error",message:"no API key for provider route"}))'],
     },
     {
       key: 'quota',
@@ -209,6 +215,35 @@ async function serverRoundTrip(): Promise<void> {
     assert.equal(d.class, 'auth_expired', `实际 ${d.class} / ${d.detail ?? ''}`);
   });
 
+  await checkAsync('缺密钥：真实错误胜过重探，名册与调度均视为待配置', async () => {
+    const id = ids.missingKey!;
+    assert.equal((await runCanary(id)).class, 'auth_missing');
+    const probe = await registry.probeSingle(id);
+    assert.equal(probe?.status.availability, 'ready');
+    assert.equal(probe?.health.status.availability, 'needs-auth', '单探测响应也应带真实可用性结论');
+    const agent = registry.get(id)!;
+    assert.equal(agent.diagnostic?.source, 'canary');
+    assert.equal(agent.status.availability, 'needs-auth');
+    const { agentStatusViewOf, diagnosticActionOf } = await import('../src/types.js');
+    assert.equal(agentStatusViewOf(agent).label, '待配置');
+    assert.equal(diagnosticActionOf(agent)?.labelKey, 'diag.action.configure_key');
+    registry.recordCanary(id, { state: 'checking', at: new Date().toISOString() });
+    assert.equal(registry.get(id)?.status.availability, 'needs-auth', '复检进行中不应重新进入调度');
+  });
+
+  await checkAsync('思考事件后收到鉴权失败，检测不能判成功', async () => {
+    const stream = registry.stream;
+    registry.stream = async function* () {
+      yield { type: 'thinking', content: 'starting' };
+      yield { type: 'error', message: '401 Unauthorized' };
+    };
+    try {
+      assert.equal((await runCanary(ids.ok!)).class, 'auth_expired');
+    } finally {
+      registry.stream = stream;
+    }
+  });
+
   await checkAsync('canary：429 → quota', async () => {
     const d = await runCanary(ids.quota!);
     assert.equal(d.class, 'quota', `实际 ${d.class} / ${d.detail ?? ''}`);
@@ -240,6 +275,37 @@ async function serverRoundTrip(): Promise<void> {
     registry.recordCanary(ids.auth!, { state: 'ok', at: new Date(Date.parse(withErr.diagnostic!.at) + 5000).toISOString() });
     const merged = toAgentInfo(withErr, registry.get(ids.auth!)!.status);
     assert.equal(merged.diagnostic.class, 'ok', '更新的 canary OK 必须顶掉旧的 401');
+  });
+
+  await checkAsync('后台测试消息默认关闭，显式启用后不依赖名册 HTTP 请求', async () => {
+    const { loadPrefs, savePrefs } = await import('../server/preferences.js');
+    const previous = loadPrefs().canaryEnabled;
+    const id = ids.ok!;
+    registry.recordCanary(id, { state: 'ok', at: '2000-01-01T00:00:00.000Z' });
+    const probeAll = registry.probeAll;
+    registry.probeAll = async () => [registry.get(id)!];
+    try {
+      startAgentHealthChecks();
+      await delay(50);
+      assert.ok(registry.get(id)?.status.lastCanary?.at.startsWith('2000-'), '默认不会发测试消息');
+      stopAgentHealthChecks();
+      savePrefs({ canaryEnabled: true });
+      startAgentHealthChecks();
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && registry.get(id)?.status.lastCanary?.at.startsWith('2000-')) {
+        await delay(20);
+      }
+      while (Date.now() < deadline && registry.get(id)?.status.lastCanary?.state === 'checking') {
+        await delay(20);
+      }
+      const checked = registry.get(id)?.status.lastCanary;
+      assert.equal(checked?.state, 'ok');
+      assert.ok(checked?.at && !checked.at.startsWith('2000-'), '必须产生新的真实检测');
+    } finally {
+      stopAgentHealthChecks();
+      registry.probeAll = probeAll;
+      savePrefs({ canaryEnabled: previous ?? null });
+    }
   });
 
   // 清理

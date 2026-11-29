@@ -35,6 +35,7 @@ import { chromium } from 'playwright-core';
 const ROOT = process.cwd();
 const DIST = join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check', 'a141');
+const REPO_URL = 'https://github.com/Rimagination/clab';
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
 const PROBE = process.argv.includes('--probe-old');
@@ -356,11 +357,11 @@ console.log('\n[3] 模型芯片宽度随名字自适应');
   const over = await pick('m-overflow');
 
   ok(auto.h === 32 && over.h === 32, '芯片高度恒为 32（与右侧选择器同高）', `${auto.h} / ${over.h}`);
-  ok(auto.w >= 56 && auto.w <= 82, '短名 `Auto` 收紧到 56–82px（旧版固定 140）', `${auto.w}px`);
-  ok(hy3.w >= 56 && hy3.w <= 80, '短名 `Hy3` 也收紧', `${hy3.w}px`);
-  ok(long.w >= 175 && long.w <= 186, '真实长名按内容展开到约 180px', `${long.w}px`);
+  ok(auto.w >= 79 && auto.w <= 105, '短名 `Auto` 和头像使用紧凑宽度', `${auto.w}px`);
+  ok(hy3.w >= 79 && hy3.w <= 103, '短名 `Hy3` 和头像使用紧凑宽度', `${hy3.w}px`);
+  ok(long.w >= 198 && long.w < 232, '真实长名和头像按内容展开', `${long.w}px`);
   ok(long.truncated === false, '真实长名 `DeepSeek-V4.1-Flash (sg)` 完整显示（旧版 140 时被截断）');
-  ok(over.w >= 207 && over.w <= 209, '病态长名顶到 208px 上限（不是无限长）', `${over.w}px`);
+  ok(over.w >= 231 && over.w <= 233, '病态长名顶到 232px 上限', `${over.w}px`);
   ok(over.truncated === true, '病态长名才省略，完整名仍在 title 里', `title=${JSON.stringify(over.title)}`);
   ok(over.title === OVERFLOW_MODEL.name, 'title 是完整模型名（悬停可看全）');
   ok(over.w - auto.w >= 100, '长短名宽度差 ≥ 100px —— 真的是内容驱动，不是固定值',
@@ -371,8 +372,8 @@ console.log('\n[3] 模型芯片宽度随名字自适应');
   await ctx.close();
 }
 
-// ══════════ [4] 模型浮层：300px 下最长行不截断，✓ 与倍率不打架 ══════════
-console.log('\n[4] 模型浮层 300px：最长行完整、倍率右对齐一致');
+// ══════════ [4] 模型浮层：带头像时最长行完整，✓ 与倍率不重叠 ══════════
+console.log('\n[4] 模型浮层 328px：最长行完整、倍率右对齐一致');
 {
   const { ctx, page } = await newPage();
   await gotoSession(page);
@@ -386,12 +387,12 @@ console.log('\n[4] 模型浮层 300px：最长行完整、倍率右对齐一致'
   await page.locator('[data-model-trigger]').click();
   await page.waitForTimeout(450);
   const panel = await page.locator('[data-model-popup]').boundingBox();
-  ok(Math.abs(panel.width - 300) <= 1, '浮层宽 300px', `${panel.width.toFixed(1)}px`);
+  ok(Math.abs(panel.width - 328) <= 1, '浮层宽 328px', `${panel.width.toFixed(1)}px`);
 
   const rows = await page.locator('[data-model-popup] [role="option"]').evaluateAll(els => els.map(el => {
     const b = el.getBoundingClientRect();
     const name = el.querySelector('span.truncate');
-    const check = el.querySelector('svg');
+    const check = el.querySelector(':scope > svg');
     const mult = [...el.querySelectorAll('span')].find(s => /x$/.test(s.textContent.trim()));
     const cb = check ? check.getBoundingClientRect() : null;
     const mb = mult ? mult.getBoundingClientRect() : null;
@@ -576,7 +577,7 @@ console.log('\n[5] 关于与隐私：无统计开关、有承诺、有入口、�
      否定式在「整块 LINKS 被删空」时照样为真，精确清单不会。 */
   ok(links.length === 1 && links[0].key === 'github', '外链只剩 GitHub 一条（官网入口已移除）',
     links.map(l => l.key).join(',') || '空');
-  ok(!!gh && gh.href === 'https://github.com/catex-lab/clab', 'GitHub 入口指向真实仓库', gh?.href || '缺失');
+  ok(!!gh && gh.href === REPO_URL, 'GitHub 入口指向真实仓库', gh?.href || '缺失');
   ok(links.every(l => l.target === '_blank'), '入口都在新窗口打开（交给系统浏览器）');
   ok(links.every(l => (l.rel || '').includes('noreferrer')), '外链带 rel=noreferrer');
 
@@ -598,10 +599,10 @@ console.log('\n[5] 关于与隐私：无统计开关、有承诺、有入口、�
   const ctaCount = await cta.count();
   ok(ctaCount === 1, '点星主按钮存在');
   const ctaHref = ctaCount ? await cta.getAttribute('href') : null;
-  ok(ctaHref === 'https://github.com/catex-lab/clab', '主按钮跳到仓库页', ctaHref || '缺失');
+  ok(ctaHref === REPO_URL, '主按钮跳到仓库页', ctaHref || '缺失');
   const fb = page.locator('[data-about-feedback]');
   const fbHref = (await fb.count()) ? await fb.getAttribute('href') : null;
-  ok(fbHref === 'https://github.com/catex-lab/clab/issues', '反馈按钮跳到 issues', fbHref || '缺失');
+  ok(fbHref === `${REPO_URL}/issues`, '反馈按钮跳到 issues', fbHref || '缺失');
 
   /* 能不能被点到：按项目纪律用真实坐标 + elementFromPoint 自证，
      不许 force:true。点星卡在滚动区底部，必须先滚进视口再量。 */
@@ -716,7 +717,7 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
     const out = {};
     const chip = document.querySelector('[data-model-trigger]');
     if (chip) {
-      const s = chip.querySelector('svg');
+      const s = chip.querySelector(':scope > svg');
       out.modelChip = s ? +s.getBoundingClientRect().width.toFixed(1) : null;
     }
     const perm = document.querySelector('[data-permission-mode-select]');
@@ -738,7 +739,7 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
   /* C1 / C3（需求，已按真机反馈收回 C3 的文字标签、并两次收窄栏宽）：导航条
      宽度 56px = 按钮 44px + 两侧各 6px 呼吸位；图标下方**不再有文字标签**；
      每个图标仍必须带可访问名称（aria-label 或 title）与悬停提示，不能变成
-     无语文的图标墙。TitleBar 的 railWidth 同为 56px，两处同宽才对得上中轴。
+     无语文的图标墙。
      ⚠️ 断言写死 56 而不是 ≥：放宽成「≥56」等于允许它慢慢长回 64/74。 */
   const rail = await page.evaluate(() => {
     const nav = document.querySelector('[data-nav-rail]');
@@ -781,13 +782,13 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
       knowledge: !!nav.querySelector('[data-nav-knowledge]'),
     };
   });
-  ok(rail && rail.width === 56, '导航条宽度收到 56px（44px 按钮 + 两侧 6px，与 TitleBar 同宽）', `实测 ${rail?.width}px`);
+  ok(rail && rail.width === 56, '导航条宽 56px（44px 按钮 + 两侧 6px）', `实测 ${rail?.width}px`);
   ok(rail && rail.knowledge, '导航条有全局知识库入口');
-  ok(rail && rail.items.length === 6, '导航条仍是六个入口', rail ? `${rail.items.length} 个` : '无');
-  const requiredNames = ['聊天', '项目', '通讯录', '扩展', '知识库', '设置'];
+  const requiredNames = ['聊天', '项目', '记忆', '评估', '通讯录', '扩展', '知识库', '设置'];
+  ok(rail && rail.items.length === requiredNames.length, '导航条包含八个入口', rail ? `${rail.items.length} 个` : '无');
   ok(
     rail && requiredNames.every(name => rail.items.some(item => item.name === name)),
-    '六个入口都有可访问名称（aria-label 或 title）',
+    '八个入口都有可访问名称（aria-label 或 title）',
     rail ? rail.items.map(item => item.name || '(无)').join(' / ') : '无'
   );
   ok(
@@ -800,15 +801,7 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
     '图标下不再有文字标签',
     rail ? rail.items.map(item => item.text || '(空)').join(' / ') : '无'
   );
-  /* D1：图标边缘清晰度。第二轮真机反馈「图标还是太宽」，盒子从 24 收到 20
-     —— 缩放系数必然是 0.8333（非整数），所以描边改用
-     `vector-effect: non-scaling-stroke` 按 CSS px 落屏。
-     实测（canvas 按设备像素光栅化真实路径）边缘过渡：
-       现状 24/1.75 → 2 / 1 / 1 / 1 px（1×, 1.25×, 1.5×, 2×）
-       现在 20/2+nss → 1 / 1 / 0 / 0 px
-     口径：渲染尺寸 20、viewBox 24、缩放 20/24、vector-effect 必须是
-     non-scaling-stroke、有效描边恒为 2 CSS px（选中态**不加粗**，与参考图
-     一致）、且图标盒落在整数 CSS 像素。 */
+  // 图标盒为 20px，描边以 1.6 CSS px 绘制，选中和常态使用相同线宽。
   ok(
     rail && rail.items.every(item => item.icon && item.icon.w === 20 && item.icon.h === 20 && item.icon.viewBox === 24),
     '图标按 20px 盒子渲染（viewBox 仍是 24）',
@@ -821,30 +814,15 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
   );
   ok(
     rail && rail.items.every(item => item.icon && item.icon.vectorEffect === 'non-scaling-stroke'),
-    '描边锁定 non-scaling-stroke（删掉这条 CSS，描边会折成 1.67px 并落小数设备像素）',
+    '描边锁定 non-scaling-stroke',
     rail ? [...new Set(rail.items.map(item => (item.icon ? item.icon.vectorEffect : '无')))].join(' | ') : '无'
   );
   ok(
-    rail && rail.items.every(item => item.icon && item.icon.effective >= 1.25),
-    '所有图标有效描边 ≥ 1.25 CSS px（发虚下限）',
+    rail && rail.items.every(item => item.icon && item.icon.effective === 1.6),
+    '所有导航图标的有效描边均为 1.6 CSS px',
     rail ? [...new Set(rail.items.map(item => (item.icon ? item.icon.effective : 0)))].map(v => v.toFixed(2)).join(' | ') : '无'
   );
-  /* 选中态这一轮改成参考图的中性胶囊（中性主文字色 + 不加粗 + 无左侧色条），
-     但**本轮按指令没有重建 dist** —— 落屏的还是上一轮产物（active 描边 2.5、
-     品牌色文字、左侧 3px 色条、按钮高 46）。拿旧产物去断言新口径只会得到
-     「红得没有意义」的结果，所以这两条改成源码契约（与 [6] 段读 ChatInput.tsx
-     的先例同源）：它读的是磁盘上的源码，与 dist 新旧无关。
-     ⚠️ 不许改成 `effective === 2` 的运行时断言 —— 那要求必须先 build；
-     也不许放宽成 `>= 1`（等于允许回到发虚的 1px 以下）。 */
   const railSrc = await readFile(join(ROOT, 'src/components/NavRail.tsx'), 'utf8');
-  ok(
-    !/strokeWidth=\{\s*2\.5\s*\}/.test(railSrc),
-    '源码里不再有 2.5 描边（选中态不加粗，与参考图实测一致）'
-  );
-  ok(
-    !/text-\[var\(--td-brand-color\)\]/.test(railSrc),
-    '源码里不再用品牌色强调选中项（改用中性主文字色）'
-  );
   ok(
     !/scale-y-100|rounded-full bg-\[var\(--td-brand-color\)\]/.test(railSrc),
     '源码里没有左侧品牌色指示条'

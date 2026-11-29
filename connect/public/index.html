@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1d1d1d" media="(prefers-color-scheme: dark)">
+  <title>Clab · 跨设备</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/app-icon.png">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/client.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header id="home-bar" class="toolbar">
+      <button id="connection" class="brand-button" type="button" aria-label="连接与设备">
+        <span class="brand-mark"><img src="/clab-logo.svg" width="32" height="32" alt=""></span>
+        <strong>Clab</strong>
+      </button>
+      <div class="toolbar-actions" id="home-actions" hidden>
+        <button id="attention" class="filter-button attention-button" type="button" aria-haspopup="dialog">待处理<span id="attention-count" hidden></span></button>
+        <button id="toggle-search" class="icon-button" type="button" aria-label="搜索会话" aria-expanded="false" data-icon="search"></button>
+        <button id="new-chat" class="icon-button" type="button" aria-label="新建会话" aria-haspopup="dialog" data-icon="plus" hidden></button>
+      </div>
+    </header>
+    <header id="thread-bar" class="toolbar thread-bar" hidden>
+      <button id="back" class="icon-button" type="button" aria-label="返回会话" data-icon="back"></button>
+      <div class="thread-heading">
+        <h1 id="title"></h1>
+        <button type="button" id="thread-location" aria-label="查看会话位置" aria-haspopup="dialog" disabled><span id="context"></span><span aria-hidden="true"> ›</span></button>
+      </div>
+      <div class="toolbar-actions">
+        <button id="thread-attention" class="filter-button attention-button" type="button" aria-haspopup="dialog">待处理<span id="thread-attention-count" hidden></span></button>
+        <button id="research-detail" class="icon-button" type="button" aria-label="研究详情" data-icon="activity" hidden></button>
+      </div>
+    </header>
+    <div id="connection-banner" class="connection-banner" hidden role="status"></div>
+
+    <main id="scroll" class="scroll">
+      <section id="welcome" class="welcome">
+        <svg class="welcome-mark" viewBox="0 0 96 96" aria-hidden="true" focusable="false">
+          <use href="/clab-logo.svg#crab"/>
+        </svg>
+        <h1>连接到你的 Clab</h1>
+        <p id="welcome-copy" role="status">在电脑上的 Clab 打开「设置 → 多机协作」，点「连接手机」，再用相机扫码。</p>
+        <button id="retry" type="button" class="primary" hidden>重试连接</button>
+      </section>
+      <section id="home" class="home" hidden>
+        <div class="home-heading">
+          <div><h1>会话</h1><div class="host"><span class="online-dot" id="host-dot"></span><span id="host-text">原主机</span></div></div>
+          <button id="filter" class="filter-button" type="button" aria-label="会话分组方式" aria-haspopup="dialog">
+            <span data-icon="filter"></span><span id="filter-label">按项目</span>
+          </button>
+        </div>
+        <div id="search-box" class="search-box" hidden><span data-icon="search"></span><input id="search" type="search" placeholder="搜索会话或项目" aria-label="搜索会话或项目"></div>
+        <nav class="list-tabs" aria-label="会话范围">
+          <button id="all-sessions" type="button" aria-pressed="true">全部会话</button>
+          <button id="active-sessions" type="button" aria-pressed="false">正在执行<span id="active-count" hidden></span></button>
+        </nav>
+        <div id="list" class="session-list"></div>
+      </section>
+      <section id="thread" class="thread" aria-label="对话" hidden>
+        <button id="earlier" class="history-trigger" type="button" hidden>加载更早的消息</button>
+        <div id="messages" class="messages" aria-label="消息"></div>
+        <section id="assignment-preview" class="assignment-preview" aria-label="待确认的分工" hidden>
+          <h2>本群默认分工变更</h2>
+          <ul id="assignment-changes"></ul>
+          <div class="assignment-actions">
+            <button type="button" id="assignment-accept">设为本群默认</button>
+            <button type="button" id="assignment-dismiss">取消变更</button>
+          </div>
+        </section>
+        <div id="run-state" class="run-state" hidden><span class="online-dot"></span><span id="run-copy"></span></div>
+      </section>
+    </main>
+
+    <div id="composer-dock" class="composer-dock" hidden>
+      <button id="latest" class="icon-button latest" type="button" aria-label="回到最新消息" data-icon="down" hidden></button>
+      <form id="composer">
+        <p id="queue-status" class="queue-status" hidden></p>
+        <div class="input-row">
+          <textarea id="text" rows="1" maxlength="20000" required aria-label="输入消息" placeholder="输入消息"></textarea>
+          <button id="send" class="send-button" type="submit" aria-label="发送" data-icon="send" disabled></button>
+        </div>
+      </form>
+      <p id="feedback" class="feedback" role="status" hidden></p>
+    </div>
+  </div>
+
+  <dialog id="sheet" class="sheet" aria-labelledby="sheet-title">
+    <div class="sheet-header">
+      <h2 id="sheet-title"></h2>
+      <button id="close-sheet" class="icon-button" type="button" aria-label="关闭" data-icon="close"></button>
+    </div>
+    <div id="sheet-content" class="sheet-content"></div>
+  </dialog>
+</body>
+</html>

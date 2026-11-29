@@ -541,6 +541,8 @@ export class RunProjector {
           sessionId: this.meta.sessionId,
           at: Date.now(),
           inputSummary: summarizePermissionInput(ev.input),
+          options: ev.options,
+          expiresAt: ev.expiresAt,
         });
         return [
           this.make({

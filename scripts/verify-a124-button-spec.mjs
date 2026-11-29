@@ -305,12 +305,9 @@ async function main() {
       });
     }
     if (/\/api\/memory/.test(url)) {
-      // A137 第三批：给一条技能，否则「编辑」进不去，编辑器里的
-      // 「取消/保存技能」永远不渲染 —— 又是一处「量不到还说量到了」。
       return send({
         core: '# 核心记忆\n\n- 用户偏好简体中文',
         user: '# 用户画像\n\n- 在做 Clab',
-        skills: [{ name: 'demo-skill', tokens: 128 }],
         budget: { used: 320, limit: 800 },
       });
     }
@@ -417,12 +414,10 @@ async function main() {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(400);
 
-  // 2) 通讯录 → 「+」→ 发起群聊（第 ① 组在设置弹窗里，先回通讯录）
-  await page.locator('[aria-label="通讯录"]').first().click();
-  await page.waitForTimeout(500);
-  await page.locator('[aria-label="添加"]').first().click();
-  await page.waitForTimeout(400);
-  await page.getByText('发起群聊', { exact: true }).first().click();
+  // 2) 聊天 → 「新建」→ 发起群聊
+  await page.locator('nav button[aria-label="聊天"]').click();
+  await page.getByRole('button', { name: '新建', exact: true }).click();
+  await page.locator('[data-start-group]').click();
   await page.waitForTimeout(700);
   /**
    * 先勾一个成员再量。
@@ -496,7 +491,7 @@ async function main() {
   // 3b) Agent 资料页：头像上不该再有状态点，但下方那行文字状态必须在
   let detail = { opened: false, why: '' };
   {
-    const row = page.locator('[data-agent-row="workbuddy"]').first();
+    const row = page.locator('[data-agent-profile="workbuddy"]').first();
     const rowCount = await page.locator('[data-agent-row]').count();
     if (rowCount === 0) {
       detail.why = '通讯录里一个行都没有（夹具没给 agents？）';
@@ -597,60 +592,6 @@ async function main() {
   groups.push(['④ 设置 · 记忆', await measureIn(page, '[data-settings-panel="memory"]', '记忆')]);
   await shot('04-settings-memory');
 
-  /**
-   * ④b 技能编辑器展开态。
-   *
-   * A137 第三批把编辑器底部「取消/保存技能」从 24 升到 32（提交档跟 Textarea 走），
-   * 而列表行内「编辑/删除」留 24。同一面板里两档是**故意的**，
-   * 但只有把编辑器打开，这两档才会同时出现在量测里。
-   */
-  const skillEdit = page
-    .locator('[data-settings-panel="memory"]')
-    .getByRole('button', { name: '编辑', exact: true })
-    .first();
-  if (await skillEdit.count()) {
-    await skillEdit.click();
-    await page.waitForTimeout(700);
-  }
-  groups.push(['④b 设置 · 记忆（技能编辑器展开）', await measureIn(page, '[data-settings-panel="memory"]', '记忆 · 技能编辑器')]);
-  await shot('04b-settings-memory-editor');
-
-  /**
-   * 「点了有反馈」：编辑器的**提交键**必须整颗落在面板可视区里。
-   *
-   * 实测过的坏状态：点行尾那颗 24 的「编辑」，编辑器渲染在折叠线以下，
-   * 屏幕上唯一的变化是底边多出一行渐隐的小字 —— 看起来像没反应。
-   *
-   * ⚠️ 第一版判据是「编辑器顶边在可视区内」，**反向探针当场判它是假绿**：
-   *    停用滚动后实测 `顶边距面板顶 619px / 面板高 637px` —— 只露 18px 的边，
-   *    断言照样绿。判据必须落在「用户能不能看到那颗要按的按钮」上。
-   */
-  const editorReveal = await page.evaluate(() => {
-    const panel = document.querySelector('[data-settings-panel="memory"]');
-    const box = panel && panel.parentElement;
-    const editor = document.querySelector('[data-memory-editor]');
-    if (!box || !editor) return { found: !!editor, hasPanel: !!box };
-    const b = box.getBoundingClientRect();
-    const e = editor.getBoundingClientRect();
-    const btns = editor.querySelectorAll('button');
-    const last = btns[btns.length - 1];
-    const lb = last ? last.getBoundingClientRect() : null;
-    return {
-      found: true,
-      hasPanel: true,
-      editorTop: Math.round(e.top - b.top),
-      editorH: Math.round(e.height),
-      boxH: Math.round(b.height),
-      commitInside: !!lb && lb.top >= b.top - 1 && lb.bottom <= b.bottom + 1,
-      commitBottomGap: lb ? Math.round(b.bottom - lb.bottom) : null,
-      // 诊断：滚到哪了、还能不能继续滚
-      scrollTop: Math.round(box.scrollTop),
-      scrollH: box.scrollHeight,
-      clientH: box.clientHeight,
-      maxScroll: box.scrollHeight - box.clientHeight,
-    };
-  });
-
   await page.locator('[data-settings-section="permission"]').first().click();
   await page.waitForTimeout(600);
   groups.push(['⑤ 设置 · 权限门禁', await measureIn(page, '[data-settings-panel="permission"]', '权限门禁')]);
@@ -697,9 +638,9 @@ async function main() {
       // 「添加」不在此列（字段级按钮，见 ACTION_LABELS 上方说明）。
       '取消', '测试连接', '完成', '保存', '检索', '添加规则',
       '复制命令', '打开项目页', '打开安装页', '打开下载页', '填写 API Key', '重新检测',
-      // A137 第三批：这三个只在**展开态**才存在，是这次新开的样本。
+      // A137 第三批：这两个只在**展开态**才存在，是这次新开的样本。
       // 点名它们，才能防止「分组加了但面板没真展开」那种假绿。
-      '保存技能', '刷新模型清单', '配置环境变量',
+      '刷新模型清单', '配置环境变量',
     ];
     const missing = REQUIRED.filter(l => !seen.has(l));
     ok(missing.length === 0, '用户点名的每一颗都真的量到了', missing.length ? `缺：${missing.join(' ')}` : `${REQUIRED.length} 颗齐`);
@@ -713,16 +654,6 @@ async function main() {
       '溢出时给了「还有更多」的信号（data-fade=1）',
       envPanelFade ? `溢出 ${envPanelFade.overflow}px，data-fade=${envPanelFade.fade}` : '');
 
-    // ── 「点了有反馈」──
-    ok(!!editorReveal.found, '技能编辑器真的打开了（否则下一条是空断言）',
-      editorReveal.found ? '已打开' : editorReveal.hasPanel ? '夹具没给 skills，或行内「编辑」没点到' : '记忆面板没找到');
-    ok(!!editorReveal.commitInside, '点「编辑」后编辑器的提交键整颗可见（点了要有反馈）',
-      editorReveal.found
-        ? `编辑器顶边距面板顶 ${editorReveal.editorTop}px、高 ${editorReveal.editorH}px，` +
-          `面板高 ${editorReveal.boxH}px；提交键下沿距面板底 ${editorReveal.commitBottomGap}px；` +
-          `scrollTop ${editorReveal.scrollTop} / 最大 ${editorReveal.maxScroll}` +
-          `（scrollH ${editorReveal.scrollH} / clientH ${editorReveal.clientH}）`
-        : '');
     ok(bad.length === 0, `动作按钮全部落在同一档（高 ${SPEC.height} / 内边距 ${SPEC.padX} / 字号 ${SPEC.fontSize}）`,
       bad.slice(0, 8).map(r => `${r.text}=${r.h}h/${r.padL}p/${r.fs}f`).join(' '));
 

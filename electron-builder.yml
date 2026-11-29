@@ -22,6 +22,7 @@ directories:
 files:
   - dist/**
   - dist-electron/**
+  - connect/dist/**
   - node_modules/**
   - package.json
   # MIT / Apache-2.0 / BSD 都要求「分发副本时保留版权与许可声明」。

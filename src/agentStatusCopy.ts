@@ -8,7 +8,8 @@
  *   - 解释性内容只在「没有真实检测结论」时作为最小提示出现
  *   - 新 Agent 即使只写了旧 message，也会在这里被拆句，长解释不会渗进主行
  */
-import { availabilityLabelOf, type AgentKind, type AgentStatus } from './types';
+import type { Diagnostic } from '../shared/diagnostics';
+import { agentStatusViewOf, type AgentKind, type AgentStatus } from './types';
 
 function splitLegacy(message?: string): { summary: string; detail?: string } {
   if (!message) return { summary: '' };
@@ -26,18 +27,23 @@ function splitLegacy(message?: string): { summary: string; detail?: string } {
 
 export function agentStatusCopy(agent: {
   kind: AgentKind;
+  apiKeyOnly?: boolean;
   status: AgentStatus;
+  diagnostic?: Diagnostic;
 }): { primary: string; detail?: string } {
   const status = agent.status;
-  const unverified = status.availability === 'ready' && !status.lastCanary;
-  const label = unverified ? '未验证' : availabilityLabelOf(agent);
+  const view = agentStatusViewOf(agent);
+  const label = view.label;
+  const diagnostic = agent.diagnostic;
+  if (diagnostic && diagnostic.source !== 'probe' && diagnostic.class !== 'ok') {
+    return { primary: label, detail: diagnostic.detail };
+  }
   const legacy = splitLegacy(status.message);
   const summary = (status.statusSummary ?? legacy.summary).trim();
 
   // 真实检测通过 => 探测期的「未校验 / 文件时间」一律不再是事实，统一收起。
-  const canaryOk = status.lastCanary?.state === 'ok';
-  let detail = canaryOk ? undefined : status.statusDetail ?? legacy.detail;
-  if (unverified) detail = detail ? `${detail} · 还没做过真实检测，仅供参考` : '还没做过真实检测，状态仅供参考';
+  const canaryOk = diagnostic ? diagnostic.source !== 'probe' && diagnostic.class === 'ok' : status.lastCanary?.state === 'ok';
+  const detail = canaryOk ? undefined : status.statusDetail ?? legacy.detail;
 
   const primary =
     label && summary && !summary.includes(label)

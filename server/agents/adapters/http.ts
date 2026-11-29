@@ -12,7 +12,7 @@
  * 1. **没有工具调用循环**。这是纯 chat completion，不实现 function calling。
  *    所以走这条路的 Agent 只能标 `chat` / `write` 能力，**不能**标 `code` /
  *    `tools` —— 标了就是谎称能读写文件、能跑命令。
- *    A176 同理：**不接 `kb.search` 工具**，只享受首轮知识库自动注入；
+ *    知识库结果由宿主按本轮用户请求提供；
  *    prompt 里也不得宣称「你可以调用 kb.search」，模型调不到的承诺
  *    只会让它编造检索结果。
  *
@@ -43,6 +43,7 @@ import { chatUrlOf } from '../../../shared/providerUrl.js';
 import { withMemoryContext } from '../../memory.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
+import { getRawCredentialKey } from '../../agent-credentials.js';
 import { checkHostReachable } from '../probe.js';
 import { appendFailureAdvice, recoveryHintFor } from '../recovery.js';
 import type {
@@ -208,6 +209,40 @@ function extractWholeText(payload: unknown, dialect: HttpSpec['dialect']): strin
     .join('');
 }
 
+function emitReviewReply(emit: (event: AgentEvent) => void) {
+  // Some compatible gateways put reasoning in the text channel, across arbitrary SSE boundaries.
+  const openingTag = '<think>';
+  const closingTag = '</think>';
+  let reading: 'start' | 'reasoning' | 'reply' = 'start';
+  let buffer = '';
+  return (event: AgentEvent) => {
+    if (event.type !== 'text' || reading === 'reply') {
+      emit(event);
+      return;
+    }
+    buffer += event.content;
+    if (reading === 'start') {
+      const start = buffer.trimStart();
+      if (start.length < openingTag.length && openingTag.startsWith(start)) return;
+      if (start.startsWith(openingTag)) {
+        buffer = start.slice(openingTag.length);
+        reading = 'reasoning';
+      }
+    }
+    if (reading === 'reasoning') {
+      const end = buffer.indexOf(closingTag);
+      if (end < 0) {
+        buffer = buffer.slice(1 - closingTag.length);
+        return;
+      }
+      buffer = buffer.slice(end + closingTag.length);
+    }
+    reading = 'reply';
+    if (buffer) emit({ ...event, content: buffer });
+    buffer = '';
+  };
+}
+
 export class HttpAdapter implements AgentProvider {
   readonly descriptor: AgentDescriptor;
 
@@ -222,6 +257,18 @@ export class HttpAdapter implements AgentProvider {
     this.def = def;
     this.descriptor = def.descriptor;
     this.spec = def.http;
+  }
+
+  private credential() {
+    if (this.def.credential?.injectEnv === false) {
+      const saved = getRawCredentialKey(this.descriptor.id);
+      if (saved) return { key: saved, source: 'Clab 登录配置' };
+    }
+    for (const name of this.def.authEnvs ?? []) {
+      const key = process.env[name]?.trim();
+      if (key) return { key, source: `环境变量 ${name}` };
+    }
+    return null;
   }
 
   // ============= 探测 =============
@@ -244,8 +291,8 @@ export class HttpAdapter implements AgentProvider {
     //
     // A30：设置页填的 Key 由 server/agent-credentials.ts 注入 process.env，
     // 所以这里读到的仍然是「环境变量」—— 适配器不需要知道它从哪来。
-    const keyEnv = this.def.authEnvs?.find(n => (process.env[n] ?? '').trim().length > 0);
-    if (!keyEnv) {
+    const credential = this.credential();
+    if (!credential) {
       const how = this.def.credential
         ? `请在「设置 → 登录配置 → Agent API Key」填入 ${this.def.credential.keyEnv.join(' 或 ')}（也支持环境变量）`
         : `请设置环境变量 ${this.def.authEnvs?.join(' 或 ') ?? '(未声明)'}，然后重启应用`;
@@ -287,9 +334,9 @@ export class HttpAdapter implements AgentProvider {
       installed: true,
       // 只确认「环境变量里有 Key」+ 后端 TCP 可达；没有发过一次带 Key 的请求，
       // 所以不能说「已登录/就绪」，只能说「已检测到凭据（未校验）」。
-      message: `已检测到凭据（未校验）：环境变量 ${keyEnv}`,
+      message: `已检测到凭据（未校验）：${credential.source}`,
       statusSummary: '已检测到凭据',
-      statusDetail: `未校验；来源：环境变量 ${keyEnv}`,
+      statusDetail: `未校验；来源：${credential.source}`,
       probedAt: now,
     };
     return this.status;
@@ -300,18 +347,18 @@ export class HttpAdapter implements AgentProvider {
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
     if (!this.status) await this.probe();
 
-    const keyName = this.def.authEnvs?.find(n => (process.env[n] ?? '').trim().length > 0);
-    if (!keyName) {
+    const credential = this.credential();
+    if (!credential) {
       yield { type: 'error', message: this.status?.message || '未配置 API Key' };
       return;
     }
-    const key = process.env[keyName]!.trim();
+    const { key } = credential;
 
     // 本次请求用的模型。Gemini 的模型名在路径里，所以模型必须在拼 URL 之前定下来。
     // 也必须先于 init 事件声明：init 要把本轮实际使用的模型报给前端。
     const model = ctx.model ?? this.spec.defaultModel ?? '';
 
-    yield { type: 'init', sessionId: ctx.sessionId, model: model || undefined, source: 'native' };
+    yield { type: 'init', sessionId: ctx.sessionId, model: ctx.isolatedReview ? undefined : model || undefined, source: 'native' };
 
     const queue = new AsyncQueue<AgentEvent>();
     const started = Date.now();
@@ -325,6 +372,17 @@ export class HttpAdapter implements AgentProvider {
       : this.spec.url;
 
     const emit = (ev: AgentEvent) => queue.push(ev);
+    const emitReply = ctx.isolatedReview ? emitReviewReply(emit) : emit;
+    let observedModel: string | undefined;
+    const observeModel = (payload: unknown) => {
+      if (!ctx.isolatedReview || !payload || typeof payload !== 'object') return;
+      const response = payload as { model?: unknown; modelVersion?: unknown; message?: { model?: unknown } };
+      const value = response.model ?? response.message?.model ?? response.modelVersion;
+      if (typeof value === 'string' && value && value !== observedModel) {
+        observedModel = value;
+        emit({ type: 'init', sessionId: ctx.sessionId, model: value, source: 'native' });
+      }
+    };
     const handler: SseHandler =
       this.spec.dialect === 'openai'
         ? openaiSse
@@ -333,6 +391,7 @@ export class HttpAdapter implements AgentProvider {
           : geminiSse;
 
     let killed = false;
+    let activeRequest: http.ClientRequest | undefined;
     // 用 holder 而不是裸 let：TS 的控制流分析收窄不到「只在 try 里赋值」
     // 的变量，在 finally 里会把它当作 never，于是 `unlinkAbort?.()` 编译不过。
     const abortLink: { off: (() => void) | null } = { off: null };
@@ -371,19 +430,20 @@ export class HttpAdapter implements AgentProvider {
         // A167：技能清单叠在记忆之后。HTTP 型 Agent 没有本地技能目录，
         // 清单里走的是「正文内联」那条路（见 extensions/inject.ts）。
         // A209：回答语言追加在最末（自动档原样返回，不产生 system 消息）
-        const systemPrompt = withAnswerLanguage(
+        const systemPrompt = ctx.isolatedReview ? '' : withAnswerLanguage(
           withExtensionsContext(
             withMemoryContext(ctx.systemPrompt, ctx.memoryCwd),
             this.descriptor.id
           ),
           ctx.answerLanguage
         );
+        const history = ctx.isolatedReview ? [] : ctx.history ?? [];
 
         if (this.spec.dialect === 'openai') {
           headers.authorization = `Bearer ${key}`;
           // A208：历史在前、本轮提问在后；顺序必须保持时间正序
           const messages: Array<{ role: string; content: string }> = [
-            ...(ctx.history ?? []).map(h => ({ role: h.role, content: h.content })),
+            ...history.map(h => ({ role: h.role, content: h.content })),
             { role: 'user', content: ctx.prompt },
           ];
           if (systemPrompt) messages.unshift({ role: 'system', content: systemPrompt });
@@ -400,7 +460,7 @@ export class HttpAdapter implements AgentProvider {
             model,
             max_tokens: this.spec.maxTokens ?? 8192,
             messages: [
-              ...(ctx.history ?? []).map(h => ({ role: h.role, content: h.content })),
+              ...history.map(h => ({ role: h.role, content: h.content })),
               { role: 'user', content: ctx.prompt },
             ],
             stream: true,
@@ -411,7 +471,7 @@ export class HttpAdapter implements AgentProvider {
           // Gemini 用 'model' 而不是 'assistant' 来表示自己说过的话
           body = {
             contents: [
-              ...(ctx.history ?? []).map(h => ({
+              ...history.map(h => ({
                 role: h.role === 'assistant' ? 'model' : 'user',
                 parts: [{ text: h.content }],
               })),
@@ -483,7 +543,9 @@ export class HttpAdapter implements AgentProvider {
               const data = s.slice(5).trim();
               if (!data || data === '[DONE]') return;
               try {
-                handler(JSON.parse(data), emit);
+                const payload = JSON.parse(data);
+                observeModel(payload);
+                handler(payload, emitReply);
               } catch {
                 // 单行解析失败不该中断整条流：SSE 里常见心跳/注释行
               }
@@ -497,8 +559,10 @@ export class HttpAdapter implements AgentProvider {
               res.on('data', c => (raw += c));
               res.on('end', () => {
                 try {
-                  const text = extractWholeText(JSON.parse(raw), this.spec.dialect);
-                  if (text) emit({ type: 'text', content: text });
+                  const payload = JSON.parse(raw);
+                  observeModel(payload);
+                  const text = extractWholeText(payload, this.spec.dialect);
+                  if (text) emitReply({ type: 'text', content: text });
                   resolve();
                 } catch (err) {
                   reject(err instanceof Error ? err : new Error(String(err)));
@@ -530,6 +594,7 @@ export class HttpAdapter implements AgentProvider {
           timer.unref?.();
 
           req.on('error', (err: Error) => reject(err));
+          activeRequest = req;
           this.running.set(ctx.sessionId, req);
           req.end(payload);
         };
@@ -547,8 +612,7 @@ export class HttpAdapter implements AgentProvider {
         // abort signal 上的 listener 会随每次对话泄漏一个。
         abortLink.off = linkAbort(ctx.signal, () => {
           killed = true;
-          const req = this.running.get(ctx.sessionId);
-          req?.destroy(new Error('已取消'));
+          activeRequest?.destroy(new Error('已取消'));
         });
         });
         // 正常走完（没有异常）也要 finish()：它负责 emit done 并 close queue。
@@ -575,7 +639,7 @@ export class HttpAdapter implements AgentProvider {
       for await (const ev of queue) yield ev;
     } finally {
       abortLink.off?.();
-      this.running.delete(ctx.sessionId);
+      if (this.running.get(ctx.sessionId) === activeRequest) this.running.delete(ctx.sessionId);
     }
   }
 
