@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify';
 import { marked, Renderer } from 'marked';
 import { AGENT_LOGOS } from '../src/basicAgentLogos.js';
+import { PROFILE_AVATARS, avatarPresetOf } from '../src/userAvatarPresets.js';
 import type { ConnectAttachment } from '../shared/connect-attachments.js';
 
 const iconPaths: Record<string, string> = {
@@ -81,6 +82,25 @@ export function avatar(id?: string | null, members: string[] = [], group = false
     node.append(agentMark(id || members[0]));
   } else {
     node.append(group ? icon('group') : image('/clab-logo.svg'));
+  }
+  return node;
+}
+
+export function userAvatar(presetId?: string, uploaded?: string) {
+  const node = document.createElement('span');
+  node.className = 'avatar message-user-avatar';
+  node.setAttribute('aria-hidden', 'true');
+  const preset = PROFILE_AVATARS.find(option => option.id === presetId);
+  const fallback = preset ? image(preset.src) : avatarPresetOf(presetId)?.glyph ?? image(PROFILE_AVATARS[0].src);
+  if (fallback instanceof HTMLImageElement) fallback.className = 'cover';
+  if (uploaded) {
+    const img = image(uploaded);
+    img.className = 'cover';
+    img.dataset.userAvatarImage = '';
+    img.addEventListener('error', () => node.replaceChildren(fallback), { once: true });
+    node.append(img);
+  } else {
+    node.append(fallback);
   }
   return node;
 }

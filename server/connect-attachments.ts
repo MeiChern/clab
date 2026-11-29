@@ -18,6 +18,8 @@ import type { DbMessage, DbSession } from './db.js';
 import { imageMimeOf, resolveInside } from './fs.js';
 import { isSafeImageFile } from './image-store.js';
 import { resolveMessageImage } from './library/images.js';
+import { avatarFileOfUrl } from './avatar-file.js';
+import { MAX_AVATAR_BYTES } from './avatar-store.js';
 
 const audioTypes = new Map([
   ['.mp3', 'audio/mpeg'], ['.m4a', 'audio/mp4'], ['.aac', 'audio/aac'],
@@ -64,6 +66,23 @@ function workspaceFile(cwd: string | null | undefined, file: string) {
   }
 }
 
+function resolvedAttachment(abs: string, name: string, source?: string): ResolvedAttachment | undefined {
+  const type = describeFile(abs);
+  if (!type) return;
+  try {
+    const stat = statSync(abs);
+    if (stat.isFile()) return { abs, info: { ...type, id: fileId(abs, stat), name: name.slice(0, 120), bytes: stat.size, source } };
+  } catch { /* A message can outlive the file it links to. */ }
+}
+
+export function connectProfileAvatar(dataDirectory: string, url: string) {
+  const name = avatarFileOfUrl(url);
+  if (!name) return;
+  const abs = workspaceFile(path.join(dataDirectory, 'avatars'), name);
+  const file = abs && resolvedAttachment(abs, name);
+  if (file && file.info.preview === 'image' && file.info.bytes > 0 && file.info.bytes <= MAX_AVATAR_BYTES) return file;
+}
+
 export function connectMessageAttachments(message: DbMessage, session: DbSession, dataDirectory: string) {
   const { content } = message;
   const files: ResolvedAttachment[] = [];
@@ -75,12 +94,8 @@ export function connectMessageAttachments(message: DbMessage, session: DbSession
       return;
     }
     if (files.length >= MAX_FILES_PER_MESSAGE) return;
-    const type = describeFile(abs);
-    if (!type) return;
-    try {
-      const stat = statSync(abs);
-      if (stat.isFile()) files.push({ abs, info: { ...type, id: fileId(abs, stat), name: name.slice(0, 120), bytes: stat.size, source } });
-    } catch { /* A message can outlive the file it links to. */ }
+    const file = resolvedAttachment(abs, name, source);
+    if (file) files.push(file);
   };
   const addGenerated = (raw: unknown) => {
     if (typeof raw !== 'string' || !raw.startsWith('/api/images/')) return;

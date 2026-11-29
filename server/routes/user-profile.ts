@@ -3,8 +3,7 @@
  *
  * F0-02②：从 server/index.ts 原样迁出，行为零改动。
  * 昵称由 registry.stream() 注入 systemPrompt（见 server/user-profile.ts 的
- * withUserIdentity），所以它必须是服务端状态；头像只在本机界面上用，
- * 但两份放在一起存、一起改，用户少一个入口。
+ * withUserIdentity）。桌面与配对网页共用这份资料。
  */
 
 import type { Express } from 'express';

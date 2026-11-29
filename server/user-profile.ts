@@ -108,7 +108,7 @@ export function saveUserProfile(patch: Partial<UserProfile>): UserProfile {
  *
  * ## 为什么只有昵称，没有头像
  *
- * 头像是本机界面上的显示偏好，对 Agent 的推理没有任何意义。
+ * 头像用于界面显示，对 Agent 的推理没有任何意义。
  * 把它写进 prompt 只会白占 token，还可能让模型去描述一个它看不见的东西。
  *
  * ## 空昵称时原样返回

@@ -1,4 +1,4 @@
-import { agentName, avatar, icon, markdown } from './presentation.js';
+import { agentName, avatar, icon, markdown, userAvatar } from './presentation.js';
 import { v4 as uuidv4 } from 'uuid';
 import {
   CONNECT_ATTACHMENT_CHUNK_BYTES, CONNECT_ATTACHMENT_MAX_BYTES, type ConnectAttachment,
@@ -10,7 +10,7 @@ import type { PermissionOption } from '../shared/permissions.js';
 import type { ConnectProjectTask } from '../shared/project-task.js';
 import {
   connectContext, connectId, connectKey, connectRandom, connectSecret, connectSessionKey, openConnect, sealConnect,
-  type ConnectDeviceKey, type ConnectFrame,
+  type ConnectDeviceKey, type ConnectFrame, type ConnectUserProfile,
 } from '../shared/connect-wire.js';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -126,6 +126,7 @@ type Message = {
 type Thread = {
   session: Session & { cwd?: string | null }; messages: Message[]; hasEarlier: boolean;
   attentionCount?: number;
+  userProfile?: ConnectUserProfile;
   research?: { goal?: string; active: boolean; steering: boolean; status?: string; pending: number;
     automaticSend?: boolean; paused?: boolean; waitingForDecision?: boolean; proposal?: ResearchAssignmentProposal | null };
 };
@@ -175,6 +176,9 @@ let openTaskFromLink = !!taskFromLink;
 let taskRequest = 0;
 let inlineMedia = new AbortController();
 let attachmentPreview: AbortController | undefined;
+let connectedProfile: ConnectUserProfile | undefined;
+let profileAvatarUrl: string | undefined;
+let profileAvatarLoad: AbortController | undefined;
 let inlineMediaBytes = 0;
 const inlineImages = new Map<string, Promise<string>>();
 const inlineLoads = new WeakMap<Element, () => void>();
@@ -348,7 +352,9 @@ function setFeedback(value: string) {
   $('feedback').hidden = !value;
 }
 
-async function loadAttachment(sessionId: string, messageId: string, file: ConnectAttachment,
+type AttachmentRequest = { action: 'attachment'; sessionId: string; messageId: string } | { action: 'profile-avatar' };
+
+async function loadAttachment(request: AttachmentRequest, file: ConnectAttachment,
   signal: AbortSignal, progress?: (done: number) => void) {
   const connection = channel;
   if (!connection) throw new Error('原主机暂时未连接。');
@@ -359,7 +365,7 @@ async function loadAttachment(sessionId: string, messageId: string, file: Connec
   for (let offset = 0; offset < file.bytes;) {
     signal.throwIfAborted();
     const response = await connection.call<{ data: string }>({
-      action: 'attachment', sessionId, messageId, attachmentId: file.id, offset,
+      ...request, attachmentId: file.id, offset,
     });
     signal.throwIfAborted();
     const decoded = atob(response.data);
@@ -374,6 +380,28 @@ async function loadAttachment(sessionId: string, messageId: string, file: Connec
   }
   signal.throwIfAborted();
   return new Blob(chunks, { type: file.mime });
+}
+
+function updateUserProfile(profile?: ConnectUserProfile) {
+  if (!profile) return;
+  if (profile.image?.id !== connectedProfile?.image?.id) {
+    profileAvatarLoad?.abort();
+    profileAvatarLoad = undefined;
+    if (profileAvatarUrl) URL.revokeObjectURL(profileAvatarUrl);
+    profileAvatarUrl = undefined;
+  }
+  connectedProfile = profile;
+  if (!profile.image || profileAvatarUrl || profileAvatarLoad) return;
+  const controller = new AbortController();
+  profileAvatarLoad = controller;
+  void loadAttachment({ action: 'profile-avatar' }, profile.image, controller.signal)
+    .then(blob => {
+      if (controller.signal.aborted) return;
+      profileAvatarUrl = URL.createObjectURL(blob);
+      if (selected && current) renderMessages(!nearBottom());
+    })
+    .catch(() => { /* The fallback avatar remains visible and the next refresh retries. */ })
+    .finally(() => { if (profileAvatarLoad === controller) profileAvatarLoad = undefined; });
 }
 
 function clearInlineMedia() {
@@ -402,7 +430,8 @@ function attachmentCards(message: Message, sessionId: string) {
         if (inlineMediaBytes + file.bytes > 24 * 1024 * 1024) return;
         const signal = inlineMedia.signal;
         inlineMediaBytes += file.bytes;
-        pending = loadAttachment(sessionId, message.id, file, signal).then(blob => URL.createObjectURL(blob));
+        pending = loadAttachment({ action: 'attachment', sessionId, messageId: message.id }, file, signal)
+          .then(blob => URL.createObjectURL(blob));
         inlineImages.set(file.id, pending);
         void pending.catch(() => {
           if (inlineImages.get(file.id) === pending) {
@@ -436,7 +465,7 @@ async function openChatAttachment(sessionId: string, messageId: string, file: Co
   const signal = controller.signal;
   try {
     const inline = await inlineImages.get(file.id)?.catch(() => undefined);
-    const blob = inline ? undefined : await loadAttachment(sessionId, messageId, file, signal, done => {
+    const blob = inline ? undefined : await loadAttachment({ action: 'attachment', sessionId, messageId }, file, signal, done => {
       status.textContent = '正在从原主机读取 · ' + Math.floor(done / file.bytes * 100) + '%';
     });
     signal.throwIfAborted();
@@ -493,9 +522,15 @@ function chatMessage(message: Message) {
   const sessionId = selected?.id;
   const files = sessionId && message.attachments?.length ? attachmentCards(message, sessionId) : undefined;
   if (user) {
-    article.setAttribute('aria-label', '我的消息');
-    article.textContent = files ? splitChatAttachments(message.content)?.text ?? message.content : message.content;
-    if (files) article.append(files);
+    const nickname = connectedProfile?.nickname;
+    article.setAttribute('aria-label', nickname || '我的消息');
+    const content = el('div', '', 'message-user-content');
+    if (nickname) content.append(el('div', nickname, 'message-user-name'));
+    const text = files ? splitChatAttachments(message.content)?.text ?? message.content : message.content;
+    const bubble = el('div', text, 'message-user-bubble');
+    if (files) bubble.append(files);
+    content.append(bubble);
+    article.append(content, userAvatar(connectedProfile?.avatar, profileAvatarUrl));
     return article;
   }
   const heading = el('div', '', 'message-head');
@@ -545,7 +580,7 @@ function jumpToLatest() {
 
 function renderMessages(keepReadingPosition = false) {
   const container = $('messages');
-  const stamp = JSON.stringify(messages);
+  const stamp = JSON.stringify([messages, connectedProfile, profileAvatarUrl]);
   if (stamp === messageStamp) return;
   messageStamp = stamp;
   inlineObserver.disconnect();
@@ -603,6 +638,7 @@ function showThread(result: Thread) {
   const initial = !current;
   const followLatest = initial || nearBottom();
   current = result;
+  updateUserProfile(result.userProfile);
   $('title').textContent = result.session.title || '未命名会话';
   $('context').textContent = '原主机 · ' + (result.session.project?.name ||
     (result.session.cwd === null ? '未绑定工作文件夹' : result.session.research ? '研究群' : agentName(result.session.agentId)));

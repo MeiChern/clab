@@ -25,6 +25,13 @@ const updated_at = new Date().toISOString();
 const session = { id: 'research-fixture', title, kind: 'group', orchestration: 'research', updated_at, agent_ids: '["codex","gemini"]', cwd: join(dataDirectory, 'Research') };
 const idle = { id: 'idle-fixture', title: 'Check citations', kind: 'direct', agent_id: 'codex', updated_at };
 const png = readFileSync(new URL('../build/icon-512.png', import.meta.url));
+const profileFile = 'c'.repeat(40) + '.png';
+const initialNickname = '资料同步测试用户';
+const nextNickname = '已更新的昵称';
+let userProfile = { nickname: initialNickname, avatar: 'panda', avatarImage: '/api/avatars/' + profileFile };
+const avatarDirectory = join(dataDirectory, 'avatars');
+mkdirSync(avatarDirectory);
+writeFileSync(join(avatarDirectory, profileFile), png);
 const video = readFileSync(new URL('../website/assets/product-contacts.mp4', import.meta.url));
 const report = 'Attached report bytes from the original host.\n'.repeat(4600);
 const hiddenName = '.unshared.png';
@@ -102,6 +109,7 @@ app.post('/api/tasks/:id/runs/:runId/accept', (req, res) => {
   res.json({});
 });
 app.get('/api/runs/active', (_req, res) => res.json({ researchSessionIds: active ? [session.id] : [] }));
+app.get('/api/user-profile', (_req, res) => res.json(userProfile));
 app.get('/api/research/:id', (_req, res) => res.json({ active, task: { goal: 'Check fixture results' }, items: active ? followUps : [], proposal }));
 app.post('/api/research/:id/assignments/:proposalId/:decision', (req, res) => {
   if (req.params.id !== session.id || req.params.proposalId !== proposal?.id) return res.sendStatus(409);
@@ -256,6 +264,16 @@ try {
   assert.equal((await (await fetch(worker + '/manifest.webmanifest')).json()).display, 'standalone');
   await page.getByRole('button', { name: new RegExp(title) }).click();
   await page.getByText(body).waitFor();
+  const sender = page.locator('[data-message-id="user-1"]');
+  await sender.getByText(initialNickname, { exact: true }).waitFor();
+  const uploadedAvatar = sender.locator('[data-user-avatar-image]');
+  await uploadedAvatar.waitFor();
+  await uploadedAvatar.evaluate(image => image.decode());
+  assert.ok(await uploadedAvatar.evaluate(image => image.src.startsWith('blob:') && image.naturalWidth > 0));
+  userProfile = { nickname: nextNickname, avatar: 'panda', avatarImage: '' };
+  await sender.getByText(nextNickname, { exact: true }).waitFor();
+  await uploadedAvatar.waitFor({ state: 'detached' });
+  assert.ok(await sender.locator('.message-user-avatar img').evaluate(image => image.src.startsWith('data:image/svg+xml')));
   await page.getByRole('button', { name: '查看会话位置' }).click();
   await page.getByRole('dialog').getByText(session.cwd, { exact: true }).waitFor();
   await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
@@ -369,6 +387,7 @@ try {
   await page.getByRole('button', { name: new RegExp(firstMessage) }).waitFor();
   assert.ok(frames.length > 10);
   assert.ok(frames.every(frame => !frame.includes(invitationSecret) && !frame.includes(body) && !frame.includes(title) &&
+    !frame.includes(initialNickname) && !frame.includes(nextNickname) && !frame.includes(profileFile) &&
     !frame.includes(dataDirectory) && !frame.includes('crab.png') && !frame.includes(png.subarray(0, 96).toString('base64'))));
   const hostId = createHash('sha256').update(hostKey).digest('hex').slice(0, 32);
   const replayUrl = new URL(`/socket/${hostId}/${connectRandom()}`, worker);
@@ -384,7 +403,7 @@ try {
   assert.equal(replayed, false, 'a captured hello cannot be replayed through another socket');
   const revoked = await request('/devices/' + paired.devices[0].id, { method: 'DELETE' });
   assert.equal(revoked.devices.length, 0);
-  console.log('Clab Connect verified: encrypted pairing, reconnect, attachment preview and download, project tasks, research follow-up, chat, replay protection, and revoke.');
+  console.log('Clab Connect verified: encrypted pairing, profile sync, attachments, project tasks, research follow-up, chat, replay protection, and revoke.');
 } finally {
   await browser?.close();
   hosted.stop();
@@ -393,6 +412,8 @@ try {
   server.close();
   rmSync(join(dataDirectory, 'clab-connect-devices.json'), { force: true });
   rmSync(join(dataDirectory, 'outside.png'), { force: true });
+  rmSync(join(avatarDirectory, profileFile), { force: true });
+  rmdirSync(avatarDirectory);
   for (const file of ['crab.png', 'report.txt', 'voice.wav', 'demo.mp4', hiddenName]) rmSync(join(session.cwd, file), { force: true });
   rmdirSync(session.cwd);
   rmdirSync(dataDirectory);

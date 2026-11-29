@@ -1,3 +1,5 @@
+import type { ConnectAttachment } from './connect-attachments.js';
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 export const connectId = /^[a-f0-9]{32}$/;
@@ -69,4 +71,10 @@ export interface ConnectFrame {
 export interface ConnectDeviceKey {
   id: string;
   secret: string;
+}
+
+export interface ConnectUserProfile {
+  nickname: string;
+  avatar: string;
+  image?: ConnectAttachment;
 }

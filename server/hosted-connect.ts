@@ -5,7 +5,7 @@ import type { Express } from 'express';
 import { validate as isUuid } from 'uuid';
 import {
   connectContext, connectId, connectKey, connectRandom, connectSecret, connectSessionKey,
-  openConnect, sealConnect, type ConnectCipherKey, type ConnectDeviceKey, type ConnectFrame,
+  openConnect, sealConnect, type ConnectCipherKey, type ConnectDeviceKey, type ConnectFrame, type ConnectUserProfile,
 } from '../shared/connect-wire.js';
 import type { RemoteChatDevice } from '../shared/remote-chat.js';
 import type { ResearchAttentionItem, ResearchQueueState } from '../shared/research-queue.js';
@@ -15,7 +15,8 @@ import type { DbMessage, DbProject, DbSession } from './db.js';
 import { clabTunnelConfig, startClabTunnel } from './connect-tunnel.js';
 import { listPendingPermissionMeta } from './agents/permissionMeta.js';
 import { createConnectPush, readPushSubscription, type PushSubscription } from './connect-push.js';
-import { connectMessageAttachments, readConnectAttachment } from './connect-attachments.js';
+import { connectMessageAttachments, connectProfileAvatar, readConnectAttachment } from './connect-attachments.js';
+import { normalize as normalizeUserProfile } from './user-profile.js';
 
 const INVITE_MS = 10 * 60_000;
 const DEVICE_MS = 30 * 24 * 60 * 60_000;
@@ -152,6 +153,15 @@ export function createHostedConnect({
     return data as T;
   }
 
+  async function readProfile(device: RemoteChatDevice) {
+    const data = await requestJson(device, '/api/user-profile').catch(() => undefined);
+    if (!data) return;
+    const { nickname, avatar, avatarImage } = normalizeUserProfile(data);
+    const file = connectProfileAvatar(dataDirectory, avatarImage);
+    const profile: ConnectUserProfile = { nickname, avatar, image: file?.info };
+    return { profile, file };
+  }
+
   function pendingItems() {
     const research = attention().filter(item => !item.decision.answer);
     const permissions = listPendingPermissionMeta()
@@ -254,6 +264,13 @@ export function createHostedConnect({
         .map(row => ({ ...sessionSummary(row), running: activeIds.has(row.id) })) };
     }
     if (input.action === 'chat-agents') return { agents: chatAgents?.() ?? [] };
+    if (input.action === 'profile-avatar') {
+      const identity = await readProfile(device);
+      if (!identity?.file || input.attachmentId !== identity.file.info.id || typeof input.offset !== 'number') {
+        throw new Error('头像已改变或不可用。');
+      }
+      return readConnectAttachment(identity.file, input.offset);
+    }
     if (input.action === 'new-chat' && chatAgents) {
       const { sessionId, agentId } = input;
       const text = typeof input.text === 'string' ? input.text.trim() : '';
@@ -338,9 +355,12 @@ export function createHostedConnect({
         budget -= entry.content.length;
         recent.push(entry);
       }
-      const research = row.orchestration === 'research' ? await requestJson<ResearchQueueState>(device, researchPath) : null;
+      const [research, identity] = await Promise.all([
+        row.orchestration === 'research' ? requestJson<ResearchQueueState>(device, researchPath) : null,
+        readProfile(device),
+      ]);
       return { attentionCount: attentionKeys().size, session: { ...sessionSummary(row), cwd: row.cwd || null, running: research?.active || isRunning?.(id) },
-        messages: recent.reverse(), hasEarlier: before > recent.length,
+        messages: recent.reverse(), hasEarlier: before > recent.length, userProfile: identity?.profile,
         research: research && { active: research.active, steering: research.steering, goal: research.task?.goal?.slice(0, 700),
           automaticSend: true, paused: research.paused, waitingForDecision: !!research.task?.decision,
           status: research.task?.status, pending: research.items?.length ?? 0, proposal: research.proposal },

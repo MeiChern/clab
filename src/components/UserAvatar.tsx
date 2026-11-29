@@ -1,25 +1,29 @@
 import { useEffect, useState } from 'react';
 import { Users } from 'lucide-react';
-import { AVATAR_PRESETS, avatarPresetOf } from '../userProfile';
+import { AVATAR_PRESETS, PROFILE_AVATARS, avatarPresetOf } from '../userAvatarPresets';
+import { api } from '../api';
 import { AgentAvatar } from './AgentAvatar';
 import { AVATAR_SIZE } from '../avatarStyle';
 import { useTranslation } from '../i18n';
 import type { RegisteredAgent } from '../types';
-import catAvatar from '../assets/user-avatars/cat.svg';
-import crabAvatar from '../assets/user-avatars/crab.svg';
-import foxAvatar from '../assets/user-avatars/fox.svg';
-import pandaAvatar from '../assets/user-avatars/panda.svg';
-import rabbitAvatar from '../assets/user-avatars/rabbit.svg';
-import seaOtterAvatar from '../assets/user-avatars/sea-otter.svg';
 
-const PROFILE_AVATARS = [
-  { id: '', src: crabAvatar, labelKey: 'settings.profile.avatarDefault' },
-  { id: 'cat', src: catAvatar, labelKey: 'settings.profile.avatarCat' },
-  { id: 'fox', src: foxAvatar, labelKey: 'settings.profile.avatarFox' },
-  { id: 'panda', src: pandaAvatar, labelKey: 'settings.profile.avatarPanda' },
-  { id: 'rabbit', src: rabbitAvatar, labelKey: 'settings.profile.avatarRabbit' },
-  { id: 'sea-otter', src: seaOtterAvatar, labelKey: 'settings.profile.avatarSeaOtter' },
-] as const;
+let recentUpload: { path: string; blob: Promise<Blob> } | undefined;
+
+function loadUserAvatar(path: string) {
+  if (recentUpload?.path === path) return recentUpload.blob;
+  // The desktop host protects API files. An img element cannot send its API header.
+  const blob = api.get(path).then(response => {
+    if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) {
+      throw new Error('Avatar image unavailable');
+    }
+    return response.blob();
+  });
+  recentUpload = { path, blob };
+  void blob.catch(() => {
+    if (recentUpload?.blob === blob) recentUpload = undefined;
+  });
+  return blob;
+}
 
 /** 我的资料、聊天消息和本机会话共用同一个用户头像。 */
 export function UserAvatar({
@@ -37,10 +41,27 @@ export function UserAvatar({
   title?: string;
 }) {
   const size = AVATAR_SIZE;
-  const customSrc = image?.trim() || undefined;
+  const requested = image?.trim();
+  const [uploaded, setUploaded] = useState<{ path: string; src: string }>();
+  useEffect(() => {
+    setUploaded(undefined);
+    if (!requested || !/^\/api\/avatars\/[a-f0-9]{20,64}\.(png|jpg|webp)$/.test(requested)) return;
+    let active = true;
+    let src: string | undefined;
+    void loadUserAvatar(requested).then(blob => {
+      if (!active) return;
+      src = URL.createObjectURL(blob);
+      setUploaded({ path: requested, src });
+    }).catch(() => {});
+    return () => {
+      active = false;
+      if (src) URL.revokeObjectURL(src);
+    };
+  }, [requested]);
+  const customSrc = uploaded?.path === requested ? uploaded?.src : undefined;
   const preset = PROFILE_AVATARS.find(option => option.id === avatar);
   const legacyPreset = preset ? undefined : avatarPresetOf(avatar);
-  const src = customSrc ?? (legacyPreset ? undefined : preset?.src ?? crabAvatar);
+  const src = customSrc ?? (legacyPreset ? undefined : preset?.src ?? PROFILE_AVATARS[0].src);
   return (
     <span
       className={`inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[var(--tc-avatar-radius)] ${className ?? ''}`}
@@ -59,11 +80,13 @@ export function UserAvatar({
     >
       {src ? (
         <img
+          key={src}
           src={src}
           alt=""
           aria-hidden="true"
           draggable={false}
           data-user-avatar-image={customSrc ? '' : undefined}
+          onError={customSrc ? () => setUploaded(current => current?.src === customSrc ? undefined : current) : undefined}
           className="block size-full object-cover"
         />
       ) : (
